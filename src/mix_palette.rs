@@ -190,6 +190,14 @@ impl Colors {
         flat as f64 >= MIN_FLAT_SHARE * self.pixels as f64
     }
 
+    /// Flat art the palette is for: two colors and gray line art take
+    /// exact paths of their own.
+    fn is_palette_art(&self) -> bool {
+        self.counted.len() > 2
+            && !self.counted.iter().all(|&([r, g, b], _)| r == g && g == b)
+            && self.is_flat_art()
+    }
+
     /// The frame with every pixel within `tolerance` of a fill replaced by
     /// it, and every other pixel by the nearest point of a lattice of that
     /// spacing.
@@ -264,6 +272,58 @@ fn area_error(
     (frequent, largest)
 }
 
+pub(crate) fn detail_error(
+    original: &[[u8; 3]],
+    quantized: &[[u8; 3]],
+    width: usize,
+    height: usize,
+) -> f32 {
+    const SIDE: usize = 8;
+    let luma = |p: &[u8; 3]| {
+        (77 * i32::from(p[0]) + 150 * i32::from(p[1]) + 29 * i32::from(p[2])) as f32 / 256.0
+    };
+    let (columns, rows) = (width / SIDE, height / SIDE);
+    // Per block: the sums of the luma, its square and the squared error.
+    let mut sums = vec![[0.0f32; 3]; columns];
+    let mut total = 0.0f64;
+    for block_row in 0..rows {
+        sums.fill([0.0; 3]);
+        for y in block_row * SIDE..(block_row + 1) * SIDE {
+            let row = y * width..y * width + columns * SIDE;
+            for (sum, (a, b)) in sums.iter_mut().zip(
+                original[row.clone()]
+                    .as_chunks::<SIDE>()
+                    .0
+                    .iter()
+                    .zip(quantized[row].as_chunks::<SIDE>().0),
+            ) {
+                for (p, q) in a.iter().zip(b) {
+                    let (value, error) = (luma(p), luma(q) - luma(p));
+                    sum[0] += value;
+                    sum[1] += value * value;
+                    sum[2] += error * error;
+                }
+            }
+        }
+        total += sums
+            .iter()
+            .map(|&[sum, squares, errors]| {
+                let n = (SIDE * SIDE) as f32;
+                let spread = (squares / n - (sum / n) * (sum / n)).max(0.0).sqrt();
+                f64::from((errors / n).sqrt() / (spread + DETAIL_GROUND)).powi(4)
+            })
+            .sum::<f64>();
+    }
+    if columns * rows == 0 {
+        return 0.0;
+    }
+    (total / (columns * rows) as f64).powf(0.25) as f32
+}
+
+/// The luma spread, in 8-bit levels, a flat block counts as having in
+/// [`detail_error`].
+const DETAIL_GROUND: f32 = 8.0;
+
 /// How far a palette may move whole areas at `distance` (see
 /// [`area_error`]): the frequent and the largest block error. The byte
 /// budget picks the palette; these keep it from the tolerances where fills
@@ -281,7 +341,7 @@ fn area_limits(distance: f32) -> (f32, f32) {
 /// frames at every tolerance; those came out 0.62 to 1.36 times the
 /// estimate, and within one frame they follow it more closely than they
 /// follow the frame's `Fast` files, which cost fifty times as much.
-fn estimated_bytes(frame: &[[u8; 3]], width: usize) -> f64 {
+pub(crate) fn estimated_bytes(frame: &[[u8; 3]], width: usize) -> f64 {
     const SOURCES: usize = 5;
     let mut counts = [[0u32; SOURCES]; 16];
     let mut fresh: HashMap<u32, u32> = HashMap::new();
@@ -350,40 +410,31 @@ const PROBE_SLACK: f64 = 1.15;
 /// A slower tier's file is at least this share of the `Medium` one.
 const SLOW_SHARE: f64 = 0.85;
 
-/// The palette file of a flat-art frame, when it is no larger than the
-/// frame's `lossy` file of that many bytes; `None` for any other frame.
-///
-/// The distance sets the palette: its tolerance is
-/// [`TOLERANCE_PER_DISTANCE`] times `distance`, or the widest below that
-/// within the [`area_limits`], so that the file and the picture follow the
-/// distance as the lossy ones do, down to the frame itself at the smallest
-/// distances. On such art that palette is the better picture of the two
-/// at fewer bytes, until its fills would merge; past that the palette stays
-/// as it is and the lossy file takes over once it is the smaller.
-///
-/// `code` is the lossless coder at a given speed. [`estimated_bytes`]
-/// gives up the frames that are far from fitting before any is coded.
-pub(crate) fn search<E>(
+/// Which of `pixels` sit within a few levels of one of the fill colors of
+/// `page`, a part of them. `None` when the page is not flat art.
+pub(crate) fn fill_mask(page: &[[u8; 3]], pixels: &[[u8; 3]]) -> Option<Vec<bool>> {
+    let colors = Colors::new(page).filter(Colors::is_palette_art)?;
+    let fill_of = colors.fill_of(&colors.fills(DETECT_TOLERANCE), DETECT_TOLERANCE);
+    let mut mask = Vec::with_capacity(pixels.len());
+    for run in pixels.chunk_by(|a, b| a == b) {
+        mask.resize(mask.len() + run.len(), fill_of.contains_key(&key(run[0])));
+    }
+    Some(mask)
+}
+
+/// The frame as the palette of `distance` holds it: quantized at
+/// [`TOLERANCE_PER_DISTANCE`] times `distance`, or at the widest tolerance
+/// below that within the [`area_limits`], down to the frame itself. `None`
+/// for a frame that is not flat art.
+pub(crate) fn palette_frame(
     pixels: &[[u8; 3]],
     width: usize,
     height: usize,
     distance: f32,
-    lossy: usize,
-    speed: Speed,
-    mut code: impl FnMut(&[[u8; 3]], usize, usize, Speed) -> Result<Vec<u8>, E>,
-) -> Result<Option<Vec<u8>>, E> {
-    let Some(colors) = Colors::new(pixels) else {
-        return Ok(None);
-    };
-    // Two colors and gray line art take exact paths of their own.
-    if colors.counted.len() <= 2
-        || colors
-            .counted
-            .iter()
-            .all(|&([r, g, b], _)| r == g && g == b)
-        || !colors.is_flat_art()
-    {
-        return Ok(None);
+) -> Option<std::borrow::Cow<'_, [[u8; 3]]>> {
+    let colors = Colors::new(pixels)?;
+    if !colors.is_palette_art() {
+        return None;
     }
     // The widest tolerance up to the distance's own within the limits: the
     // error of whole areas grows with the tolerance, steeply once two
@@ -406,15 +457,56 @@ pub(crate) fn search<E>(
             }
         }
     }
-    let frame = quantized.as_deref().unwrap_or(pixels);
+    Some(match quantized {
+        Some(frame) => std::borrow::Cow::Owned(frame),
+        None => std::borrow::Cow::Borrowed(pixels),
+    })
+}
+
+/// The palette file of a flat-art frame, when it is no larger than the
+/// frame's `lossy` file of that many bytes; `None` for any other frame.
+///
+/// The distance sets the palette: its tolerance is
+/// [`TOLERANCE_PER_DISTANCE`] times `distance`, or the widest below that
+/// within the [`area_limits`], so that the file and the picture follow the
+/// distance as the lossy ones do, down to the frame itself at the smallest
+/// distances. On such art that palette is the better picture of the two
+/// at fewer bytes, until its fills would merge; past that the palette stays
+/// as it is and the lossy file takes over once it is the smaller.
+///
+/// `code` is the lossless coder of a frame, or of the part of it at the
+/// given origin, at a given speed. [`estimated_bytes`]
+/// gives up the frames that are far from fitting before any is coded.
+/// `side` gives what the file carries beyond the frame (an alpha channel),
+/// in estimated bytes, asked only of flat art; a crop carries its share of
+/// it by area. `estimate_max`, when given, gives the frame up at a lower
+/// ratio of estimate to `lossy` than the speed's own.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search<E>(
+    pixels: &[[u8; 3]],
+    width: usize,
+    height: usize,
+    distance: f32,
+    lossy: usize,
+    side: impl FnOnce() -> f64,
+    estimate_max: Option<f64>,
+    speed: Speed,
+    mut code: impl FnMut(&[[u8; 3]], (usize, usize), usize, usize, Speed) -> Result<Vec<u8>, E>,
+) -> Result<Option<Vec<u8>>, E> {
+    let Some(frame) = palette_frame(pixels, width, height, distance) else {
+        return Ok(None);
+    };
+    let frame = &*frame;
+    let side = side();
     // A screenshot or a page of text is flat too, and its lossless frame
     // larger than the lossy one at any tolerance.
-    let estimate = estimated_bytes(frame, width);
+    let estimate = estimated_bytes(frame, width) + side;
     let give_up = if speed == Speed::Medium {
         ESTIMATE_MAX_MEDIUM
     } else {
         ESTIMATE_MAX
     };
+    let give_up = estimate_max.map_or(give_up, |max| give_up.min(max));
     if estimate > lossy as f64 * give_up {
         return Ok(None);
     }
@@ -427,8 +519,9 @@ pub(crate) fn search<E>(
         let crop: Vec<[u8; 3]> = (y0..y0 + crop_h)
             .flat_map(|y| frame[y * width + x0..][..crop_w].iter().copied())
             .collect();
-        let medium = code(&crop, crop_w, crop_h, Speed::Medium)?.len();
-        let ratio = medium as f64 / estimated_bytes(&crop, crop_w).max(1.0);
+        let medium = code(&crop, (x0, y0), crop_w, crop_h, Speed::Medium)?.len();
+        let crop_side = side * (crop_w * crop_h) as f64 / (width * height) as f64;
+        let ratio = medium as f64 / (estimated_bytes(&crop, crop_w) + crop_side).max(1.0);
         if estimate * ratio > lossy as f64 * PROBE_SLACK {
             return Ok(None);
         }
@@ -437,13 +530,13 @@ pub(crate) fn search<E>(
     // leaves the outcome open, a Medium file decides first.
     let mut coded = None;
     if speed > Speed::Medium && estimate > lossy as f64 * SLOW_SHARE {
-        let medium = code(frame, width, height, Speed::Medium)?;
+        let medium = code(frame, (0, 0), width, height, Speed::Medium)?;
         if medium.len() as f64 * SLOW_SHARE > lossy as f64 {
             return Ok(None);
         }
         coded = Some(medium);
     }
-    let last = code(frame, width, height, speed)?;
+    let last = code(frame, (0, 0), width, height, speed)?;
     let coded = match coded {
         Some(medium) if medium.len() < last.len() => medium,
         _ => last,

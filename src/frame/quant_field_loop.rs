@@ -137,7 +137,9 @@ pub(super) fn run_quant_field_loop(
     if xb < TILE_BLOCKS || yb < TILE_BLOCKS {
         return None;
     }
-    let reference = crate::ssimulacra2::Ssimulacra2Reference::new(opsin)?;
+    let judge_alpha = ctx.judge_alpha.get();
+    let reference =
+        crate::ssimulacra2::Ssimulacra2Reference::judged(opsin, judge_alpha.map(|a| (a, (0, 0))))?;
     let blocks_per_dc = K_DC_GROUP_DIM / K_BLOCK_DIM;
 
     let group_map = LoopGroupMap::new(w, h, group_coords, ac_tasks);
@@ -2257,7 +2259,11 @@ pub(super) fn run_quant_field_loop(
             let y1 = ((gy + 1) * K_GROUP_DIM + margin).min(h);
             let source = super::dc_polish::crop(opsin, x0, y0, x1, y1);
             let baseline = Arc::new(super::dc_polish::crop(&recon, x0, y0, x1, y1));
-            let state = crate::ssimulacra2::Ssimulacra2Reference::new(&source)?.state(&baseline);
+            let state = crate::ssimulacra2::Ssimulacra2Reference::judged(
+                &source,
+                judge_alpha.map(|a| (a, (x0, y0))),
+            )?
+            .state(&baseline);
             // Both deficits are means over the judged pixels: a change
             // weighs more in the crop than in the frame the exchange rates
             // were measured on.

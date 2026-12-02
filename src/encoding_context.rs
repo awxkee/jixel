@@ -95,6 +95,10 @@ pub(crate) struct EncodingContext {
     pub(crate) splines: bool,
     #[cfg(feature = "splines")]
     pub(crate) edge_splines: bool,
+    /// Bits an edge pair's side cost must be outsaved by, as a multiple
+    /// (see `splines::edge_select`).
+    #[cfg(feature = "splines")]
+    pub(crate) edge_side_margin: f64,
     /// Experimental bright/dark dot coding (see `EncodeConfig::dots`).
     #[cfg(feature = "splines")]
     pub(crate) dots: bool,
@@ -141,6 +145,10 @@ pub(crate) struct EncodingContext {
     /// Later frames over this saved base frame (ink or crop frames), for
     /// the edge-preserving filter fit (see `EncodeConfig::patch_epf`).
     pub(crate) epf_overlay: Option<crate::epf_filter::EpfOverlay>,
+    /// The page of flat art the frame copies its ground from (see
+    /// `palette_base`): written ahead of the frame, which takes no other
+    /// patches.
+    pub(crate) patch_page: Option<crate::patches::PatchPage>,
     /// Glyphs recurring over different backgrounds share one blend-above
     /// template (color and coverage) in frames that carry an 8-bit alpha
     /// channel (see `EncodeConfig::glyph_templates`).
@@ -178,6 +186,10 @@ pub(crate) struct EncodingContext {
     /// Per-block quant-field multipliers from the frame's alpha (blocks per
     /// row, row-major factors): color under low alpha is coarser.
     pub(crate) alpha_aq: std::sync::OnceLock<(usize, Vec<f32>)>,
+    /// The frame's opacity for the closed-loop judges (`ExtraSlow`): their
+    /// errors count as much as the composite shows them.
+    #[cfg(feature = "extraslow")]
+    pub(crate) judge_alpha: std::sync::OnceLock<crate::ssimulacra2::JudgeAlpha>,
     /// Coverage (0..1) of the layer blended over this frame, per pixel: the
     /// final image shows `1 - coverage` of this frame's colors.
     #[cfg(feature = "splines")]
@@ -640,6 +652,8 @@ impl EncodingContext {
             #[cfg(feature = "splines")]
             edge_splines: false,
             #[cfg(feature = "splines")]
+            edge_side_margin: crate::splines::EDGE_SIDE_MARGIN,
+            #[cfg(feature = "splines")]
             dots: false,
             xyb,
             coding: crate::coding::CodingTransform::Xyb,
@@ -654,6 +668,8 @@ impl EncodingContext {
             ],
             aq_source: std::sync::OnceLock::new(),
             alpha_aq: std::sync::OnceLock::new(),
+            #[cfg(feature = "extraslow")]
+            judge_alpha: std::sync::OnceLock::new(),
             #[cfg(feature = "splines")]
             overlay_coverage: None,
             extra_step: 1,
@@ -665,6 +681,7 @@ impl EncodingContext {
             alpha_patches: false,
             patch_epf: false,
             epf_overlay: None,
+            patch_page: None,
             glyph_templates: false,
             patch_lite: false,
             template_probe: None,

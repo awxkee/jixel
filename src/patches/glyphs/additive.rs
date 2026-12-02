@@ -176,6 +176,7 @@ pub(crate) fn plan_additive_glyphs(
         &keys,
         Some(&ground),
         MIN_CONTRAST_LEVELS * scale[0],
+        false,
     );
     drop((ink, keys, ground));
     let (shapes, label) = components.into_shapes(Vec::new());

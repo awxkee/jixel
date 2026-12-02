@@ -750,7 +750,10 @@ pub(crate) fn write_splines(set: &SplineSet, scratch: &mut CoderScratch, w: &mut
 
 /// Add edge detail only after the native transform layout is available.
 /// A rejected trial restores the source exactly and returns no replacement set.
-pub(crate) use edge_select::{EdgeView, select_edges};
+pub(crate) use edge_select::{
+    DEFAULT_ON_SIDE_COST_MARGIN as DEFAULT_ON_EDGE_SIDE_MARGIN, EdgeView,
+    SIDE_COST_MARGIN as EDGE_SIDE_MARGIN, select_edges,
+};
 
 /// The decoder adds this luma layer after filtering the VarDCT base. Render
 /// sparse 8x8 tiles to avoid allocating a second three-channel image.

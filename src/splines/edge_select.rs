@@ -47,7 +47,9 @@ use crate::shared_sort::SharedSort;
 // The scalar first-pass model cannot predict the later learned-price RDOQ or
 // final entropy contexts exactly. Require a rate reserve before spending any
 // spline bits.
-const SIDE_COST_MARGIN: f64 = 1.15;
+pub(crate) const SIDE_COST_MARGIN: f64 = 1.15;
+/// The reserve where `ExtraSlow` turns edge pairs on unasked
+pub(crate) const DEFAULT_ON_SIDE_COST_MARGIN: f64 = 1.5;
 const FIRST_SECTION_RESERVE: f64 = 16.0;
 // A local distortion change is credited as this fraction of the local rate
 // per relative change: the pair is drawn after EPF and restores edge
@@ -384,7 +386,7 @@ pub(crate) fn select_edges(
                 + DISTORTION_ELASTICITY
                     * before.rate
                     * (1.0 - after.distortion / before.distortion)
-                - SIDE_COST_MARGIN * (bits - current_bits).max(0.0)
+                - ctx.edge_side_margin * (bits - current_bits).max(0.0)
                 - reserve;
             if saving.is_finite() && saving > best_saving {
                 best_saving = saving;

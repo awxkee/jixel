@@ -98,6 +98,10 @@ pub(super) fn encode_frame_vardct(
         )?;
         #[cfg(feature = "splines")]
         drop(spline_candidates);
+        let prepared = match &ctx.patch_page {
+            Some(page) => prepared.over_page(page),
+            None => prepared,
+        };
         return prepared.encode(ctx, scratch, distance, alpha, coeff_shifts, writer);
     }
 

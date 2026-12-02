@@ -851,11 +851,16 @@ impl Tournament {
                 arms.push(packed.source());
             }
             if screen {
-                let mut values = palette.source(frame.xsize, frame.ysize);
-                values.value_tree = true;
-                arms.push(values);
+                // The value tree on the plain index image only where no
+                // packed one exists: on 16 screen pages it was the smallest
+                // file once (a 1.4 kB page, by 17 bytes) and its learn and
+                // write took a quarter of their encodes.
                 if let Some(packed) = &packed {
                     let mut values = packed.source();
+                    values.value_tree = true;
+                    arms.push(values);
+                } else {
+                    let mut values = palette.source(frame.xsize, frame.ysize);
                     values.value_tree = true;
                     arms.push(values);
                 }

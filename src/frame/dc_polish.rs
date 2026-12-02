@@ -495,7 +495,9 @@ fn polish_tile(
     );
     let (reference, cv_reference) = {
         let source = crop(source, pixel0.0, pixel0.1, pixel1.0, pixel1.1);
-        let Some(judges) = Ssimulacra2Reference::new(&source).zip(CvvdpArbiter::prepare(&source))
+        let alpha = frame.ctx.judge_alpha.get().map(|a| (a, pixel0));
+        let Some(judges) =
+            Ssimulacra2Reference::judged(&source, alpha).zip(CvvdpArbiter::prepare(&source))
         else {
             return Vec::new();
         };

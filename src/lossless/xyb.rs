@@ -376,6 +376,39 @@ pub(crate) fn encode_frame_lossless_xyb_crop(
     );
 }
 
+/// The page of flat art under a lossy frame (see `palette_base`): XYB
+/// lattice ints as a crop frame's, the size of the image, saved to
+/// reference `slot` and never shown; the lossy frame copies from it.
+pub(crate) fn encode_frame_lossless_xyb_page(
+    linear: &Image3Si,
+    slot: u32,
+    speed: crate::Speed,
+    decoding_speed: crate::DecodingSpeed,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+    writer: &mut BitWriter,
+) {
+    encode_frame_lossless_core(
+        linear,
+        None,
+        LosslessSettings {
+            max_bits: 13 + crate::xyb::CROP_LATTICE_SCALE.ilog2(),
+            lossy_layer: true,
+            ..LosslessSettings::rgb8(speed, decoding_speed)
+        },
+        ModularFrameKind::XybReferenceOnly {
+            width: linear.xsize(),
+            height: linear.ysize(),
+            slot,
+            fine: true,
+        },
+        true,
+        pool,
+        scratch,
+        writer,
+    );
+}
+
 /// One lossless 8-bit RGB(+alpha) frame of a layered codestream.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_frame_lossless_layer(
@@ -472,6 +505,7 @@ pub(crate) fn encode_modular_xyb_atlas_tree_slot(
             width: xsize,
             height: ysize,
             slot,
+            fine: false,
         },
         false,
         pool,

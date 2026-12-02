@@ -28,6 +28,7 @@
  */
 #![allow(clippy::explicit_counter_loop)]
 
+use crate::thread_pool::ThreadPool;
 use crate::{
     ColorSpace, EncodeError, Orientation, Primaries, RenderingIntent, TransferFunction, WhitePoint,
 };
@@ -65,6 +66,10 @@ pub struct FlMeta {
     pub exif: Option<Vec<u8>>,
     /// XMP packet, embedded unchanged via an uncompressed `xml ` container box.
     pub xmp: Option<Vec<u8>>,
+    /// Worker-thread count (default: available parallelism). Output is
+    /// byte-identical for every count; images of a single 256x256 group
+    /// always encode on the calling thread.
+    pub num_threads: usize,
 }
 impl Default for FlMeta {
     fn default() -> Self {
@@ -79,6 +84,7 @@ impl Default for FlMeta {
             icc: None,
             exif: None,
             xmp: None,
+            num_threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
         }
     }
 }
@@ -109,6 +115,11 @@ impl FlMeta {
             transfer: TransferFunction::Linear,
             ..Self::default()
         }
+    }
+    /// Set the worker-thread count (see [`FlMeta::num_threads`]).
+    pub fn with_num_threads(mut self, n: usize) -> Self {
+        self.num_threads = n;
+        self
     }
     /// Display-P3 (P3 primaries, sRGB transfer).
     pub fn display_p3() -> Self {
@@ -445,17 +456,20 @@ fn fill_color_planes<T: Copy + Into<i32>, const CHANNELS: usize>(
     }
 }
 
-fn build_planes_from<T: Copy + Into<i32>>(img: &[T], n: usize, nb: usize) -> Vec<Vec<i32>> {
-    let mut planes = vec![vec![0i32; n]; nb];
-    match planes.as_mut_slice() {
+/// Deinterleave (and YCoCg-transform) `img` into `planes`, which cover the
+/// same pixels as `img`.
+fn fill_planes<T: Copy + Into<i32>>(img: &[T], planes: &mut [&mut [i32]]) {
+    match planes {
         [gray] => {
             for (value, &src) in gray.iter_mut().zip(img) {
                 *value = src.into();
             }
         }
         [gray, alpha] => {
-            for ((value, a), &[src, opacity]) in
-                gray.iter_mut().zip(alpha).zip(img.as_chunks::<2>().0)
+            for ((value, a), &[src, opacity]) in gray
+                .iter_mut()
+                .zip(alpha.iter_mut())
+                .zip(img.as_chunks::<2>().0)
             {
                 *value = src.into();
                 *a = opacity.into();
@@ -465,22 +479,43 @@ fn build_planes_from<T: Copy + Into<i32>>(img: &[T], n: usize, nb: usize) -> Vec
         [r, g, b, alpha] => fill_color_planes(img.as_chunks::<4>().0, [r, g, b], alpha),
         _ => unreachable!(),
     }
-    planes
 }
-fn build_planes_u8(img: &[u8], w: usize, h: usize, nb: usize) -> Vec<Vec<i32>> {
-    if nb == 3 {
-        let mut planes = [vec![0; w * h], vec![0; w * h], vec![0; w * h]];
-        crate::lossless::rct_simd::rgb8_to_ycocg(
-            img.as_chunks::<3>().0,
-            planes.each_mut().map(Vec::as_mut_slice),
-        );
-        Vec::from(planes)
-    } else {
-        build_planes_from(img, w * h, nb)
+
+fn fill_planes_u8(img: &[u8], planes: &mut [&mut [i32]]) {
+    match planes {
+        [r, g, b] => crate::lossless::rct_simd::rgb8_to_ycocg(img.as_chunks::<3>().0, [r, g, b]),
+        _ => fill_planes(img, planes),
     }
 }
-fn build_planes_u16(img: &[u16], w: usize, h: usize, nb: usize) -> Vec<Vec<i32>> {
-    build_planes_from(img, w * h, nb)
+
+/// Pixels per plane-building band: one 256x256 group's worth.
+const PLANE_BAND: usize = 1 << 16;
+
+/// Build `nb` planes of `n` pixels from interleaved `img`, filling disjoint
+/// pixel bands on the pool.
+fn build_planes<T: Copy + Sync>(
+    pool: &ThreadPool,
+    img: &[T],
+    n: usize,
+    nb: usize,
+    fill: impl Fn(&[T], &mut [&mut [i32]]) + Sync,
+) -> Vec<Vec<i32>> {
+    // Zeroed allocations stay lazy, so the page faults land in the workers.
+    let mut planes: Vec<Vec<i32>> = (0..nb).map(|_| vec![0i32; n]).collect();
+    let mut chunks: Vec<_> = planes
+        .iter_mut()
+        .map(|p| p.chunks_mut(PLANE_BAND))
+        .collect();
+    let mut bands: Vec<Vec<&mut [i32]>> = (0..n.div_ceil(PLANE_BAND))
+        .map(|_| chunks.iter_mut().map(|c| c.next().unwrap()).collect())
+        .collect();
+    pool.for_each_mut(&mut bands, |band, band_planes| {
+        let start = band * PLANE_BAND * nb;
+        let len = band_planes[0].len() * nb;
+        fill(&img[start..start + len], band_planes);
+    });
+    drop(bands);
+    planes
 }
 #[inline]
 fn pack_signed(v: i32) -> u32 {
@@ -932,6 +967,7 @@ fn bd_limits(bits: u32, ycocg: bool) -> (usize, [u8; 20], [u8; 20]) {
     (ns, mn, mx)
 }
 fn build_codes(
+    pool: &ThreadPool,
     planes: &[Vec<i32>],
     w: usize,
     h: usize,
@@ -941,11 +977,12 @@ fn build_codes(
     bits: u32,
 ) -> Vec<PrefixCode> {
     let effort = 2;
-    let mut row_scratch = PlaneScratch::new();
     let (num_symbols, mn, mx) = bd_limits(bits, nb > 2);
-    let mut rc = [[0u64; 19]; 4];
-    let mut lc = [[0u64; 33]; 4];
-    for g in 0..ngx * ngy {
+    // Integer counts sum in any order, so per-group partials keep the codes
+    // independent of the thread count.
+    let partial = pool.map(ngx * ngy, |g| {
+        let mut rc = [[0u64; 19]; 4];
+        let mut lc = [[0u64; 33]; 4];
         let xg = g % ngx;
         let yg = g / ngx;
         let x0 = xg * 256;
@@ -957,6 +994,7 @@ fn build_codes(
         let y_count = num_rows.min(ys.saturating_sub(y_begin + 1));
         let x_max = xs / 8 * 8;
         if y_count > 0 && x_max > 0 {
+            let mut row_scratch = PlaneScratch::new();
             for c in 0..nb {
                 let mut coll = Collector {
                     raw: &mut rc[c],
@@ -973,6 +1011,19 @@ fn build_codes(
                     1 + y_count,
                     &mut row_scratch,
                 );
+            }
+        }
+        (rc, lc)
+    });
+    let mut rc = [[0u64; 19]; 4];
+    let mut lc = [[0u64; 33]; 4];
+    for (grc, glc) in &partial {
+        for c in 0..4 {
+            for (sum, v) in rc[c].iter_mut().zip(&grc[c]) {
+                *sum += v;
+            }
+            for (sum, v) in lc[c].iter_mut().zip(&glc[c]) {
+                *sum += v;
             }
         }
     }
@@ -1071,9 +1122,11 @@ pub fn encode_fast_lossless(
             got: img.len(),
         });
     }
+    let pool = fl_pool(w, h, meta);
     finalize_fl(
         encode_planes(
-            &build_planes_u8(img, w, h, nb),
+            &pool,
+            &build_planes(&pool, img, w * h, nb, fill_planes_u8),
             w,
             h,
             nb,
@@ -1108,9 +1161,11 @@ pub fn encode_fast_lossless_u16(
             got: img.len(),
         });
     }
+    let pool = fl_pool(w, h, meta);
     finalize_fl(
         encode_planes(
-            &build_planes_u16(img, w, h, nb),
+            &pool,
+            &build_planes(&pool, img, w * h, nb, fill_planes::<u16>),
             w,
             h,
             nb,
@@ -1124,8 +1179,21 @@ pub fn encode_fast_lossless_u16(
     )
 }
 
+/// One worker per 256x256 group at most: a single-group image is one
+/// bitstream and stays on the calling thread.
+fn fl_pool(w: usize, h: usize, meta: &FlMeta) -> ThreadPool {
+    let groups = w.div_ceil(256) * h.div_ceil(256);
+    let threads = if groups == 1 {
+        1
+    } else {
+        meta.num_threads.clamp(1, groups)
+    };
+    ThreadPool::new_lossless(threads)
+}
+
 /// Assemble the JXL codestream from pre-built i32 planes. Shared by both entries.
 fn encode_planes(
+    pool: &ThreadPool,
     planes: &[Vec<i32>],
     w: usize,
     h: usize,
@@ -1140,8 +1208,7 @@ fn encode_planes(
     let onegroup = ngx == 1 && ngy == 1;
     let ndg = w.div_ceil(2048) * h.div_ceil(2048);
     let num_ac = ngx * ngy;
-    let hcode = build_codes(planes, w, h, nb, ngx, ngy, bits);
-    let mut row_scratch = PlaneScratch::new();
+    let hcode = build_codes(pool, planes, w, h, nb, ngx, ngy, bits);
     let mut lfg = BitWriter::allocate(100000 + if onegroup { w * h * 32 * nb } else { 0 });
     dc_global_common(onegroup, w, h, &hcode, &mut lfg);
     if nb > 2 {
@@ -1158,7 +1225,17 @@ fn encode_planes(
                 code: &hcode[c],
                 out: &mut lfg,
             };
-            process_plane(&mut enc, &planes[c], w, 0, 0, w, 0, h, &mut row_scratch);
+            process_plane(
+                &mut enc,
+                &planes[c],
+                w,
+                0,
+                0,
+                w,
+                0,
+                h,
+                &mut PlaneScratch::new(),
+            );
         }
         let gsize = (lfg.bytes_written * 8 + lfg.bits_in_buffer).div_ceil(8);
         let mut hdr = BitWriter::allocate(4000);
@@ -1175,33 +1252,43 @@ fn encode_planes(
     let num_groups = 2 + ndg + num_ac;
     let mut gsizes = vec![0usize; num_groups];
     gsizes[0] = lfg.bytes_written;
-    let ac_sections = {
-        let mut ac_sections: Vec<Vec<u8>> = Vec::with_capacity(num_ac);
-        let mut gw = BitWriter::allocate(0);
-        for g in 0..num_ac {
-            let xg = g % ngx;
-            let yg = g / ngx;
-            let x0 = xg * 256;
-            let y0 = yg * 256;
-            let xs = (w - x0).min(256);
-            let ys = (h - y0).min(256);
-            gw.reset(xs * ys * nb * 40 + 100000);
-            gw.write(1, 1);
-            gw.write(1, 1);
-            gw.write(2, 0b00);
-            for c in 0..nb {
-                let mut enc = Encoder {
-                    code: &hcode[c],
-                    out: &mut gw,
-                };
-                process_plane(&mut enc, &planes[c], w, x0, y0, xs, 0, ys, &mut row_scratch);
-            }
-            gw.zero_pad_to_byte();
-            gsizes[2 + ndg + g] = gw.bytes_written;
-            ac_sections.push(gw.data[..gw.bytes_written].to_vec());
+    // Writers go back to a free list so each worker reuses one buffer; the
+    // sections are independent bitstreams, so the output never depends on
+    // the thread count.
+    let writers = std::sync::Mutex::new(Vec::<BitWriter>::new());
+    let ac_sections = pool.map(num_ac, |g| {
+        let xg = g % ngx;
+        let yg = g / ngx;
+        let x0 = xg * 256;
+        let y0 = yg * 256;
+        let xs = (w - x0).min(256);
+        let ys = (h - y0).min(256);
+        let mut gw = writers
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| BitWriter::allocate(0));
+        let mut row_scratch = PlaneScratch::new();
+        gw.reset(xs * ys * nb * 40 + 100000);
+        gw.write(1, 1);
+        gw.write(1, 1);
+        gw.write(2, 0b00);
+        for c in 0..nb {
+            let mut enc = Encoder {
+                code: &hcode[c],
+                out: &mut gw,
+            };
+            process_plane(&mut enc, &planes[c], w, x0, y0, xs, 0, ys, &mut row_scratch);
         }
-        ac_sections
-    };
+        gw.zero_pad_to_byte();
+        let section = gw.data[..gw.bytes_written].to_vec();
+        writers.lock().unwrap().push(gw);
+        section
+    });
+    drop(writers);
+    for (size, sec) in gsizes[2 + ndg..].iter_mut().zip(&ac_sections) {
+        *size = sec.len();
+    }
     let mut hdr = BitWriter::allocate(64 + num_groups * 40);
     prepare_header(&mut hdr, w, h, nb, cs, bits, meta, &gsizes, &mut scratch);
     let mut out = Vec::with_capacity(hdr.bytes_written + gsizes.iter().sum::<usize>());
@@ -1274,6 +1361,28 @@ mod tests {
             Err(EncodeError::InputLength { .. })
         ));
     }
+    #[test]
+    fn output_independent_of_thread_count() {
+        // Multi-group, ragged edges, and more than one plane band.
+        let (w, h) = (600, 300);
+        for &(cs, alpha) in &[(Gray, false), (Gray, true), (Rgb, false), (Rgb, true)] {
+            let nb = (if cs == Gray { 1 } else { 3 }) + alpha as usize;
+            let img = ramp8(w, h, nb);
+            let img16 = ramp16(w, h, nb, 12);
+            let encode = |threads| {
+                let meta = FlMeta::srgb().with_num_threads(threads);
+                (
+                    encode_fast_lossless(&img, w, h, cs, alpha, &meta).unwrap(),
+                    encode_fast_lossless_u16(&img16, w, h, cs, alpha, 12, &meta).unwrap(),
+                )
+            };
+            let serial = encode(1);
+            for threads in [2, 5] {
+                assert!(encode(threads) == serial, "cs={cs:?} a={alpha} t={threads}");
+            }
+        }
+    }
+
     #[test]
     fn encodes_edge_dimensions() {
         for &(w, h) in &[

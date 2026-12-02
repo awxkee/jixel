@@ -52,6 +52,8 @@ fn glyph_params(min_occurrences: usize) -> GlyphParams {
         coarse: 1,
         min_contrast: 0,
         singles_min_cover: 0.0,
+        cut_flat_links: false,
+        near_steps: 0,
     }
 }
 
@@ -89,6 +91,33 @@ fn glyph_page() -> Image3F {
     }
     stamp(150, 80, 6, 6, 1.0);
     img
+}
+
+#[test]
+fn near_steps_merge_a_glyph_one_level_off_into_its_group() {
+    let mut img = glyph_page();
+    // One occurrence of the 5x7 mark is a lattice step lighter at one pixel.
+    img.plane_row_mut(1, 37 + 3)[130 + 2] += 1.0 / 512.0;
+    let positions = |near_steps: i32| -> Vec<usize> {
+        let params = GlyphParams {
+            near_steps,
+            ..glyph_params(2)
+        };
+        let plan = find_lossy_glyph_patches(&glyph_ctx(), &img, &params).expect("plan");
+        assert_glyph_plan_reconstructs(&img, &plan);
+        let mut counts: Vec<usize> = plan
+            .references
+            .iter()
+            .filter(|r| (r.width, r.height) == (5, 7))
+            .map(|r| r.positions.len())
+            .collect();
+        counts.sort_unstable();
+        counts
+    };
+    // Identical shapes only: the odd occurrence is unrepeated and dropped.
+    assert_eq!(positions(0), [5]);
+    // Within four steps it joins the other five.
+    assert_eq!(positions(4), [6]);
 }
 
 /// kAdd semantics: base + decoded patches must give the image back up to

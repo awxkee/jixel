@@ -66,6 +66,14 @@ pub(crate) fn encode_frame(
             linear.xsize(),
             linear.ysize(),
         ));
+        #[cfg(feature = "extraslow")]
+        if ctx.speed.effort().aq_closed_loop() {
+            let _ = ctx.judge_alpha.set(crate::adaptive_quant::judge_alpha(
+                alpha,
+                linear.xsize(),
+                linear.ysize(),
+            ));
+        }
     }
     if !ctx.coding.is_xyb() {
         // Non-XYB planes skip every XYB content heuristic: they read as

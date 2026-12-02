@@ -941,6 +941,42 @@ mod tests {
 /// Coarsest quant-field multiplier of a partially transparent block.
 const ALPHA_AQ_FLOOR: f32 = 0.1;
 
+/// The weight of a fully transparent pixel in the closed-loop judge: a
+/// little of the plain judge keeps the loop steering on soft, image-wide
+/// alpha. 18 RGBA images at `ExtraSlow`, BD SS2 vs the plain judge: no floor
+/// −2.76 (glow +2.9), 0.1 −2.97 with no loss, 0.25 −2.54.
+#[cfg(feature = "extraslow")]
+const JUDGE_ALPHA_FLOOR: f32 = 0.1;
+
+/// Per-pixel weight of `alpha` for the closed-loop judge (see
+/// [`crate::ssimulacra2::JudgeAlpha`]): opacity scaled so the most opaque
+/// pixel weighs 1, over [`JUDGE_ALPHA_FLOOR`]. Unscaled, an image that is
+/// nowhere opaque leaves the loop a deficit too small to steer by (a plane
+/// peaking at alpha 8 spent +30 % bytes for nothing).
+#[cfg(feature = "extraslow")]
+pub(crate) fn judge_alpha(
+    alpha: &crate::encode_image::AlphaPlane,
+    xsize: usize,
+    ysize: usize,
+) -> crate::ssimulacra2::JudgeAlpha {
+    use crate::encode_image::AlphaPlane;
+    let mut weights: Vec<f32> = match alpha {
+        AlphaPlane::U8(data) => data.iter().map(|&a| f32::from(a)).collect(),
+        AlphaPlane::U16 { data, .. } => data.iter().map(|&a| f32::from(a)).collect(),
+        AlphaPlane::F32(data) => data
+            .iter()
+            .map(|&bits| f32::from_bits(bits as u32).clamp(0.0, 1.0))
+            .map(|a| if a.is_nan() { 0.0 } else { a })
+            .collect(),
+    };
+    let peak = weights.iter().copied().fold(0.0f32, f32::max);
+    let scale = if peak > 0.0 { peak.recip() } else { 0.0 };
+    weights
+        .iter_mut()
+        .for_each(|w| *w = JUDGE_ALPHA_FLOOR + (1.0 - JUDGE_ALPHA_FLOOR) * *w * scale);
+    crate::ssimulacra2::JudgeAlpha::new(xsize, ysize, weights)
+}
+
 /// Quant-field multiplier of each 8x8 block from the alpha its color is
 /// composited with: the block's largest alpha, at least [`ALPHA_AQ_FLOOR`].
 /// A pixel's color error reaches the viewer scaled by its alpha, so the
