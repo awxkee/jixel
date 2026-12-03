@@ -192,7 +192,6 @@ pub(super) fn encode_frame_core(
         let eligible = eligible
             && splines.is_none()
             && !ctx.splines
-            && !ctx.edge_splines
             && !ctx.dots
             && ctx.overlay_coverage.is_none();
         if eligible && let Some(source @ (AlphaPlane::U8(_) | AlphaPlane::U16 { .. })) = alpha {
@@ -512,7 +511,6 @@ fn encode_frame_core_masks(
     let eligible = eligible
         && splines.is_none()
         && !ctx.splines
-        && !ctx.edge_splines
         && !ctx.dots
         && ctx.overlay_coverage.is_none();
     let plan = eligible

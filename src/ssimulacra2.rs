@@ -54,6 +54,76 @@ pub(crate) fn linear_of_xyb(img: &Image3F) -> [Vec<f32>; 3] {
     out
 }
 
+/// Per-pixel opacity (0..1) of the frame the closed loop judges. A judge
+/// built with it scores the reconstruction blended back toward the source
+/// by `1 - opacity`: an error counts as much as the composite shows it.
+pub(crate) struct JudgeAlpha {
+    width: usize,
+    height: usize,
+    weights: Vec<f32>,
+}
+
+impl JudgeAlpha {
+    /// Opacity in frame order, `width * height` values in 0..=1.
+    pub(crate) fn new(width: usize, height: usize, weights: Vec<f32>) -> Self {
+        debug_assert_eq!(weights.len(), width * height);
+        Self {
+            width,
+            height,
+            weights,
+        }
+    }
+}
+
+/// The source's linear RGB and the opacity of a judged crop.
+struct Blend {
+    source: [Vec<f32>; 3],
+    weights: Vec<f32>,
+}
+
+impl Blend {
+    /// `None` where the crop is opaque throughout: the blend would leave
+    /// every pixel as it is.
+    fn new(
+        alpha: &JudgeAlpha,
+        (ox, oy): (usize, usize),
+        source: [Vec<f32>; 3],
+        w: usize,
+        h: usize,
+    ) -> Option<Self> {
+        if ox + w > alpha.width || oy + h > alpha.height {
+            return None;
+        }
+        let rows = || (oy..oy + h).map(|y| &alpha.weights[y * alpha.width + ox..][..w]);
+        if rows().all(|row| row.iter().all(|&a| a >= 1.0)) {
+            return None;
+        }
+        let weights = rows().flatten().copied().collect();
+        Some(Self { source, weights })
+    }
+
+    /// Blends the pixels `xs` of row `y` of `linear` (width `w`).
+    fn apply_row(
+        &self,
+        linear: &mut [Vec<f32>; 3],
+        w: usize,
+        y: usize,
+        xs: std::ops::Range<usize>,
+    ) {
+        let weights = &self.weights[y * w..][xs.clone()];
+        for (plane, source) in linear.iter_mut().zip(&self.source) {
+            let span = y * w + xs.start..y * w + xs.end;
+            for ((v, &s), &a) in plane[span.clone()]
+                .iter_mut()
+                .zip(&source[span])
+                .zip(weights)
+            {
+                *v = s + a * (*v - s);
+            }
+        }
+    }
+}
+
 fn planes(linear: &[Vec<f32>; 3], w: usize, h: usize) -> RgbImage<'_> {
     RgbImage::linear_rgb([&linear[0], &linear[1], &linear[2]], w, h, w)
         .expect("frame-sized linear planes")
@@ -62,6 +132,7 @@ fn planes(linear: &[Vec<f32>; 3], w: usize, h: usize) -> RgbImage<'_> {
 /// The source frame, analyzed once.
 pub(crate) struct Ssimulacra2Reference {
     prepared: PreparedReference,
+    blend: Option<std::sync::Arc<Blend>>,
     width: usize,
     height: usize,
 }
@@ -69,20 +140,44 @@ pub(crate) struct Ssimulacra2Reference {
 impl Ssimulacra2Reference {
     /// `None` below the metric's 8x8 minimum.
     pub(crate) fn new(source: &Image3F) -> Option<Self> {
+        Self::judged(source, None)
+    }
+
+    /// [`Self::new`] of a crop at `origin` of a frame whose errors count by
+    /// its opacity (see [`JudgeAlpha`]).
+    pub(crate) fn judged(
+        source: &Image3F,
+        alpha: Option<(&JudgeAlpha, (usize, usize))>,
+    ) -> Option<Self> {
         let (width, height) = (source.xsize(), source.ysize());
         let linear = linear_of_xyb(source);
         let prepared = PreparedReference::new(planes(&linear, width, height)).ok()?;
+        let blend = alpha
+            .and_then(|(alpha, origin)| Blend::new(alpha, origin, linear, width, height))
+            .map(std::sync::Arc::new);
         Some(Self {
             prepared,
+            blend,
             width,
             height,
         })
     }
 
+    /// The linear RGB of `recon` as the judge sees it.
+    fn judged_linear(&self, recon: &Image3F) -> [Vec<f32>; 3] {
+        let mut linear = linear_of_xyb(recon);
+        if let Some(blend) = &self.blend {
+            for y in 0..self.height {
+                blend.apply_row(&mut linear, self.width, y, 0..self.width);
+            }
+        }
+        linear
+    }
+
     /// `100 - SSIMULACRA2` of `recon` and the per-pixel map whose mean is
     /// the (linearized) deficit. A non-finite reconstruction scores NaN.
     pub(crate) fn deficit_and_map(&self, recon: &Image3F) -> (f32, Vec<f32>) {
-        let linear = linear_of_xyb(recon);
+        let linear = self.judged_linear(recon);
         match self
             .prepared
             .compare_with_map(planes(&linear, self.width, self.height))
@@ -94,7 +189,7 @@ impl Ssimulacra2Reference {
 
     /// The identical pooled score when no per-pixel map is consumed.
     pub(crate) fn deficit(&self, recon: &Image3F) -> f32 {
-        let linear = linear_of_xyb(recon);
+        let linear = self.judged_linear(recon);
         self.prepared
             .compare(planes(&linear, self.width, self.height))
             .map_or(f32::NAN, |score| (100.0 - score) as f32)
@@ -102,7 +197,7 @@ impl Ssimulacra2Reference {
 
     /// Incremental state following `recon`.
     pub(crate) fn state(&self, recon: &Image3F) -> Ssimulacra2State {
-        let linear = linear_of_xyb(recon);
+        let linear = self.judged_linear(recon);
         let state = self
             .prepared
             .incremental(planes(&linear, self.width, self.height))
@@ -110,6 +205,7 @@ impl Ssimulacra2Reference {
         Ssimulacra2State {
             state,
             linear,
+            blend: self.blend.clone(),
             width: self.width,
             height: self.height,
         }
@@ -122,6 +218,7 @@ pub(crate) struct Ssimulacra2State {
     /// Linear RGB staging of the reconstruction; an update converts and reads
     /// only its rect, so rolled-back pixels elsewhere are never read.
     linear: [Vec<f32>; 3],
+    blend: Option<std::sync::Arc<Blend>>,
     width: usize,
     height: usize,
 }
@@ -159,6 +256,11 @@ impl Ssimulacra2State {
                 ],
                 [&mut lr[span.clone()], &mut lg[span.clone()], &mut lb[span]],
             );
+        }
+        if let Some(blend) = &self.blend {
+            for y in r.y0..r.y1 {
+                blend.apply_row(&mut self.linear, w, y, r.x0..r.x1);
+            }
         }
         Some(r)
     }
@@ -245,6 +347,54 @@ mod tests {
             }
         }
         img
+    }
+
+    #[test]
+    fn alpha_weighted_judge_ignores_invisible_errors_and_tracks_updates() {
+        let (w, h) = (96, 64);
+        let source = textured(7, w, h);
+        let mut recon = textured(8, w, h);
+        // Opaque left half, transparent right half; the crop below sits at
+        // (32, 0) of this frame.
+        let weights = (0..w * h)
+            .map(|i| if i % w < w / 2 { 1.0 } else { 0.0 })
+            .collect();
+        let alpha = JudgeAlpha::new(w, h, weights);
+        let full = Ssimulacra2Reference::new(&source).unwrap();
+        let judged = Ssimulacra2Reference::judged(&source, Some((&alpha, (0, 0)))).unwrap();
+        // Errors only under alpha 0 cost nothing.
+        let mut hidden = source.clone();
+        for y in 0..h {
+            hidden.plane_row_mut(1, y)[w / 2..]
+                .iter_mut()
+                .for_each(|v| *v += 0.1);
+        }
+        assert!(full.deficit(&hidden) > 1.0);
+        assert!(judged.deficit(&hidden).abs() < 1e-4);
+        // A fully opaque judge is the plain one.
+        let opaque = JudgeAlpha::new(w, h, vec![1.0; w * h]);
+        let same = Ssimulacra2Reference::judged(&source, Some((&opaque, (0, 0)))).unwrap();
+        assert!((same.deficit(&recon) - full.deficit(&recon)).abs() < 1e-5);
+        // Incremental updates stay equal to a full recompute.
+        let mut state = judged.state(&recon);
+        let r = Rect::new(30, 10, 70, 40);
+        for y in r.y0..r.y1 {
+            recon.plane_row_mut(1, y)[r.x0..r.x1]
+                .iter_mut()
+                .for_each(|v| *v += 0.02);
+        }
+        state.update_region(&recon, (0, 0), r);
+        assert!((state.deficit() - judged.deficit(&recon)).abs() < 1e-3);
+        // A crop takes the weights at its origin.
+        let window = Rect::new(32, 0, 64, 64);
+        let cropped = Ssimulacra2Reference::judged(&crop(&source, window), Some((&alpha, (32, 0))));
+        let mut moved = crop(&source, window);
+        for y in 0..h {
+            moved.plane_row_mut(1, y)[16..]
+                .iter_mut()
+                .for_each(|v| *v += 0.1);
+        }
+        assert!(cropped.unwrap().deficit(&moved).abs() < 1e-4);
     }
 
     #[test]

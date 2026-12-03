@@ -69,21 +69,30 @@ fn grow_atlas_plane<T: Copy + Default>(
 /// the leader whose pixels the atlas stores.
 type Group = Vec<usize>;
 
+/// Largest merged group whose leader is chosen as its medoid.
+const MEDOID_MAX_GROUP: usize = 512;
+
 /// Groups shapes whose coarse differences from their backgrounds are
-/// identical, keeping the groups with enough occurrences.
-fn group_identical_shapes(
+/// identical, keeping the groups with enough occurrences. With `near` > 0,
+/// groups of one box and ground also merge when every difference of a
+/// shape lies within `near` of the group's first shape, and the shape
+/// closest to the others leads.
+fn group_shapes(
     lattice: &Lattice,
     label: &[u32],
     shapes: &[GlyphShape],
     min_occurrences: usize,
+    near: i32,
 ) -> Vec<Group> {
-    let same = |a: &GlyphShape, b: &GlyphShape| -> bool {
+    let within = |a: &GlyphShape, b: &GlyphShape, limit: i32| -> bool {
         a.w == b.w
             && a.h == b.h
             && (0..3).all(|c| {
                 (0..a.h).all(|dy| {
                     (0..a.w).all(|dx| {
-                        lattice.diff(label, a, c, dx, dy) == lattice.diff(label, b, c, dx, dy)
+                        (lattice.diff(label, a, c, dx, dy) - lattice.diff(label, b, c, dx, dy))
+                            .abs()
+                            <= limit
                     })
                 })
             })
@@ -91,10 +100,14 @@ fn group_identical_shapes(
     let mut buckets: HashMap<u64, Vec<Group>> = HashMap::new();
     for (i, s) in shapes.iter().enumerate() {
         let groups = buckets.entry(s.hash).or_default();
-        match groups.iter_mut().find(|g| same(&shapes[g[0]], s)) {
+        match groups.iter_mut().find(|g| within(&shapes[g[0]], s, 0)) {
             Some(g) => g.push(i),
             None => groups.push(vec![i]),
         }
+    }
+    let mut groups: Vec<Group> = buckets.into_values().flatten().collect();
+    if near > 0 {
+        groups = merge_near_groups(lattice, label, shapes, groups, near, within);
     }
     // An unrepeated shape on smooth ground is a piece of a picture more
     // often than a glyph (the cells of a matrix plot, what a photo keeps
@@ -104,11 +117,85 @@ fn group_identical_shapes(
         let s = &shapes[g[0]];
         !s.soft || (g.len() >= 2 && (g.len() - 1) * s.w * s.h >= GLYPH_MIN_REPEAT_PIXELS)
     };
-    buckets
-        .into_values()
-        .flatten()
+    groups
+        .into_iter()
         .filter(|g| g.len() >= min_occurrences && stands(g))
         .collect()
+}
+
+/// Merges exact `groups` whose first shapes lie within `near` of each
+/// other, larger groups first, and leads each merged group by its medoid.
+fn merge_near_groups(
+    lattice: &Lattice,
+    label: &[u32],
+    shapes: &[GlyphShape],
+    mut groups: Vec<Group>,
+    near: i32,
+    within: impl Fn(&GlyphShape, &GlyphShape, i32) -> bool,
+) -> Vec<Group> {
+    groups.sort_by_key(|g| {
+        let s = &shapes[g[0]];
+        (std::cmp::Reverse(g.len()), s.y0, s.x0)
+    });
+    // Each merged group as the exact groups it took in.
+    let mut by_box: HashMap<(usize, usize, bool), Vec<Vec<Group>>> = HashMap::new();
+    for group in groups {
+        let s = &shapes[group[0]];
+        let merged = by_box.entry((s.w, s.h, s.soft)).or_default();
+        match merged
+            .iter_mut()
+            .find(|m| within(&shapes[m[0][0]], s, near))
+        {
+            Some(m) => m.push(group),
+            None => merged.push(vec![group]),
+        }
+    }
+    let distance = |a: &GlyphShape, b: &GlyphShape| -> i64 {
+        let mut sum = 0i64;
+        for c in 0..3 {
+            for dy in 0..a.h {
+                for dx in 0..a.w {
+                    sum += i64::from(
+                        (lattice.diff(label, a, c, dx, dy) - lattice.diff(label, b, c, dx, dy))
+                            .abs(),
+                    );
+                }
+            }
+        }
+        sum
+    };
+    let mut out: Vec<Group> = by_box
+        .into_values()
+        .flatten()
+        .map(|parts| {
+            let total: usize = parts.iter().map(Vec::len).sum();
+            // The shapes of an exact group are alike, so the medoid is the
+            // first shape of the part nearest the others, weighed by size.
+            let leader = if parts.len() > 1 && total <= MEDOID_MAX_GROUP {
+                let firsts: Vec<&GlyphShape> = parts.iter().map(|p| &shapes[p[0]]).collect();
+                (0..parts.len())
+                    .min_by_key(|&a| {
+                        parts
+                            .iter()
+                            .zip(&firsts)
+                            .map(|(p, &b)| p.len() as i64 * distance(firsts[a], b))
+                            .sum::<i64>()
+                    })
+                    .map_or(0, |a| parts[..a].iter().map(Vec::len).sum())
+            } else {
+                0
+            };
+            let mut group: Group = parts.into_iter().flatten().collect();
+            group.swap(0, leader);
+            group
+        })
+        .collect();
+    // Deterministic order, whatever the hash maps did.
+    out.sort_by_key(|g| {
+        let s = &shapes[g[0]];
+        (s.y0, s.x0, s.w, s.h)
+    });
+    out
 }
 
 /// Drops the groups that do not pay for their atlas entry. Unrepeated
@@ -304,7 +391,8 @@ pub(super) fn plan_exact_glyphs(
 ) -> Option<LossyGlyphPatches<Option<Image3F>>> {
     let frame_pixels = lattice.width * lattice.height;
     let template_height = templates.as_ref().map_or(0, |t| t.height);
-    let mut groups = group_identical_shapes(lattice, label, shapes, params.min_occurrences);
+    let near = params.near_steps * params.coarse;
+    let mut groups = group_shapes(lattice, label, shapes, params.min_occurrences, near);
     drop_unpaying_groups(&mut groups, shapes, params, frame_pixels);
     let shelves = pack_groups(&mut groups, shapes, frame_pixels)
         .filter(|shelves| shelves.height + template_height <= GLYPH_ATLAS_MAX_HEIGHT);

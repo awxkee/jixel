@@ -87,6 +87,13 @@ pub(crate) struct EpfPatchAtlases {
     pub(crate) tiles: Option<crate::image::Plane<f32>>,
 }
 
+/// A coded reference frame and the rectangles a lossy frame copies from it
+/// (see `palette_base`).
+pub(crate) struct PatchPage {
+    pub(crate) frame: crate::bit_writer::BitWriter,
+    pub(crate) references: Vec<PatchReference>,
+}
+
 pub(crate) const PATCH_TILE: usize = 16;
 
 pub(crate) const PATCH_REF_ID: u32 = 3;
@@ -139,6 +146,10 @@ pub(crate) enum ModularFrameKind<'a> {
         width: usize,
         height: usize,
         slot: u32,
+        /// On the refined lattice of crop frames
+        /// ([`crate::xyb::CROP_LATTICE_SCALE`]): a page of the image, not
+        /// an atlas of glyphs.
+        fine: bool,
     },
     /// Ink frame of an `xyb_encoded` codestream, alpha-blended (kBlend)
     /// over reference slot 0: channels are Y, X, B-Y on the default LF

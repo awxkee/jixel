@@ -385,13 +385,14 @@ fn split_weak_links(
 
 /// Connected ink components of two or more pixels that sit on one
 /// background color or on one smooth ground, the latter cut at their faint
-/// links.
+/// links; with `cut_flat_links`, components on a flat color too.
 pub(super) fn label_components(
     lattice: &Lattice,
     ink: &[bool],
     keys: &[u64],
     ground: Option<&Ground>,
     min_contrast: i32,
+    cut_flat_links: bool,
 ) -> Components {
     let size = (lattice.width, lattice.height);
     let mut label = vec![0u32; ink.len()];
@@ -417,7 +418,7 @@ pub(super) fn label_components(
             continue;
         };
         let bg = key_color(bg_key);
-        let parts = if fill.soft {
+        let parts = if fill.soft || cut_flat_links {
             split_weak_links(
                 lattice,
                 bg,
@@ -453,7 +454,7 @@ pub(super) fn label_components(
                 bounds,
                 part_label,
                 bg,
-                true,
+                fill.soft,
                 min_contrast,
             );
             at += count;

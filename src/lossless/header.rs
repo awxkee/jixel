@@ -71,12 +71,13 @@ pub(crate) fn write_frame_dimension(value: usize, w: &mut BitWriter) {
 }
 
 /// The LfGlobal dc_quant field of a modular frame: all_default, or the
-/// refined XYB lattice of a crop or ink frame ([`crate::xyb::CROP_LATTICE_SCALE`]).
+/// refined XYB lattice of a crop, ink or page frame
+/// ([`crate::xyb::CROP_LATTICE_SCALE`]).
 pub(super) fn write_dc_quant(kind: ModularFrameKind<'_>, w: &mut BitWriter) {
     let scale = match kind {
-        ModularFrameKind::XybCrop { .. } | ModularFrameKind::XybBlend { .. } => {
-            crate::xyb::CROP_LATTICE_SCALE
-        }
+        ModularFrameKind::XybCrop { .. }
+        | ModularFrameKind::XybBlend { .. }
+        | ModularFrameKind::XybReferenceOnly { fine: true, .. } => crate::xyb::CROP_LATTICE_SCALE,
         _ => 1,
     };
     if scale == 1 {
@@ -151,6 +152,7 @@ pub(super) fn write_frame_header_modular_kind(
             width,
             height,
             slot,
+            ..
         } => write_frame_header_modular_xyb_reference(width, height, slot, has_alpha, layout, w),
         ModularFrameKind::XybBlend { last } => {
             write_frame_header_modular_xyb_blend(has_alpha, last, layout, w)

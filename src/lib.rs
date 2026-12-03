@@ -102,6 +102,7 @@ mod mosaic_seam;
 mod neon;
 mod noise;
 mod orientation;
+mod palette_base;
 mod patches;
 mod path_order;
 mod quant_weights;

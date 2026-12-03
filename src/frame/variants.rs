@@ -184,6 +184,12 @@ impl GlyphStage {
                 } else {
                     GLYPH_SINGLETON_MIN_COVER
                 },
+                cut_flat_links: ctx.speed >= crate::Speed::Slow,
+                near_steps: if ctx.speed >= crate::Speed::Slow {
+                    GLYPH_NEAR_STEPS
+                } else {
+                    0
+                },
             },
         )?;
         let mut atlas = BitWriter::new();
@@ -878,6 +884,14 @@ impl PreparedVarDct {
         self.references.extend(plan.references());
     }
 
+    /// The frame with `page` written ahead of it and its rectangles
+    /// copied over the frame.
+    pub(crate) fn over_page(mut self, page: &crate::patches::PatchPage) -> Self {
+        self.prefix.append_bits(&page.frame);
+        self.references.extend(page.references.iter().cloned());
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(feature = "splines"), allow(unused_mut))]
     pub(crate) fn encode(
@@ -1154,6 +1168,9 @@ pub(crate) const GLYPH_STRAGGLER_BITS_MARGIN: f64 = 1.1;
 const GLYPH_MIN_CONTRAST_STEPS: i32 = 2;
 /// Box pixels a repeated glyph must save beyond its first occurrence.
 const GLYPH_MIN_REPEAT_PIXELS: usize = 48;
+/// From `Slow`, glyphs within this many lattice steps of each other share
+/// one atlas entry (see `GlyphParams::near_steps`)
+const GLYPH_NEAR_STEPS: i32 = 2;
 /// A glyph plan is checked against the regular frame only from this distance
 /// and when the atlas frames take more than this share of the patched bits.
 const GLYPH_CHECK_MIN_DISTANCE: f32 = 6.0;

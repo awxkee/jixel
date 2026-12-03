@@ -138,6 +138,12 @@ pub(crate) struct GlyphParams {
     /// Unrepeated groups are kept only when together they cover this share
     /// of the frame (0 keeps them unconditionally).
     pub(crate) singles_min_cover: f64,
+    /// Cut components on flat ground at their faint links too, as on
+    /// smooth ground.
+    pub(crate) cut_flat_links: bool,
+    /// Shapes whose every value lies within this many `coarse` steps of a
+    /// group's first shape join that group (0: identical shapes only).
+    pub(crate) near_steps: i32,
 }
 
 struct GlyphShape {
@@ -281,8 +287,14 @@ pub(crate) fn plan_lossy_glyph_patches(
     if ink::ink_share(&ink) > ink::GLYPH_MAX_INK_SHARE {
         return None;
     }
-    let mut components =
-        components::label_components(&lattice, &ink, &keys, ground.as_ref(), params.min_contrast);
+    let mut components = components::label_components(
+        &lattice,
+        &ink,
+        &keys,
+        ground.as_ref(),
+        params.min_contrast,
+        params.cut_flat_links,
+    );
     let grid = grid::detect_glyph_grid(&ink, width, height, &components.whole_shapes());
     if ground.is_some() {
         ctx.smooth_ground
