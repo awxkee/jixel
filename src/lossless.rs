@@ -52,6 +52,7 @@ mod float;
 mod frame;
 mod groups;
 mod header;
+mod level_compaction;
 mod lz77;
 #[cfg(test)]
 #[path = "lossless/tests/lz_reach_probe.rs"]
@@ -205,19 +206,19 @@ pub(crate) const LF_GROUP_DIM: usize = GroupLayout::DEFAULT.lf_dim();
 
 /// The frame's modular groups under one [`GroupLayout`].
 #[derive(Clone, Copy, Debug)]
-pub(super) struct GroupGrid {
+pub(crate) struct GroupGrid {
     xsize: usize,
     ysize: usize,
     /// Side of an AC group in pixels.
-    pub(super) dim: usize,
-    pub(super) x_groups: usize,
-    pub(super) y_groups: usize,
-    pub(super) x_dc_groups: usize,
-    pub(super) y_dc_groups: usize,
+    pub(crate) dim: usize,
+    pub(crate) x_groups: usize,
+    pub(crate) y_groups: usize,
+    pub(crate) x_dc_groups: usize,
+    pub(crate) y_dc_groups: usize,
 }
 
 impl GroupGrid {
-    pub(super) fn new(xsize: usize, ysize: usize, layout: GroupLayout) -> Self {
+    pub(crate) fn new(xsize: usize, ysize: usize, layout: GroupLayout) -> Self {
         Self {
             xsize,
             ysize,
@@ -229,21 +230,21 @@ impl GroupGrid {
         }
     }
 
-    pub(super) fn num_groups(&self) -> usize {
+    pub(crate) fn num_groups(&self) -> usize {
         self.x_groups * self.y_groups
     }
 
-    pub(super) fn num_dc_groups(&self) -> usize {
+    pub(crate) fn num_dc_groups(&self) -> usize {
         self.x_dc_groups * self.y_dc_groups
     }
 
     /// The whole frame is one group: one section, no global tree.
-    pub(super) fn single_group(&self) -> bool {
+    pub(crate) fn single_group(&self) -> bool {
         self.num_groups() == 1
     }
 
     /// Group `index`'s rectangle in raster order: `(x0, y0, width, height)`.
-    pub(super) fn rect(&self, index: usize) -> (usize, usize, usize, usize) {
+    pub(crate) fn rect(&self, index: usize) -> (usize, usize, usize, usize) {
         let x0 = (index % self.x_groups) * self.dim;
         let y0 = (index / self.x_groups) * self.dim;
         (

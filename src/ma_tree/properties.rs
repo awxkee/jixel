@@ -30,16 +30,124 @@
 //! Checked storage for retained MA sample properties. Arithmetic and split
 //! thresholds remain i32; a sample set widens when any property needs it.
 
-use super::NUM_MA_PROPS;
+use super::{MA_REF_CHANNELS, NUM_MA_PROPS};
 use std::ops::Range;
 
+/// Columns a retained sample row stores. The absolute-value properties
+/// (|N| 4, |W| 5, and |v|, |v − g| of each reference channel) are |·| of
+/// their signed partners (6, 7, and the next id), so they are derived on
+/// read: rows are 18 columns instead of 24 (a Slow photo learn held
+/// 274 MB of property rows).
+pub(crate) const NUM_STORED_PROPS: usize = NUM_MA_PROPS - 2 - 2 * MA_REF_CHANNELS;
+
+const fn is_abs_prop(prop: usize) -> bool {
+    prop == 4 || prop == 5 || (prop >= 16 && (prop - 16).is_multiple_of(2))
+}
+
+/// The stored column of every property, the abs flag in bit 7.
+const PROP_COLUMN: [u8; NUM_MA_PROPS] = {
+    let mut column = [0u8; NUM_MA_PROPS];
+    let mut stored = [0u8; NUM_MA_PROPS];
+    let mut next = 0u8;
+    let mut p = 0;
+    while p < NUM_MA_PROPS {
+        if !is_abs_prop(p) {
+            stored[p] = next;
+            next += 1;
+        }
+        p += 1;
+    }
+    assert!(next as usize == NUM_STORED_PROPS);
+    let mut p = 0;
+    while p < NUM_MA_PROPS {
+        column[p] = if is_abs_prop(p) {
+            // 4 → 6, 5 → 7, 16 + 2k → 17 + 2k.
+            let signed = if p < 16 { p + 2 } else { p + 1 };
+            assert!(!is_abs_prop(signed));
+            stored[signed] | 0x80
+        } else {
+            stored[p]
+        };
+        p += 1;
+    }
+    column
+};
+
+/// The property ids of the stored columns, in order.
+const STORED_PROP: [u8; NUM_STORED_PROPS] = {
+    let mut props = [0u8; NUM_STORED_PROPS];
+    let mut p = 0;
+    while p < NUM_MA_PROPS {
+        if !is_abs_prop(p) {
+            props[PROP_COLUMN[p] as usize] = p as u8;
+        }
+        p += 1;
+    }
+    props
+};
+
+/// `prop`'s stored column and whether it reads as the column's |·|.
+#[inline(always)]
+pub(crate) fn prop_column(prop: usize) -> (usize, bool) {
+    let c = PROP_COLUMN[prop];
+    ((c & 0x7f) as usize, c & 0x80 != 0)
+}
+
+/// A row of property values: a full row (every id) or a stored row.
+pub(crate) trait PropRow {
+    fn prop(&self, prop: usize) -> i32;
+}
+
+impl<T: Copy + Into<i32>> PropRow for [T; NUM_MA_PROPS] {
+    #[inline(always)]
+    fn prop(&self, prop: usize) -> i32 {
+        self[prop].into()
+    }
+}
+
+impl<T: Copy + Into<i32>> PropRow for [T; NUM_STORED_PROPS] {
+    #[inline(always)]
+    fn prop(&self, prop: usize) -> i32 {
+        let (column, abs) = prop_column(prop);
+        let v: i32 = self[column].into();
+        if abs { v.abs() } else { v }
+    }
+}
+
+/// The stored columns of a full row.
+#[inline]
+pub(crate) fn stored_row(row: [i32; NUM_MA_PROPS]) -> [i32; NUM_STORED_PROPS] {
+    debug_assert!(
+        (0..NUM_MA_PROPS).all(|p| {
+            let (column, abs) = prop_column(p);
+            !abs || row[p] == row[STORED_PROP[column] as usize].wrapping_abs()
+        }),
+        "an absolute-value property differs from |its signed partner|: {row:?}"
+    );
+    let mut stored = [0; NUM_STORED_PROPS];
+    for (out, &p) in stored.iter_mut().zip(&STORED_PROP) {
+        *out = row[p as usize];
+    }
+    stored
+}
+
+/// The full row of a stored one.
+#[inline]
+pub(crate) fn full_row<T: Copy + Into<i32>>(row: &[T; NUM_STORED_PROPS]) -> [i32; NUM_MA_PROPS] {
+    let mut full = [0; NUM_MA_PROPS];
+    for (p, out) in full.iter_mut().enumerate() {
+        *out = row.prop(p);
+    }
+    full
+}
+
 pub(crate) trait MaProperty: Copy + Into<i32> + Send + Sync {
-    fn checked_row(row: [i32; NUM_MA_PROPS]) -> Option<[Self; NUM_MA_PROPS]>;
+    fn checked_row(row: [i32; NUM_STORED_PROPS]) -> Option<[Self; NUM_STORED_PROPS]>;
 }
 
 impl MaProperty for i16 {
     #[inline]
-    fn checked_row(row: [i32; NUM_MA_PROPS]) -> Option<[Self; NUM_MA_PROPS]> {
+    fn checked_row(row: [i32; NUM_STORED_PROPS]) -> Option<[Self; NUM_STORED_PROPS]> {
         // Adding 32768 maps precisely the signed-16 range to 0..=65535.
         // The OR reduction checks every property and can vectorize.
         let range = row
@@ -51,7 +159,7 @@ impl MaProperty for i16 {
 
 impl MaProperty for i32 {
     #[inline]
-    fn checked_row(row: [i32; NUM_MA_PROPS]) -> Option<[Self; NUM_MA_PROPS]> {
+    fn checked_row(row: [i32; NUM_STORED_PROPS]) -> Option<[Self; NUM_STORED_PROPS]> {
         Some(row)
     }
 }
@@ -60,10 +168,10 @@ impl MaProperty for i32 {
 /// the row untouched; the producer must retry the sample set in wide storage.
 #[inline]
 pub(crate) fn write_property_row<T: MaProperty>(
-    out: &mut [T; NUM_MA_PROPS],
+    out: &mut [T; NUM_STORED_PROPS],
     row: [i32; NUM_MA_PROPS],
 ) -> bool {
-    if let Some(row) = T::checked_row(row) {
+    if let Some(row) = T::checked_row(stored_row(row)) {
         *out = row;
         true
     } else {
@@ -73,14 +181,14 @@ pub(crate) fn write_property_row<T: MaProperty>(
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MaProperties {
-    Narrow(Vec<[i16; NUM_MA_PROPS]>),
-    Wide(Vec<[i32; NUM_MA_PROPS]>),
+    Narrow(Vec<[i16; NUM_STORED_PROPS]>),
+    Wide(Vec<[i32; NUM_STORED_PROPS]>),
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum MaPropertySlice<'a> {
-    Narrow(&'a [[i16; NUM_MA_PROPS]]),
-    Wide(&'a [[i32; NUM_MA_PROPS]]),
+    Narrow(&'a [[i16; NUM_STORED_PROPS]]),
+    Wide(&'a [[i32; NUM_STORED_PROPS]]),
 }
 
 impl MaProperties {
@@ -89,7 +197,7 @@ impl MaProperties {
     }
 
     pub(crate) fn zeroed(len: usize) -> Self {
-        Self::Narrow(vec![[0; NUM_MA_PROPS]; len])
+        Self::Narrow(vec![[0; NUM_STORED_PROPS]; len])
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -101,8 +209,8 @@ impl MaProperties {
 
     pub(crate) fn get(&self, index: usize) -> [i32; NUM_MA_PROPS] {
         match self {
-            Self::Narrow(rows) => rows[index].map(i32::from),
-            Self::Wide(rows) => rows[index],
+            Self::Narrow(rows) => full_row(&rows[index]),
+            Self::Wide(rows) => full_row(&rows[index]),
         }
     }
 
@@ -126,6 +234,7 @@ impl MaProperties {
     }
 
     pub(crate) fn push(&mut self, row: [i32; NUM_MA_PROPS]) {
+        let row = stored_row(row);
         if let Self::Narrow(rows) = self {
             if let Some(row) = i16::checked_row(row) {
                 rows.push(row);
@@ -153,7 +262,7 @@ impl MaProperties {
             let Self::Wide(rows) = self else {
                 unreachable!()
             };
-            rows[i] = row;
+            rows[i] = stored_row(row);
         }
     }
 
@@ -227,15 +336,45 @@ macro_rules! with_ma_properties {
 
 pub(crate) use with_ma_properties;
 
+/// `row` with its absolute-value properties set from their partners.
+#[cfg(test)]
+pub(crate) fn consistent(mut row: [i32; NUM_MA_PROPS]) -> [i32; NUM_MA_PROPS] {
+    for p in 0..NUM_MA_PROPS {
+        let (column, abs) = prop_column(p);
+        if abs {
+            row[p] = row[STORED_PROP[column] as usize].wrapping_abs();
+        }
+    }
+    row
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn stored_rows_round_trip_every_property() {
+        assert_eq!(NUM_STORED_PROPS, 18);
+        for p in 0..NUM_MA_PROPS {
+            let (column, abs) = prop_column(p);
+            assert_eq!(abs, is_abs_prop(p));
+            assert!(column < NUM_STORED_PROPS);
+            if !abs {
+                assert_eq!(STORED_PROP[column] as usize, p);
+            }
+        }
+        let row = consistent(std::array::from_fn(|p| p as i32 * 37 - 400));
+        assert_eq!(full_row(&stored_row(row)), row);
+        for p in 0..NUM_MA_PROPS {
+            assert_eq!(stored_row(row).prop(p), row[p]);
+        }
+    }
+
+    #[test]
     fn checked_rows_cover_every_property_and_signed_boundary() {
-        for column in 0..NUM_MA_PROPS {
+        for column in 0..NUM_STORED_PROPS {
             for value in [
-                i32::MIN,
+                i32::MIN + 1,
                 -65536,
                 -32769,
                 -32768,
@@ -247,47 +386,56 @@ mod tests {
                 i32::MAX,
             ] {
                 let mut row = [0; NUM_MA_PROPS];
-                row[column] = value;
-                let mut out = [123i16; NUM_MA_PROPS];
+                row[STORED_PROP[column] as usize] = value;
+                let row = consistent(row);
+                let mut out = [123i16; NUM_STORED_PROPS];
                 let fits = i16::try_from(value).is_ok();
                 assert_eq!(write_property_row(&mut out, row), fits);
                 if fits {
-                    assert_eq!(out.map(i32::from), row);
+                    assert_eq!(full_row(&out), row);
                 } else {
-                    assert_eq!(out, [123; NUM_MA_PROPS]);
+                    assert_eq!(out, [123; NUM_STORED_PROPS]);
                 }
-                let mut wide = [0; NUM_MA_PROPS];
+                let mut wide = [0; NUM_STORED_PROPS];
                 assert!(write_property_row(&mut wide, row));
-                assert_eq!(wide, row);
+                assert_eq!(full_row(&wide), row);
             }
         }
     }
 
     #[test]
     fn push_and_mutation_widen_without_changing_earlier_rows() {
+        let low = consistent([i16::MIN as i32; NUM_MA_PROPS]);
+        let high = [i16::MAX as i32; NUM_MA_PROPS];
         let mut rows = MaProperties::with_capacity(8);
-        rows.push([i16::MIN as i32; NUM_MA_PROPS]);
-        rows.push([i16::MAX as i32; NUM_MA_PROPS]);
+        rows.push(low);
+        rows.push(high);
         assert!(matches!(&rows, MaProperties::Narrow(_)));
         rows.push([32768; NUM_MA_PROPS]);
         assert!(matches!(&rows, MaProperties::Wide(_)));
-        assert_eq!(rows.get(0), [i16::MIN as i32; NUM_MA_PROPS]);
-        assert_eq!(rows.get(1), [i16::MAX as i32; NUM_MA_PROPS]);
+        assert_eq!(rows.get(0), low);
+        assert_eq!(rows.get(1), high);
         assert_eq!(rows.get(2), [32768; NUM_MA_PROPS]);
-        rows.push([i32::MIN; NUM_MA_PROPS]);
+        let min = consistent([i32::MIN + 1; NUM_MA_PROPS]);
+        rows.push(min);
         rows.push([i32::MAX; NUM_MA_PROPS]);
-        assert_eq!(rows.get(3), [i32::MIN; NUM_MA_PROPS]);
+        assert_eq!(rows.get(3), min);
         assert_eq!(rows.get(4), [i32::MAX; NUM_MA_PROPS]);
 
-        let mut rows: MaProperties = [[1; NUM_MA_PROPS], [20000; NUM_MA_PROPS], [-7; NUM_MA_PROPS]]
+        let neg = consistent([-7; NUM_MA_PROPS]);
+        let mut rows: MaProperties = [[1; NUM_MA_PROPS], [20000; NUM_MA_PROPS], neg]
             .into_iter()
             .collect();
-        rows.map_rows(|row| row[23] *= 2);
+        rows.map_rows(|row| {
+            row[23] *= 2;
+            row[22] = row[23].abs();
+        });
         assert!(matches!(&rows, MaProperties::Wide(_)));
         assert_eq!(rows.get(0)[23], 2);
         assert_eq!(rows.get(1)[23], 40000);
         assert_eq!(rows.get(2)[23], -14);
-        assert_eq!(rows.get(1)[22], 20000);
+        assert_eq!(rows.get(2)[22], 14);
+        assert_eq!(rows.get(1)[21], 20000);
         assert_eq!(
             rows.select(&[2, 0, 2]).iter().collect::<Vec<_>>(),
             [rows.get(2), rows.get(0), rows.get(2)]

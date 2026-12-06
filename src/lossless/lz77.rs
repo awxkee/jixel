@@ -42,7 +42,7 @@ mod write;
 pub(crate) use entropy::{build_lz_pixel_code, build_lz_pixel_code_ans, lz77_literals};
 pub(super) use entropy::{
     build_lz_pixel_code_tails, estimate_coded_bits, estimate_literal_and_run_bits,
-    estimate_literal_and_run_bits_single, estimate_streams_bits,
+    estimate_literal_and_run_bits_single, estimate_parsed_streams_bits, estimate_streams_bits,
 };
 pub(super) use priced::{
     LiteralPrices, MatchPrices, PRICED_MAX_PROBES, lz77_compress_optimal, lz77_compress_priced,
@@ -98,6 +98,13 @@ pub(crate) struct LzToken {
 }
 
 impl LzToken {
+    /// Moves the token `by` contexts up: a stream tokenized for fewer
+    /// contexts than the tree it is coded under.
+    #[inline]
+    pub(in crate::lossless) fn raise_context(&mut self, by: u32) {
+        self.context += by;
+    }
+
     #[inline]
     fn pixel(context: u32, value: u32) -> Self {
         Self {

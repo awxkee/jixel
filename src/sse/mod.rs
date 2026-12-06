@@ -37,6 +37,8 @@ mod dc_ops;
 mod dct;
 mod divide;
 mod entropy;
+#[cfg(target_arch = "x86_64")]
+mod gray_scan;
 mod haar;
 mod inflated_cost;
 mod ink_layer;
@@ -64,6 +66,8 @@ pub(crate) use dc_ops::{
 
 pub(crate) use divide::rounded_quotients_sse41;
 pub(crate) use entropy::counts_bit_cost_sse41;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use gray_scan::{gray_rgb8_sse2, gray_rgb16_sse2, gray_rgba8_sse2, gray_rgba16_sse2};
 pub(crate) use haar::haar_rows_sse41;
 pub(crate) use inflated_cost::{
     combine_error_sse41, recon_quantize_error_sse41, rgb_hue_chroma_edge_loss_sse41,

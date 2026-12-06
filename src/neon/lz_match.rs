@@ -42,8 +42,13 @@ pub(crate) fn match_len_neon(a: &[Token], b: &[Token]) -> usize {
         while i + 2 <= n {
             let x = vld1q_u32(a.as_ptr().add(i).cast());
             let y = vld1q_u32(b.as_ptr().add(i).cast());
-            if vminvq_u32(vorrq_u32(vceqq_u32(x, y), ignore_contexts)) != u32::MAX {
-                break;
+            // One 16-bit field per lane, set where a value differs: the
+            // first set field names the token (lane 1 or 3), with no scalar
+            // pass over the vector again.
+            let differ = vmvnq_u32(vorrq_u32(vceqq_u32(x, y), ignore_contexts));
+            let fields = vget_lane_u64::<0>(vreinterpret_u64_u16(vmovn_u32(differ)));
+            if fields != 0 {
+                return i + fields.trailing_zeros() as usize / 32;
             }
             i += 2;
         }
@@ -62,8 +67,11 @@ pub(crate) fn match_len_compact_neon(a: &[CompactToken], b: &[CompactToken]) -> 
         while i + 4 <= n {
             let x = vld1q_u32(a.as_ptr().add(i).cast());
             let y = vld1q_u32(b.as_ptr().add(i).cast());
-            if vmaxvq_u32(vandq_u32(veorq_u32(x, y), value_mask)) != 0 {
-                break;
+            let diff = vandq_u32(veorq_u32(x, y), value_mask);
+            // One 16-bit field per token, set where its value differs.
+            let fields = vget_lane_u64::<0>(vreinterpret_u64_u16(vmovn_u32(vtstq_u32(diff, diff))));
+            if fields != 0 {
+                return i + fields.trailing_zeros() as usize / 16;
             }
             i += 4;
         }

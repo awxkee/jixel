@@ -35,7 +35,7 @@ use super::global::{
     cooccurrence, cooccurrence_chain_path, estimate_index_plane_cost, improve_chain_tour,
     index_cost_rows, path_cooccurrence, ramp_path, screen_share,
 };
-use super::visit_palette_colors;
+use super::{LOCAL_PALETTE_MAX_COLORS, build_local_palette_group_limited, visit_palette_colors};
 use crate::coder_scratch::CoderScratch;
 use crate::encode_image::AlphaPlane;
 use crate::image::Image3Si;
@@ -492,4 +492,84 @@ fn ramp_order_keeps_a_blend_contiguous_and_pair_counts_match_the_dense_matrix() 
             assert_eq!(dense.get(a, b), sparse.get(a, b));
         }
     }
+}
+
+/// A gray plane of all 256 levels has a palette only where its histogram is
+/// jagged, tentative where it is mildly so; fewer levels over the same span
+/// have one whatever their histogram.
+#[test]
+fn gray_levels_palette_follows_the_histogram() {
+    let pool = ThreadPool::new_lossless(2);
+    let mut scratch = CoderScratch::lossless();
+    let (w, h) = (256usize, 64usize);
+    // Rows above `even_rows` hold the even levels only: the histogram's
+    // jaggedness is twice their share.
+    let page = |even_rows: usize| {
+        gray_plane(w, h, move |x, y| {
+            let level = x as i32;
+            if y < even_rows { level & !1 } else { level }
+        })
+    };
+    let mut palette =
+        |linear: &Image3Si| build_global_palette(linear, None, 1, w, h, &pool, &mut scratch);
+    assert!(palette(&page(0)).is_none());
+    assert!(palette(&page(4)).is_none());
+    for (even_rows, tentative) in [(8, true), (10, true), (12, false), (32, false)] {
+        let linear = page(even_rows);
+        let palette = palette(&linear).expect("a jagged histogram");
+        assert_eq!(palette.is_tentative(), tentative, "{even_rows} rows");
+        // The order of the values: the index image is the plane.
+        assert_eq!(palette.nb_colors, 256);
+        assert!(palette.palette.iter().copied().eq(0..256));
+        assert!(
+            palette
+                .indices
+                .iter()
+                .zip(linear.plane_data(0))
+                .all(|(&index, &level)| i32::from(index) == level)
+        );
+    }
+    let sparse = gray_plane(w, h, |x, _| (x as i32) & !3);
+    let palette = palette(&sparse).expect("a quarter of the span");
+    assert_eq!(palette.nb_colors, 64);
+    assert!(!palette.is_tentative());
+}
+
+/// A gray group's palette is its levels, ascending, and only where they
+/// leave gaps.
+#[test]
+fn gray_group_palette_holds_the_levels_in_use() {
+    let (w, h) = (96usize, 80usize);
+    let (x0, y0, gw, gh) = (32, 16, 48, 40);
+    let rank = |x: usize, y: usize| ((x + 3 * y) % 40) as i32;
+    let group = |linear: &Image3Si| {
+        let max = LOCAL_PALETTE_MAX_COLORS;
+        build_local_palette_group_limited(linear, None, 1, w, x0, y0, gw, gh, max)
+    };
+    // Every third level from -9 inside the group, every level around it.
+    let comb = gray_plane(w, h, |x, y| {
+        let inside = (x0..x0 + gw).contains(&x) && (y0..y0 + gh).contains(&y);
+        if inside {
+            3 * rank(x, y) - 9
+        } else {
+            rank(x, y)
+        }
+    });
+    let palette = group(&comb).expect("levels with gaps");
+    assert_eq!((palette.nb_colors, palette.w, palette.h), (40, gw, gh));
+    assert!(
+        palette
+            .palette
+            .iter()
+            .copied()
+            .eq((0..40).map(|k| 3 * k - 9))
+    );
+    for y in 0..gh {
+        for x in 0..gw {
+            let index = palette.indices[y * gw + x];
+            assert_eq!(i32::from(index), rank(x0 + x, y0 + y));
+        }
+    }
+    // The same group without gaps keeps its samples.
+    assert!(group(&gray_plane(w, h, rank)).is_none());
 }

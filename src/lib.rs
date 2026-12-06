@@ -79,6 +79,7 @@ mod function_fields;
 mod function_fields_deep;
 mod gaborish;
 mod gain_map;
+mod gray_scan;
 mod group;
 mod haar;
 mod icc_codec;

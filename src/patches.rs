@@ -37,12 +37,14 @@ use crate::image::{Image3F, Image3Si};
 mod color_key;
 mod glyphs;
 mod lossless;
+mod lossless_copies;
 mod lossless_glyphs;
 mod tiles;
 
-pub(crate) use color_key::ContentHashMap;
+pub(crate) use color_key::{ContentHashMap, ContentHasher};
 pub(crate) use glyphs::{GlyphParams, plan_lossy_glyph_patches};
 pub(crate) use lossless::find_lossless_patches;
+pub(crate) use lossless_copies::{copy_share, find_lossless_copies};
 pub(crate) use lossless_glyphs::{
     find_lossless_additive_glyph_patches, find_lossless_glyph_patches,
 };

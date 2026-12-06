@@ -37,6 +37,7 @@ mod dct;
 mod divide;
 mod entropy;
 mod frame;
+mod gray_scan;
 mod haar;
 mod inflated_cost;
 mod ink_layer;
@@ -66,6 +67,7 @@ pub(crate) use dct::*;
 pub(crate) use divide::rounded_quotients_wasm;
 pub(crate) use entropy::counts_bit_cost_wasm;
 pub(crate) use frame::chroma_gradient_sums_wasm;
+pub(crate) use gray_scan::{gray_rgb8_wasm, gray_rgb16_wasm, gray_rgba8_wasm, gray_rgba16_wasm};
 pub(crate) use haar::haar_rows_wasm;
 pub(crate) use inflated_cost::{
     combine_error_wasm, recon_quantize_error_wasm, rgb_hue_chroma_edge_loss_wasm,

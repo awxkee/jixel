@@ -64,7 +64,7 @@ pub(crate) fn write_modular_transforms_rct_squeeze(
     // transforms count = 2 -> selector 2 + Bits(4)=0.
     w.write(2, 0b10);
     w.write(4, 0);
-    write_rct_transform(6, w);
+    write_rct_transform(0, 6, w);
     write_squeeze_transform_entry(steps, w);
 }
 
@@ -92,7 +92,7 @@ pub(crate) fn write_modular_transforms_squeeze_palette(
     w.write(2, 0b10);
     w.write(4, u64::from(rct));
     if rct {
-        write_rct_transform(6, w);
+        write_rct_transform(0, 6, w);
     }
     write_squeeze_transform_entry(steps, w);
     super::palette::write_palette_transform_entry(begin_c, 1, nb_colors, w);

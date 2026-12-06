@@ -42,11 +42,9 @@
 
 use super::TokenSlice;
 use super::histogram::Histogram;
-#[cfg(test)]
 use super::token::Token;
 use crate::bit_writer::BitWriter;
 use crate::entropy::dlog2::{f_fmla, f_log2};
-use crate::entropy::fast_div_u16::FastDivU16;
 #[cfg(not(target_arch = "aarch64"))]
 use crate::fast_divide::DividerU64;
 use std::sync::OnceLock;
@@ -232,6 +230,17 @@ fn allowed_counts() -> &'static [AllowedCounts; ANS_LOG_TAB_SIZE as usize] {
     })
 }
 
+/// `1 / 2^k`, exact, for the rebalance scores' step normalization.
+static STEP_RECIPROCAL: [f64; ANS_LOG_TAB_SIZE as usize] = {
+    let mut table = [0.0; ANS_LOG_TAB_SIZE as usize];
+    let mut k = 0;
+    while k < table.len() {
+        table[k] = 1.0 / (1u32 << k) as f64;
+        k += 1;
+    }
+    table
+};
+
 #[derive(Clone, Copy)]
 struct AdjustableBin {
     source_count: u32,
@@ -320,36 +329,42 @@ fn rebalance_counts(counts: &[u32], alphabet_size: usize, shift: usize) -> Optio
                 }
             }
 
+            // Division by a power of two is exact, so multiplying by its
+            // reciprocal gives bit-identical scores.
             let inc_delta = |b: &AdjustableBin| {
                 let a = allowed.descending[b.count_index];
                 (b.source_count as f64 * a.delta_log - balance_inc[a.step_log as usize])
-                    / (1u32 << a.step_log) as f64
+                    * STEP_RECIPROCAL[a.step_log as usize]
             };
             let dec_delta = |b: &AdjustableBin| {
                 let a = allowed.descending[b.count_index + 1];
                 (b.source_count as f64 * a.delta_log - balance_dec[a.step_log as usize])
-                    / (1u32 << a.step_log) as f64
+                    * STEP_RECIPROCAL[a.step_log as usize]
             };
 
-            let best_inc = bins
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| inc_delta(a).total_cmp(&inc_delta(b)))
-                .map(|(i, _)| i)
-                .unwrap();
-            if inc_delta(&bins[best_inc]) > 0.0 {
+            // Score each bin once. Ties resolve as `max_by` (last maximum)
+            // and `min_by` (first minimum) did, under the same `total_cmp`.
+            let (mut best_inc, mut best_inc_delta) = (0, inc_delta(&bins[0]));
+            for (i, bin) in bins.iter().enumerate().skip(1) {
+                let delta = inc_delta(bin);
+                if delta.total_cmp(&best_inc_delta) != core::cmp::Ordering::Less {
+                    (best_inc, best_inc_delta) = (i, delta);
+                }
+            }
+            if best_inc_delta > 0.0 {
                 let step = allowed.descending[bins[best_inc].count_index].step_log;
                 bins[best_inc].count_index -= 1;
                 rest -= 1i32 << step;
                 continue;
             }
-            let best_dec = bins
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| dec_delta(a).total_cmp(&dec_delta(b)))
-                .map(|(i, _)| i)
-                .unwrap();
-            if dec_delta(&bins[best_dec]) >= 0.0 {
+            let (mut best_dec, mut best_dec_delta) = (0, dec_delta(&bins[0]));
+            for (i, bin) in bins.iter().enumerate().skip(1) {
+                let delta = dec_delta(bin);
+                if delta.total_cmp(&best_dec_delta) == core::cmp::Ordering::Less {
+                    (best_dec, best_dec_delta) = (i, delta);
+                }
+            }
+            if best_dec_delta >= 0.0 {
                 break;
             }
             bins[best_dec].count_index += 1;
@@ -485,8 +500,29 @@ fn alias_lookup<const N: usize>(a: &[AliasEntry; N], value: u32) -> AliasSymbol 
 #[derive(Clone, Copy)]
 pub(crate) struct AnsEncSymbolInfo {
     pub(crate) freq: u16,
-    divider: FastDivU16,
     reverse_offset: u16,
+    /// `ceil(2^STATE_DIV_SHIFT / freq)`; see `state_div_magic`.
+    magic: u64,
+}
+
+/// Shift of the branchless state division in `AnsCoder::put_symbol`.
+const STATE_DIV_SHIFT: u32 = 44;
+
+/// Reciprocal for an exact `n / d` on every coder state `n < d << 20`.
+///
+/// With `M = ceil(2^44 / d) = (2^44 + e) / d`, `0 <= e < d`:
+/// `n * M / 2^44 = n / d + n * e / (d * 2^44)`. For `d < 2^12` and
+/// `n < d * 2^20`, `n * e < d^2 * 2^20 < 2^44`, so the error term is below
+/// `1 / d` and cannot carry `n / d` across an integer, and
+/// `n * M < 2^64 - 2^44 / d + d * 2^20 <= 2^64` cannot overflow. `put_symbol`
+/// guarantees the bound: a state at or above `d << 20` renormalizes to below
+/// `2^16`. A full-table symbol (`d = 4096`) never divides; zero is never coded.
+const fn state_div_magic(freq: u16) -> u64 {
+    if freq == 0 || freq as u32 >= ANS_TAB_SIZE {
+        0
+    } else {
+        (1u64 << STATE_DIV_SHIFT).div_ceil(freq as u64)
+    }
 }
 
 /// Build the alias table for `freqs` and derive per-symbol encoder info.
@@ -519,8 +555,8 @@ fn build_symbol_info_of<const N: usize>(
         .map(|&freq| {
             let info = AnsEncSymbolInfo {
                 freq,
-                divider: FastDivU16::new_or_one(freq),
                 reverse_offset,
+                magic: state_div_magic(freq),
             };
             reverse_offset += freq;
             info
@@ -576,7 +612,13 @@ impl AnsCoder {
             state >>= 16;
         }
 
-        let (q, rem) = info.divider.div_rem_fast(state, freq);
+        // One multiply instead of the shift / add-marker / plain branches of
+        // a 32-bit magic: those depend on the symbol and mispredict on this
+        // serial chain. Exact by `state_div_magic` since `state < freq << 20`.
+        debug_assert!(state < freq << (32 - ANS_LOG_TAB_SIZE) || state < 1 << 16);
+        let q = ((u64::from(state) * info.magic) >> STATE_DIV_SHIFT) as u32;
+        let rem = state - q * freq;
+        debug_assert_eq!((q, rem), (state / freq, state % freq));
         let mapped = reverse_map[reverse_offset + rem as usize] as u32;
         self.state = (q << ANS_LOG_TAB_SIZE) + mapped;
         emitted
@@ -589,6 +631,62 @@ impl AnsCoder {
 
 const ANS_NO_EMIT: u32 = u32::MAX;
 
+/// Borrowed ANS tables for writing token streams.
+#[derive(Clone, Copy)]
+pub(crate) struct AnsWriteCode<'a> {
+    pub(crate) context_map: &'a [u8],
+    pub(crate) symbol_info: &'a [Vec<AnsEncSymbolInfo>],
+    pub(crate) reverse_maps: &'a [u16],
+    pub(crate) hybrid_uint_configs: &'a [super::token::HybridUintConfig],
+}
+
+/// The reverse ANS traversal of one stream: per token, the renormalization
+/// word (or `ANS_NO_EMIT`) in the high half and the extra bits in the low
+/// half, with the extra-bit count alongside, so the forward pass only writes.
+struct ReversedAnsStream {
+    coder: AnsCoder,
+    emitted: Vec<u64>,
+    extra_bits: Vec<u8>,
+}
+
+impl ReversedAnsStream {
+    fn with_capacity(len: usize) -> Self {
+        Self {
+            coder: AnsCoder::new(),
+            emitted: Vec::with_capacity(len),
+            extra_bits: Vec::with_capacity(len),
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, t: Token, code: &AnsWriteCode<'_>) {
+        let hist = code.context_map[t.context as usize] as usize;
+        let (sym, nbits, bits) =
+            super::token::uint_encode_with_config(t.value, code.hybrid_uint_configs[hist]);
+        let start = hist * ANS_TAB_SIZE as usize;
+        let word = self.coder.put_symbol(
+            &code.symbol_info[hist][sym as usize],
+            &code.reverse_maps[start..start + ANS_TAB_SIZE as usize],
+        );
+        self.emitted
+            .push((u64::from(word.map_or(ANS_NO_EMIT, u32::from)) << 32) | u64::from(bits));
+        self.extra_bits.push(nbits as u8);
+    }
+
+    fn write(&self, w: &mut BitWriter) {
+        w.write(32, self.coder.state() as u64);
+        for (&packed, &nbits) in self.emitted.iter().rev().zip(self.extra_bits.iter().rev()) {
+            let word = (packed >> 32) as u32;
+            if word != ANS_NO_EMIT {
+                w.write(16, u64::from(word));
+            }
+            if nbits != 0 {
+                w.write(nbits as usize, packed & 0xffff_ffff);
+            }
+        }
+    }
+}
+
 pub(crate) fn write_ans_tokens<'a>(
     tokens: impl Into<TokenSlice<'a>>,
     context_map: &[u8],
@@ -598,33 +696,38 @@ pub(crate) fn write_ans_tokens<'a>(
     w: &mut BitWriter,
 ) {
     let tokens = tokens.into();
-    // The reverse ANS traversal records, per token, the renormalization word
-    // (or `ANS_NO_EMIT`) in the high half and the extra bits in the low half,
-    // with the extra-bit count alongside, so the forward pass only writes.
-    let mut emitted: Vec<u64> = Vec::with_capacity(tokens.len());
-    let mut extra_bits: Vec<u8> = Vec::with_capacity(tokens.len());
-    let mut coder = AnsCoder::new();
-    tokens.iter().rev().for_each(|t| {
-        let hist = context_map[t.context as usize] as usize;
-        let (sym, nbits, bits) =
-            super::token::uint_encode_with_config(t.value, hybrid_uint_configs[hist]);
-        let start = hist * ANS_TAB_SIZE as usize;
-        let word = coder.put_symbol(
-            &symbol_info[hist][sym as usize],
-            &reverse_maps[start..start + ANS_TAB_SIZE as usize],
-        );
-        emitted.push((u64::from(word.map_or(ANS_NO_EMIT, u32::from)) << 32) | u64::from(bits));
-        extra_bits.push(nbits as u8);
-    });
-    w.write(32, coder.state() as u64);
-    for (&packed, &nbits) in emitted.iter().rev().zip(extra_bits.iter().rev()) {
-        let word = (packed >> 32) as u32;
-        if word != ANS_NO_EMIT {
-            w.write(16, u64::from(word));
+    let code = AnsWriteCode {
+        context_map,
+        symbol_info,
+        reverse_maps,
+        hybrid_uint_configs,
+    };
+    let mut stream = ReversedAnsStream::with_capacity(tokens.len());
+    tokens.iter().rev().for_each(|t| stream.push(t, &code));
+    stream.write(w);
+}
+
+/// `write_ans_tokens` for two independent streams under one code, each into
+/// its own writer. Their reverse traversals advance in lockstep so the two
+/// serial ANS state chains overlap; each stream's bits are exactly what
+/// `write_ans_tokens` writes for it alone.
+pub(crate) fn write_ans_tokens_pair(
+    tokens: [TokenSlice<'_>; 2],
+    code: &AnsWriteCode<'_>,
+    writers: [&mut BitWriter; 2],
+) {
+    let mut streams = tokens.map(|t| ReversedAnsStream::with_capacity(t.len()));
+    let mut lanes = tokens.map(|t| t.iter().rev());
+    let shared = tokens[0].len().min(tokens[1].len());
+    for _ in 0..shared {
+        for lane in 0..2 {
+            let token = lanes[lane].next().unwrap();
+            streams[lane].push(token, code);
         }
-        if nbits != 0 {
-            w.write(nbits as usize, packed & 0xffff_ffff);
-        }
+    }
+    for (stream, (rest, w)) in streams.iter_mut().zip(lanes.into_iter().zip(writers)) {
+        rest.for_each(|t| stream.push(t, code));
+        stream.write(w);
     }
 }
 
@@ -664,6 +767,25 @@ pub(crate) struct AnsTokenCodeRef<'a> {
     pub(crate) hybrid_uint_configs: &'a [super::token::HybridUintConfig],
 }
 
+/// One token of a reversed ANS traversal: renormalization word and extra bits.
+#[inline(always)]
+fn count_token(coder: &mut AnsCoder, bits: &mut usize, token: Token, code: &AnsTokenCodeRef<'_>) {
+    let hist = code.context_map[token.context as usize] as usize;
+    let (symbol, nbits, _) =
+        super::token::uint_encode_with_config(token.value, code.hybrid_uint_configs[hist]);
+    let reverse_start = hist * ANS_TAB_SIZE as usize;
+    if coder
+        .put_symbol(
+            &code.symbol_info[hist][symbol as usize],
+            &code.reverse_maps[reverse_start..reverse_start + ANS_TAB_SIZE as usize],
+        )
+        .is_some()
+    {
+        *bits += 16;
+    }
+    *bits += nbits as usize;
+}
+
 /// Exact bits of one ANS stream under `code`: its 32-bit state plus every
 /// token's extra bits and renormalization words.
 pub(crate) fn ans_tokens_bits_under<'a>(
@@ -673,23 +795,66 @@ pub(crate) fn ans_tokens_bits_under<'a>(
     let tokens = tokens.into();
     let mut coder = AnsCoder::new();
     let mut bits = 32usize;
-    tokens.iter().rev().for_each(|token| {
-        let hist = code.context_map[token.context as usize] as usize;
-        let (symbol, nbits, _) =
-            super::token::uint_encode_with_config(token.value, code.hybrid_uint_configs[hist]);
-        let reverse_start = hist * ANS_TAB_SIZE as usize;
-        if coder
-            .put_symbol(
-                &code.symbol_info[hist][symbol as usize],
-                &code.reverse_maps[reverse_start..reverse_start + ANS_TAB_SIZE as usize],
-            )
-            .is_some()
-        {
-            bits += 16;
-        }
-        bits += nbits as usize;
-    });
+    tokens
+        .iter()
+        .rev()
+        .for_each(|token| count_token(&mut coder, &mut bits, token, code));
     bits
+}
+
+/// Number of streams `ans_streams_bits_under` advances together.
+pub(crate) const ANS_COUNT_LANES: usize = 2;
+
+/// `ans_tokens_bits_under` summed over up to `ANS_COUNT_LANES` streams.
+///
+/// Each stream is one serial chain (renormalize, divide, reverse-map load,
+/// next state), so a single stream leaves the core waiting on latency.
+/// Stepping independent streams in lockstep overlaps their chains; every
+/// stream still sees exactly its own token order and state.
+pub(crate) fn ans_streams_bits_under(
+    streams: &[TokenSlice<'_>],
+    code: &AnsTokenCodeRef<'_>,
+) -> usize {
+    if let [stream] = streams {
+        return ans_tokens_bits_under(*stream, code);
+    }
+    debug_assert!(streams.len() <= ANS_COUNT_LANES);
+    let mut coders: [AnsCoder; ANS_COUNT_LANES] = core::array::from_fn(|_| AnsCoder::new());
+    let mut bits = [32usize; ANS_COUNT_LANES];
+    let mut lanes: [_; ANS_COUNT_LANES] = core::array::from_fn(|i| {
+        streams
+            .get(i)
+            .map_or(TokenSlice::Wide(&[]), |s| *s)
+            .iter()
+            .rev()
+    });
+    // The common length advances all lanes; the remainders finish alone.
+    let shared = streams.iter().map(|s| s.len()).min().unwrap_or(0);
+    if streams.len() == ANS_COUNT_LANES {
+        for _ in 0..shared {
+            for lane in 0..ANS_COUNT_LANES {
+                let token = lanes[lane].next().unwrap();
+                count_token(&mut coders[lane], &mut bits[lane], token, code);
+            }
+        }
+    }
+    let mut total = 0;
+    for (lane, rest) in lanes.iter_mut().enumerate().take(streams.len()) {
+        rest.for_each(|token| count_token(&mut coders[lane], &mut bits[lane], token, code));
+        total += bits[lane];
+    }
+    total
+}
+
+/// Group streams for `ans_streams_bits_under`: longest first, so each group's
+/// lanes have similar lengths and little remainder runs alone.
+pub(crate) fn ans_count_groups<'a>(streams: &[TokenSlice<'a>]) -> Vec<Vec<TokenSlice<'a>>> {
+    let mut order: Vec<usize> = (0..streams.len()).collect();
+    order.sort_by_key(|&i| core::cmp::Reverse(streams[i].len()));
+    order
+        .chunks(ANS_COUNT_LANES)
+        .map(|group| group.iter().map(|&i| streams[i]).collect())
+        .collect()
 }
 
 /// Count two ANS streams in one traversal, sharing symbolization when their
@@ -991,7 +1156,12 @@ fn flat_population_costs() -> &'static [FlatPopulationCost] {
     })
 }
 
-/// `fast_ans_population_cost` without allocation; identical result.
+/// Clustering cost of `counts`: the cheaper of the flat table and the
+/// `COARSE_SHIFT` table, header included. Written tables mostly land at low
+/// precisions (`refine_ans_precisions`), so pricing merges with a
+/// full-precision header (as `fast_ans_population_cost` does) overcharged
+/// every cluster; the full-precision table is priced only when the coarse
+/// one cannot represent the counts.
 pub(crate) fn fast_ans_population_cost_scratch(
     counts: &[u32],
     data_scale: usize,
@@ -1007,28 +1177,203 @@ pub(crate) fn fast_ans_population_cost_scratch(
     let counts = &counts[..alphabet_size];
     let freqs = &mut scratch.freqs[..alphabet_size];
     let omit_pos = normalize_counts_first_maximum(counts, freqs);
-    // The flat distribution depends only on alphabet length. Cache its exact
-    // symbol prices and serialized table size, and price both candidates in
-    // one scan. Each accumulator retains the original symbol and FMA order.
+    // The flat distribution depends only on alphabet length: its symbol
+    // prices and serialized table size are cached.
     let flat = &flat_population_costs()[alphabet_size - 1];
+    let (flat_bits, coarse) = coarse_scan(counts, freqs, omit_pos, &flat.symbol_bits, |_, _| {});
+    let flat_cost = flat_bits * data_scale as f64 + flat.table_bits;
+    if let Some(coarse) = coarse {
+        return flat_cost.min(coarse.data_bits * data_scale as f64 + coarse.header_bits as f64);
+    }
     let logs = count_log2();
     let mut precise_bits = 0.0;
-    let mut flat_bits = 0.0;
-    for ((&count, &freq), &flat_price) in counts.iter().zip(freqs.iter()).zip(&flat.symbol_bits) {
+    for (&count, &freq) in counts.iter().zip(freqs.iter()) {
         if count != 0 {
             precise_bits = f_fmla(
                 count as f64,
                 ANS_LOG_TAB_SIZE as f64 - logs[freq.max(1) as usize],
                 precise_bits,
             );
-            flat_bits = f_fmla(count as f64, flat_price, flat_bits);
         }
     }
-    (precise_bits * data_scale as f64 + precise_ans_table_bits(freqs, omit_pos) as f64)
-        .min(flat_bits * data_scale as f64 + flat.table_bits)
+    flat_cost.min(precise_bits * data_scale as f64 + precise_ans_table_bits(freqs, omit_pos) as f64)
 }
 
-pub(crate) fn fast_ans_population_cost(counts: &[u32], data_scale: usize) -> f64 {
+/// Precision of the coarse table that `fast_ans_population_cost_scratch`
+/// prices. Of shifts 0..=10 this one alone captured the clustering gain of
+/// pricing every merge with its exact written table.
+const COARSE_SHIFT: i32 = 3;
+
+/// Per normalized count: its nearest `COARSE_SHIFT` value and that value's
+/// width code plus mantissa bits.
+struct CoarseEntry {
+    value: u16,
+    entry_bits: u8,
+}
+
+fn coarse_entries() -> &'static [CoarseEntry] {
+    static TABLE: OnceLock<Box<[CoarseEntry]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..ANS_TAB_SIZE)
+            .map(|f| {
+                let value = if f <= 1 {
+                    f
+                } else {
+                    let log = floor_log2(f) as i32;
+                    let drop = log - get_pop_count_precision(log, COARSE_SHIFT);
+                    let step = 1u32 << drop;
+                    (((f + step / 2) >> drop) << drop).min(ANS_TAB_SIZE - 1)
+                };
+                let width = (u32::BITS - value.leading_zeros()) as usize;
+                let mantissa = if width > 1 {
+                    get_pop_count_precision(width as i32 - 1, COARSE_SHIFT) as usize
+                } else {
+                    0
+                };
+                CoarseEntry {
+                    value: value as u16,
+                    entry_bits: (K_BIT_WIDTH_LENGTHS[width] as usize + mantissa) as u8,
+                }
+            })
+            .collect()
+    })
+}
+
+/// The `COARSE_SHIFT` table of a count set, priced without a rebalance.
+struct CoarseScan {
+    /// Exactly the bits the serializer writes for the table's header
+    /// (`coarse_cost_matches_serialized_bits`).
+    header_bits: usize,
+    /// Data bits under the table as rounded: a slight overestimate of what
+    /// the written table's rebalance reaches.
+    data_bits: f64,
+}
+
+/// Header bits of a run of `run` equal table entries costing `entry` bits.
+#[inline(always)]
+fn run_header_bits(entry: usize, run: usize) -> usize {
+    if run >= 5 {
+        entry + K_BIT_WIDTH_LENGTHS[ANS_LOG_TAB_SIZE as usize + 1] as usize + varlen_bits(run - 5)
+    } else {
+        run * entry
+    }
+}
+
+#[inline(always)]
+fn varlen_bits(v: usize) -> usize {
+    if v == 0 {
+        1
+    } else {
+        4 + floor_log2(v as u32) as usize
+    }
+}
+
+/// One pass over the normalized `freqs` of `counts`, returning the data bits
+/// under `flat_prices` and the `COARSE_SHIFT` table: every count but the
+/// omitted one rounds to its nearest representable value, which `emit`
+/// receives, and the omitted bin takes the remainder. Header runs split
+/// around the omitted bin as the serializer's do. No coarse table for fewer
+/// than three symbols or counts the rounding cannot represent.
+#[inline(always)]
+fn coarse_scan(
+    counts: &[u32],
+    freqs: &[u16],
+    omit_pos: usize,
+    flat_prices: &[f64],
+    mut emit: impl FnMut(usize, u16),
+) -> (f64, Option<CoarseScan>) {
+    let n = freqs.len();
+    debug_assert!(counts.len() == n && flat_prices.len() >= n && omit_pos < n);
+    let entries = coarse_entries();
+    let logs = count_log2();
+    let mut flat_bits = 0.0;
+    let mut data = 0.0;
+    let mut header = 0;
+    let mut sum = 0u32;
+    let mut used = 0usize;
+    let (mut run_value, mut run) = (0u16, 0usize);
+    let (mut before, mut after) = (0u16, 0u16);
+    for (i, ((&count, &freq), &flat_price)) in counts.iter().zip(freqs).zip(flat_prices).enumerate()
+    {
+        if count != 0 {
+            flat_bits = f_fmla(count as f64, flat_price, flat_bits);
+        }
+        used += usize::from(freq != 0);
+        if i == omit_pos {
+            if run != 0 {
+                header += run_header_bits(entries[run_value as usize].entry_bits as usize, run);
+            }
+            run = 0;
+            continue;
+        }
+        let value = entries[freq as usize].value;
+        emit(i, value);
+        sum += u32::from(value);
+        if count != 0 {
+            data = f_fmla(
+                count as f64,
+                ANS_LOG_TAB_SIZE as f64 - logs[value as usize],
+                data,
+            );
+        }
+        if i < omit_pos {
+            before = before.max(value);
+        } else {
+            after = after.max(value);
+        }
+        if run != 0 && value == run_value {
+            run += 1;
+        } else {
+            if run != 0 {
+                header += run_header_bits(entries[run_value as usize].entry_bits as usize, run);
+            }
+            (run_value, run) = (value, 1);
+        }
+    }
+    if run != 0 {
+        header += run_header_bits(entries[run_value as usize].entry_bits as usize, run);
+    }
+    if used < 3 || sum >= ANS_TAB_SIZE || before >= 2048 {
+        return (flat_bits, None);
+    }
+    let width = |f: u16| (u16::BITS - f.leading_zeros()) as usize;
+    header += method_prefix_bits(COARSE_SHIFT as u32 + 1)
+        + varlen_bits(n - 3)
+        + K_BIT_WIDTH_LENGTHS[10.max(width(before) + 1).max(width(after))] as usize;
+    let omitted = (ANS_TAB_SIZE - sum) as u16;
+    let data = f_fmla(
+        counts[omit_pos] as f64,
+        ANS_LOG_TAB_SIZE as f64 - logs[omitted as usize],
+        data,
+    );
+    let coarse = CoarseScan {
+        header_bits: header,
+        data_bits: data,
+    };
+    (flat_bits, Some(coarse))
+}
+
+/// The rounded `COARSE_SHIFT` table and its header bits (for tests).
+#[cfg(test)]
+fn coarse_table(freqs: &[u16], omit_pos: usize) -> Option<([u16; WIDE_TABLE_ENTRIES], usize)> {
+    let mut grid = [0u16; WIDE_TABLE_ENTRIES];
+    let zeros = vec![0u32; freqs.len()];
+    let prices = vec![0.0; freqs.len()];
+    let scan = coarse_scan(&zeros, freqs, omit_pos, &prices, |i, v| grid[i] = v).1?;
+    grid[omit_pos] = (ANS_TAB_SIZE - grid.iter().map(|&v| u32::from(v)).sum::<u32>()) as u16;
+    Some((grid, scan.header_bits))
+}
+
+/// Bits of a general table's flags and method field for `method`.
+fn method_prefix_bits(method: u32) -> usize {
+    let log = floor_log2(method) as usize;
+    2 + 2 * log + usize::from(log != 3)
+}
+
+/// Cost of `counts` under the better of the full-precision and flat tables;
+/// `coarse` also prices the `COARSE_SHIFT` table, as clustering does
+/// (`fast_ans_population_cost_scratch`), at one more pass.
+pub(crate) fn fast_ans_population_cost(counts: &[u32], data_scale: usize, coarse: bool) -> f64 {
     let mut alphabet_size = counts.len();
     while alphabet_size > 0 && counts[alphabet_size - 1] == 0 {
         alphabet_size -= 1;
@@ -1049,6 +1394,16 @@ pub(crate) fn fast_ans_population_cost(counts: &[u32], data_scale: usize) -> f64
     let mut best = scaled_cost(&precise);
     if alphabet_size != 0 {
         best = best.min(scaled_cost(&flat_histogram(alphabet_size, counts.len())));
+    }
+    if coarse && alphabet_size != 0 {
+        // The coarse scan's flat prices go unused here.
+        static NO_PRICES: [f64; WIDE_TABLE_ENTRIES] = [0.0; WIDE_TABLE_ENTRIES];
+        let n = alphabet_size;
+        let freqs = &precise.freqs[..n];
+        if let (_, Some(c)) = coarse_scan(&counts[..n], freqs, omit_pos, &NO_PRICES[..n], |_, _| {})
+        {
+            best = best.min(c.data_bits * data_scale as f64 + c.header_bits as f64);
+        }
     }
     best
 }
@@ -1533,6 +1888,84 @@ mod tests {
     }
 
     #[test]
+    fn coarse_cost_matches_serialized_bits() {
+        let mut x = 0x2545_f491u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let mut checked = 0;
+        for trial in 0..4000 {
+            let n = 3 + (next() % 126) as usize;
+            let mut counts = vec![0u32; TABLE_ENTRIES];
+            for count in &mut counts[..n] {
+                // Mix sparse, skewed and flat-ish histograms.
+                *count = match trial % 3 {
+                    0 => next() % 4,
+                    1 => (next() % 1000).pow(2) / 997,
+                    _ => 50 + next() % 20,
+                };
+            }
+            let alphabet = populated_alphabet_size(&counts);
+            if alphabet < 3 {
+                continue;
+            }
+            let mut freqs = vec![0u16; alphabet];
+            let omit = normalize_counts_first_maximum(&counts[..alphabet], &mut freqs);
+            let Some((grid, header)) = coarse_table(&freqs, omit) else {
+                continue;
+            };
+            let table = AnsHistogram {
+                freqs: grid[..alphabet].to_vec(),
+                method: COARSE_SHIFT as u8 + 1,
+                omit_pos: omit as u8,
+                cost: 0.0,
+            };
+            let mut counter = HistogramBitCounter::default();
+            encode_histogram(&table, LOG_ALPHA_SIZE as u32, &mut counter);
+            assert_eq!(header, counter.0, "trial {trial}");
+            assert_eq!(
+                table.freqs.iter().map(|&f| u32::from(f)).sum::<u32>(),
+                ANS_TAB_SIZE
+            );
+            checked += 1;
+        }
+        assert!(checked > 1000);
+    }
+
+    #[test]
+    fn state_division_is_exact_on_the_coder_range() {
+        // Every frequency, on the numerators where an error would show first:
+        // each side of the largest multiples of `d` below the `d << 20` bound,
+        // the small renormalized states, and a spread in between.
+        for d in 1..ANS_TAB_SIZE {
+            let magic = state_div_magic(d as u16);
+            let limit = d << (32 - ANS_LOG_TAB_SIZE);
+            let check = |n: u32| {
+                let q = ((u64::from(n) * magic) >> STATE_DIV_SHIFT) as u32;
+                assert_eq!((q, n - q * d), (n / d, n % d), "n={n}, d={d}");
+            };
+            for k in 0..64u32 {
+                check(limit - 1 - k);
+                let multiple = (limit / d - 1 - k) * d;
+                check(multiple);
+                check(multiple - 1);
+                check(k);
+                check((1 << 16) - 1 - k);
+            }
+            let mut x = 0x9e37_79b9u32 ^ d;
+            for _ in 0..256 {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                check(x % limit);
+            }
+        }
+    }
+
+    #[test]
     fn token_bit_counter_matches_writer_exactly() {
         use crate::entropy::token::{HybridUintConfig, uint_encode_with_config};
 
@@ -1587,6 +2020,59 @@ mod tests {
             ans_tokens_bits_pair(&tokens, &code, &code),
             (writer.bits_written(), writer.bits_written())
         );
+        // Interleaved lanes count each stream exactly as it would alone,
+        // including unequal lengths and an empty stream.
+        let slices: Vec<TokenSlice<'_>> = [5000usize, 4999, 1234, 0, 1, 3001, 2]
+            .iter()
+            .map(|&n| TokenSlice::from(&tokens[..n]))
+            .collect();
+        let alone: usize = slices
+            .iter()
+            .map(|s| ans_tokens_bits_under(*s, &code))
+            .sum();
+        let grouped: usize = ans_count_groups(&slices)
+            .iter()
+            .map(|group| ans_streams_bits_under(group, &code))
+            .sum();
+        assert_eq!(grouped, alone);
+        // The paired writer emits each stream exactly as the single writer.
+        let write_code = AnsWriteCode {
+            context_map: &context_map,
+            symbol_info: &symbols,
+            reverse_maps: &reverse_maps,
+            hybrid_uint_configs: &configs,
+        };
+        for (first, second) in [(5000usize, 4999usize), (17, 3001), (0, 9), (1234, 1234)] {
+            let single = |n: usize| {
+                let mut w = BitWriter::new();
+                write_ans_tokens(
+                    &tokens[..n],
+                    &context_map,
+                    &symbols,
+                    &reverse_maps,
+                    &configs,
+                    &mut w,
+                );
+                let bits = w.bits_written();
+                w.zero_pad_to_byte();
+                (bits, w.into_bytes())
+            };
+            let (mut a, mut b) = (BitWriter::new(), BitWriter::new());
+            write_ans_tokens_pair(
+                [
+                    TokenSlice::from(&tokens[..first]),
+                    TokenSlice::from(&tokens[..second]),
+                ],
+                &write_code,
+                [&mut a, &mut b],
+            );
+            let finish = |mut w: BitWriter| {
+                let bits = w.bits_written();
+                w.zero_pad_to_byte();
+                (bits, w.into_bytes())
+            };
+            assert_eq!((finish(a), finish(b)), (single(first), single(second)));
+        }
 
         let merged_counts: [u32; TABLE_ENTRIES] =
             core::array::from_fn(|symbol| counts[0][symbol] + counts[1][symbol]);

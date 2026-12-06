@@ -197,6 +197,12 @@ effort_gates! {
     lz_deep,
     /// ANS, per-cluster hybrid-uint selection and refined clustering for LZ streams.
     lz_refined_entropy,
+    /// Lossless frames code a large rectangle repeated far away once, on a
+    /// reference frame placed twice by patches (see `find_lossless_copies`).
+    lossless_copies,
+    /// Lossless frames whose content repeats past a 256-px group's reach
+    /// take 512 or 1024 px groups (see `far_repeat_layout`).
+    far_repeat_layout,
     predictor_search,
     rct_search,
     /// RCT ranking covers all 42 rct_types (otherwise cjxl -e7's seven).
@@ -218,6 +224,10 @@ effort_gates! {
     palette_dual,
     /// Meta-adaptive learned trees and the candidate-frame race.
     learned_tree,
+    /// ... on frames whose samples sit in one plane (gray, or RGB with
+    /// R = G = B) also without `learned_tree`: one plane costs a third of
+    /// the learn, and the fixed contexts miss screentone and halftone.
+    flat_chroma_tree,
     /// Coarse-learn comparison of the palette and RGB sources.
     tree_rank,
     /// 8M/16M-sample final tree learn.
@@ -238,6 +248,9 @@ effort_gates! {
     /// ranking stage's sample set when it matches their own).
     tree_fresh_final_samples,
     tree_global_palette,
+    /// Channels using only some of their levels code the ranks of those
+    /// levels under one Palette transform each (`LevelCompaction`).
+    level_compaction,
     /// The global palette's index order by the cheap estimate races the
     /// coarse learn's best other order: complete estimates under the first
     /// layout, then complete frames when those are close.
@@ -344,6 +357,8 @@ static FAST: Effort = Effort {
     rct_search: true,
     local_palette_predictors: true,
     flat_wp_contexts: true,
+    flat_chroma_tree: true,
+    level_compaction: true,
     coeff_orders: true,
     ..Effort::NONE
 };
@@ -367,6 +382,8 @@ static MEDIUM: Effort = Effort {
     clip_continuation: true,
     lz_deep: true,
     lz_refined_entropy: true,
+    lossless_copies: true,
+    far_repeat_layout: true,
     predictor_search: true,
     rct_dense_rows: true,
     wp_search: true,

@@ -89,7 +89,8 @@ pub(super) const PRICED_MIN_GAIN: f32 = 2.0;
 const PRICED_RECENT_DISTANCES: usize = 4;
 
 /// At this many tokens, and at every doubling, the matches must have saved
-/// this share of the literal bits or the stream stays literal.
+/// this share of the literal bits or the stream stays literal (see
+/// `PRICED_PROBE_MIN_PRICE_SHARE`).
 const PRICED_PROBE_TOKENS: usize = 1 << 17;
 
 const PRICED_PROBE_MIN_SAVING: f64 = 0.1;
@@ -209,6 +210,16 @@ fn priced_hash<T: LiteralToken>(tokens: &[T], pos: usize) -> usize {
     (hash.wrapping_mul(0xc2b2_ae35) >> (32 - PRICED_HASH_BITS)) as usize
 }
 
+/// A probe is skipped while the stream has spent less than this share of
+/// its literal bits: a stream whose first channels cost nothing (an RGBA
+/// frame with flat RGB planes: 27 of its 480 818 literal bits in the first
+/// 131 072 tokens) failed the check before any repeat could be met.
+const PRICED_PROBE_MIN_PRICE_SHARE: f32 = 1.0 / 64.0;
+
+fn probe_price_floor(prefix: &[f32]) -> f32 {
+    prefix[prefix.len() - 1] * PRICED_PROBE_MIN_PRICE_SHARE
+}
+
 fn literal_price_prefix<T: LiteralToken>(tokens: &[T], prices: &LiteralPrices) -> Vec<f32> {
     let mut sum = 0.0f64;
     std::iter::once(0.0)
@@ -256,14 +267,19 @@ pub(in crate::lossless) fn lz77_compress_priced<T: LiteralToken>(
     // fewer literals, unpaid as well.
     let mut no_search_until = 0usize;
     let (mut literal_bits, mut saved_bits) = (0f64, 0f64);
+    let probe_floor = probe_price_floor(&prefix);
     let mut probe_at = PRICED_PROBE_TOKENS.min(n / 2);
     let mut i = 0usize;
     while i < n {
-        if i >= probe_at {
+        let probe_now = i >= probe_at;
+        if probe_now {
             probe_at = probe_at.saturating_mul(2);
-            if saved_bits < PRICED_PROBE_MIN_SAVING * (literal_bits + saved_bits) {
-                return None;
-            }
+        }
+        if probe_now
+            && prefix[i] >= probe_floor
+            && saved_bits < PRICED_PROBE_MIN_SAVING * (literal_bits + saved_bits)
+        {
+            return None;
         }
         let limit = (n - i).min(PRICED_MAX_LENGTH);
         let mut best = (0f32, 0usize, 0usize);
@@ -337,6 +353,9 @@ pub(in crate::lossless) fn lz77_compress_priced<T: LiteralToken>(
             i += 1;
         }
     }
+    // Every parsed stream of a frame is held until both parses are
+    // estimated; doubling left up to half of each buffer unused.
+    out.shrink_to_fit();
     Some(out)
 }
 
@@ -409,6 +428,7 @@ pub(in crate::lossless) fn lz77_compress_optimal<T: LiteralToken>(
     };
     let mut recent = [0usize; PRICED_RECENT_DISTANCES];
     let mut no_search_until = 0usize;
+    let probe_floor = probe_price_floor(&prefix);
     let mut probe_at = PRICED_PROBE_TOKENS.min(n / 2);
     let mut i = 0usize;
     while i < n {
@@ -419,8 +439,11 @@ pub(in crate::lossless) fn lz77_compress_optimal<T: LiteralToken>(
             i += 1;
             continue;
         }
-        if i >= probe_at {
+        let probe_now = i >= probe_at;
+        if probe_now {
             probe_at = probe_at.saturating_mul(2);
+        }
+        if probe_now && prefix[i] >= probe_floor {
             // A copy over this position has reached only its ends: the
             // saving so far is the best one within a copy's length.
             let window = i.saturating_sub(PRICED_MAX_LENGTH)..=(i + PRICED_MAX_LENGTH).min(n);

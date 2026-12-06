@@ -68,9 +68,10 @@ pub(crate) fn palette_row_scalar(above: &[i32], row: &[i32], out: &mut [[i32; 4]
 mod tests;
 
 pub(super) use global::{
-    GlobalPalette, LARGE_PALETTE_COARSE_MARGIN, OrderRace, PALETTE_COARSE_MARGIN,
-    PALETTE_FINAL_MARGIN, PackedPalette, SCREEN_MIN_SHARE, bilevel_screen_share,
-    build_global_palettes, is_bilevel_image, screen_share,
+    GlobalPalette, LARGE_PALETTE_COARSE_MARGIN, LEVELS_ALONE_COARSE_LEAD, OrderRace,
+    PALETTE_COARSE_MARGIN, PALETTE_FINAL_MARGIN, PackedPalette, SCREEN_MIN_SHARE,
+    TENTATIVE_PALETTE_COARSE_LEAD, bilevel_screen_share, build_global_palettes, is_bilevel_image,
+    screen_share,
 };
 pub(super) use local::{
     LOCAL_PALETTE_MAX_COLORS, LocalPaletteGroup, build_local_palette_group_limited,
@@ -223,6 +224,46 @@ fn visit_palette_colors<const RGB: bool>(
     true
 }
 
+/// Visit a crop of a frame's colors in raster order as the tuples of a
+/// group palette, stopping as soon as `visit` rejects one: YCoCg and alpha,
+/// or for a gray frame `[value, alpha, 0, 0]`, its channels in order.
+#[inline]
+fn visit_group_colors(
+    linear: &Image3Si,
+    alpha: Option<&AlphaPlane>,
+    num_color: usize,
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    mut visit: impl FnMut([i32; 4]) -> bool,
+) -> bool {
+    if num_color != 1 {
+        return visit_palette_colors::<false>(linear, alpha, stride, x0, y0, w, h, visit);
+    }
+    let plane = linear.plane_data(0);
+    (y0..y0 + h).all(|y| {
+        let range = y * stride + x0..y * stride + x0 + w;
+        let mut values = plane[range.clone()].iter().map(|&v| [v, 0, 0, 0]);
+        match alpha {
+            None => values.all(&mut visit),
+            Some(AlphaPlane::U8(data)) => values.zip(&data[range]).all(|(mut c, &a)| {
+                c[1] = i32::from(a);
+                visit(c)
+            }),
+            Some(AlphaPlane::U16 { data, .. }) => values.zip(&data[range]).all(|(mut c, &a)| {
+                c[1] = i32::from(a);
+                visit(c)
+            }),
+            Some(AlphaPlane::F32(data)) => values.zip(&data[range]).all(|(mut c, &a)| {
+                c[1] = a;
+                visit(c)
+            }),
+        }
+    })
+}
+
 /// Visit every (value, alpha) tuple of a gray plane as `[v, v, v, alpha]`,
 /// so the luma, axis and chain orders rank gray levels by value.
 fn visit_gray_colors(
@@ -247,12 +288,14 @@ fn visit_gray_colors(
     }
 }
 
-/// Single-group RGB/RGBA exact palette path. Encodes a palette meta-channel plus
-/// an index channel, declaring a Palette transform so `InvPalette` reconstructs
-/// the original channels directly (no RCT).
+/// Single-group exact palette path of an RGB(A) or gray(+alpha) frame.
+/// Encodes a palette meta-channel plus an index channel, declaring a Palette
+/// transform so `InvPalette` reconstructs the original channels directly (no
+/// RCT).
 pub(super) fn try_encode_palette_single_group(
     linear: &Image3Si,
     alpha: Option<&AlphaPlane>,
+    num_color: usize,
     xsize: usize,
     ysize: usize,
     min_symbol: u32,
@@ -265,63 +308,83 @@ pub(super) fn try_encode_palette_single_group(
     writer: &mut BitWriter,
 ) -> bool {
     let npx = xsize * ysize;
-    let num_c = 3 + usize::from(alpha.is_some());
+    let num_c = num_color + usize::from(alpha.is_some());
 
     let nb_chans = 2usize;
     let distance_ctx = nb_chans as u32;
     let (preds, mut section, lz_tokens) = {
-        // 1) Reconstruct RGB from YCoCg, collect distinct tuples (bail past 256).
-        let mut seen = ColorMap::<()>::with_capacity_and_hasher(
-            LOCAL_PALETTE_MAX_COLORS + 1,
-            Default::default(),
-        );
-        let mut previous = None;
-        if !visit_palette_colors::<true>(linear, alpha, xsize, 0, 0, xsize, ysize, |color| {
-            if previous != Some(color) {
-                seen.entry(color).or_insert(());
-                previous = Some(color);
+        let palette = if num_color == 1 {
+            // A gray frame's palette is its group palette: no RCT to undo.
+            let Some(palette) = build_local_palette_group_limited(
+                linear,
+                alpha,
+                1,
+                xsize,
+                0,
+                0,
+                xsize,
+                ysize,
+                LOCAL_PALETTE_MAX_COLORS,
+            ) else {
+                return false;
+            };
+            palette
+        } else {
+            // 1) Reconstruct RGB from YCoCg, collect distinct tuples (bail past 256).
+            let mut seen = ColorMap::<()>::with_capacity_and_hasher(
+                LOCAL_PALETTE_MAX_COLORS + 1,
+                Default::default(),
+            );
+            let mut previous = None;
+            if !visit_palette_colors::<true>(linear, alpha, xsize, 0, 0, xsize, ysize, |color| {
+                if previous != Some(color) {
+                    seen.entry(color).or_insert(());
+                    previous = Some(color);
+                }
+                seen.len() <= LOCAL_PALETTE_MAX_COLORS
+            }) {
+                return false;
             }
-            seen.len() <= LOCAL_PALETTE_MAX_COLORS
-        }) {
-            return false;
-        }
-        let nb_colors = seen.len();
-        if nb_colors == 0 {
-            return false;
-        }
-
-        // 2) Sorted palette + color->index map.
-        let mut colors: Vec<[i32; 4]> = seen.keys().copied().collect();
-        colors.shared_sort();
-        let mut idx_of = ColorMap::<i32>::with_capacity_and_hasher(nb_colors, Default::default());
-        for (i, c) in colors.iter().enumerate() {
-            idx_of.insert(*c, i as i32);
-        }
-
-        // 3) Palette meta-channel (row c = component c of each color) + index channel.
-        let mut palette_ch = vec![0i32; num_c * nb_colors];
-        for (c, row) in palette_ch.chunks_exact_mut(nb_colors).enumerate() {
-            for (value, color) in row.iter_mut().zip(&colors) {
-                *value = color[c];
+            let nb_colors = seen.len();
+            if nb_colors == 0 {
+                return false;
             }
-        }
-        let mut index_img = Vec::with_capacity(npx);
-        let mut previous = ([0; 4], -1);
-        visit_palette_colors::<true>(linear, alpha, xsize, 0, 0, xsize, ysize, |color| {
-            if previous.1 < 0 || previous.0 != color {
-                previous = (color, idx_of[&color]);
-            }
-            index_img.push(previous.1 as u16);
-            true
-        });
 
-        let palette = LocalPaletteGroup {
-            palette: palette_ch,
-            indices: index_img,
-            nb_colors,
-            w: xsize,
-            h: ysize,
+            // 2) Sorted palette + color->index map.
+            let mut colors: Vec<[i32; 4]> = seen.keys().copied().collect();
+            colors.shared_sort();
+            let mut idx_of =
+                ColorMap::<i32>::with_capacity_and_hasher(nb_colors, Default::default());
+            for (i, c) in colors.iter().enumerate() {
+                idx_of.insert(*c, i as i32);
+            }
+
+            // 3) Palette meta-channel (row c = component c of each color) + index channel.
+            let mut palette_ch = vec![0i32; num_c * nb_colors];
+            for (c, row) in palette_ch.chunks_exact_mut(nb_colors).enumerate() {
+                for (value, color) in row.iter_mut().zip(&colors) {
+                    *value = color[c];
+                }
+            }
+            let mut index_img = Vec::with_capacity(npx);
+            let mut previous = ([0; 4], -1);
+            visit_palette_colors::<true>(linear, alpha, xsize, 0, 0, xsize, ysize, |color| {
+                if previous.1 < 0 || previous.0 != color {
+                    previous = (color, idx_of[&color]);
+                }
+                index_img.push(previous.1 as u16);
+                true
+            });
+
+            LocalPaletteGroup {
+                palette: palette_ch,
+                indices: index_img,
+                nb_colors,
+                w: xsize,
+                h: ysize,
+            }
         };
+        let nb_colors = palette.nb_colors;
         // The index order: the color sort against the co-occurrence chain
         // and its tour, priced by the flat coder.
         let (palette, _, _) = local::race_local_palette_orders(

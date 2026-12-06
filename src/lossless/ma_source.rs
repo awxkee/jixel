@@ -30,11 +30,13 @@
 //! Learned-tree sources, layouts, candidates, and sampling budgets.
 
 use super::header::write_modular_transforms;
+use super::level_compaction::LevelCompaction;
 use super::lz77::ConstantTail;
 use super::ma_learning::leaf_offsets;
 use super::ma_sampling::MaRefPlane;
 use super::ma_streams::{LZ_DEEP_MATCHER_MAX_RATIO_PALETTE, LZ_DEEP_MATCHER_MAX_RATIO_RCT};
 use super::palette::write_palette_transform;
+use super::rct::write_rct_transform;
 use super::tree::{TREE_CTX_OFFSET, emit_learned_tree};
 use super::{GroupLayout, palette};
 use crate::bit_writer::BitWriter;
@@ -395,6 +397,12 @@ pub(crate) struct MaSource<'a> {
     /// those channels (a group-local Palette transform declared in its own
     /// GroupHeader) instead of crops of `channels`. Empty means none.
     pub(crate) group_channels: Vec<Option<MaGroupChannels<'a>>>,
+    /// Single-channel Palette transforms signaled before an `Rct` source's
+    /// color transform (see `LevelCompaction`), as (`begin_c`, levels) in
+    /// signaling order. Each one puts its meta-channel first, so the
+    /// channels open with the palettes in reverse order, and the color
+    /// transform begins after them.
+    pub(crate) level_palettes: Vec<(u32, u32)>,
 }
 
 /// One AC group's own channels: the palette meta-channel followed by the
@@ -531,8 +539,26 @@ impl MaSource<'_> {
 
     pub(crate) fn write_transforms(&self, w: &mut BitWriter) {
         match self.transform {
-            MaTransform::Rct(rct_type) => {
+            MaTransform::Rct(rct_type) if self.level_palettes.is_empty() => {
                 write_modular_transforms(self.channels.len(), rct_type, w)
+            }
+            MaTransform::Rct(rct_type) => {
+                let palettes = self.level_palettes.len();
+                let rct = self.channels.len() - palettes >= 3;
+                let count = palettes + usize::from(rct);
+                // transforms count U32(Val(0), Val(1), BitsOffset(4, 2), ..).
+                if count == 1 {
+                    w.write(2, 0b01);
+                } else {
+                    w.write(2, 0b10);
+                    w.write(4, count as u64 - 2);
+                }
+                for &(begin_c, levels) in &self.level_palettes {
+                    palette::write_palette_transform_entry(begin_c, 1, levels, w);
+                }
+                if rct {
+                    write_rct_transform(palettes as u32, rct_type, w);
+                }
             }
             MaTransform::Palette { num_c, nb_colors } => {
                 write_palette_transform(num_c, nb_colors, w)
@@ -591,6 +617,48 @@ impl MaSource<'_> {
                 }
             })
             .collect()
+    }
+
+    /// The flat planes the learner samples sparsely: color planes of an RGB
+    /// source holding one value throughout (the chroma of a gray image, a
+    /// solid color under a varying alpha). Any predictor codes them as zero
+    /// residuals, and at a fixed sample budget they thinned the other
+    /// channels' samples: two flat chroma planes and a solid luma left alpha
+    /// a quarter of the budget (see `FLAT_PLANE_STRIDE_MUL`).
+    pub(crate) fn flat_planes(&self) -> Vec<bool> {
+        let mut skip: Vec<bool> = self
+            .channels
+            .iter()
+            .map(|ch| {
+                matches!(self.transform, MaTransform::Rct(_))
+                    && ch.constant.is_none()
+                    && !ch.meta
+                    && with_ma_pixels!(ch, |pixels| pixels
+                        .split_first()
+                        .is_some_and(|(first, rest)| rest.iter().all(|v| v == first)))
+            })
+            .collect();
+        // A source of flat planes only is sampled evenly.
+        if self
+            .channels
+            .iter()
+            .zip(&skip)
+            .all(|(ch, &s)| s || ch.constant.is_some())
+        {
+            skip.fill(false);
+        }
+        skip
+    }
+
+    /// Values the learner samples at its stride: `total_values` without
+    /// the `flat_planes`.
+    pub(crate) fn sampled_values(&self, flat: &[bool]) -> usize {
+        self.channels
+            .iter()
+            .zip(flat)
+            .filter(|(c, skip)| c.constant.is_none() && !**skip)
+            .map(|(c, _)| c.w * c.h)
+            .sum()
     }
 
     /// Values the learner samples and the tokenizer codes (constant
@@ -670,8 +738,10 @@ impl MaSource<'_> {
             .filter_map(|q| {
                 let other = &self.channels[q.channel];
                 match other.pixels {
+                    // The decoder also compares the shifts, which set a
+                    // meta channel apart from an image channel of its size.
                     crate::lossless::ma_source::MaPixels::I32(pixels)
-                        if other.w == ch.w && other.h == ch.h =>
+                        if other.meta == ch.meta && other.w == ch.w && other.h == ch.h =>
                     {
                         Some(MaRefPlane {
                             pixels,
@@ -698,7 +768,7 @@ pub(crate) fn mixed_ma_source<'a>(
     palettes: impl IntoIterator<Item = Option<&'a palette::LocalPaletteGroup>>,
     alpha_constant: Option<i32>,
 ) -> MaSource<'a> {
-    let mut source = rgb_ma_source(ycocg, alpha, xsize, 6, alpha_constant, 3);
+    let mut source = rgb_ma_source(ycocg, alpha, xsize, 6, alpha_constant, 3, None);
     source.group_channels = palettes
         .into_iter()
         .map(|palette| {
@@ -730,6 +800,8 @@ pub(crate) fn mixed_ma_source<'a>(
 }
 
 /// The YCoCg(A) planes, or the single gray plane, as a learned-tree source.
+/// Under `compaction`, `linear` holds its planes (or their RCT) and the
+/// source opens with the level palettes.
 pub(crate) fn rgb_ma_source<'a>(
     linear: &'a Image3Si,
     alpha: Option<&'a AlphaPlane>,
@@ -737,20 +809,37 @@ pub(crate) fn rgb_ma_source<'a>(
     rct_type: u32,
     alpha_constant: Option<i32>,
     num_color: usize,
+    compaction: Option<&'a LevelCompaction>,
 ) -> MaSource<'a> {
     let ysize = linear.ysize();
-    let mut channels: Vec<MaChannel<'a>> = (0..num_color)
-        .map(|c| {
-            let pd = linear.plane_data(c);
-            MaChannel {
-                w: xsize,
-                h: ysize,
-                meta: false,
-                pixels: crate::lossless::ma_source::MaPixels::I32(pd),
-                constant: None,
-            }
+    let palettes = compaction.map_or(&[][..], |compaction| &compaction.palettes[..]);
+    // The k-th palette finds k meta-channels ahead of its color channel.
+    let level_palettes = palettes
+        .iter()
+        .enumerate()
+        .map(|(k, palette)| ((k + palette.channel) as u32, palette.levels.len() as u32))
+        .collect();
+    let mut channels: Vec<MaChannel<'a>> = palettes
+        .iter()
+        .rev()
+        .map(|palette| MaChannel {
+            w: palette.levels.len(),
+            h: 1,
+            meta: true,
+            pixels: crate::lossless::ma_source::MaPixels::I32(&palette.levels),
+            constant: None,
         })
         .collect();
+    channels.extend((0..num_color).map(|c| {
+        let pd = linear.plane_data(c);
+        MaChannel {
+            w: xsize,
+            h: ysize,
+            meta: false,
+            pixels: crate::lossless::ma_source::MaPixels::I32(pd),
+            constant: None,
+        }
+    }));
     if let Some(a) = alpha {
         channels.push(MaChannel {
             w: xsize,
@@ -772,6 +861,7 @@ pub(crate) fn rgb_ma_source<'a>(
         value_tree: false,
         gain_order: false,
         group_channels: Vec::new(),
+        level_palettes,
     }
 }
 

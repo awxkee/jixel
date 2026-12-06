@@ -618,7 +618,7 @@ pub(super) fn write_modular_transforms(nb_chans: usize, rct_type: u32, w: &mut B
     if nb_chans >= 3 {
         // transforms count u2S(0, 1, Bits(4)+2, Bits(8)+18): selector 1 = Val(1) → 1 transform.
         w.write(2, 0b01);
-        write_rct_transform(rct_type, w);
+        write_rct_transform(0, rct_type, w);
     } else {
         w.write(2, 0b00); // 0 transforms
     }

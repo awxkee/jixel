@@ -91,11 +91,13 @@ fn write_rct_type(rct_type: u32, w: &mut BitWriter) {
     }
 }
 
-/// One RCT transform entry operating on the first three channels.
-pub(super) fn write_rct_transform(rct_type: u32, w: &mut BitWriter) {
+/// One RCT transform entry operating on the three channels from `begin_c`
+/// (the color channels follow any palette meta-channels).
+pub(super) fn write_rct_transform(begin_c: u32, rct_type: u32, w: &mut BitWriter) {
+    debug_assert!(begin_c < 8);
     w.write(2, 0b00); // id = RCT (Bits(2))
     w.write(2, 0b00); // begin_channel selector 0
-    w.write(3, 0); // begin_channel value (Bits(3)) = 0
+    w.write(3, u64::from(begin_c)); // begin_channel value (Bits(3))
     write_rct_type(rct_type, w);
 }
 
@@ -374,6 +376,32 @@ fn estimate_rct_plane_costs(
         }
     }
     costs
+}
+
+/// [`rank_rcts`]' cost of one plane as it stands: gradient residual token
+/// entropy and raw bits over every `row_step`-th row.
+pub(super) fn gradient_plane_cost(
+    plane: &[i32],
+    xsize: usize,
+    row_step: usize,
+    entropy_of_hist: EntropyOfHistFn,
+) -> f32 {
+    let mut hist = [0u64; RCT_NUM_CONTEXTS * RCT_ALPHABET];
+    let mut extra_bits = 0u64;
+    let mut above: &[i32] = &[];
+    for (y, row) in plane.chunks_exact(xsize).enumerate() {
+        if y.is_multiple_of(row_step) {
+            let first_row = y == 0;
+            let prow = if first_row { row } else { above };
+            extra_bits += rct_gradient_row(row, prow, first_row, &mut hist);
+        }
+        above = row;
+    }
+    let mut total = extra_bits as f32;
+    for h in hist.as_chunks::<RCT_ALPHABET>().0 {
+        total += entropy_of_hist(h, h.iter().sum());
+    }
+    total
 }
 
 /// Every candidate RCT with its estimated cost over every `row_step`-th row,

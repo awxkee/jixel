@@ -36,6 +36,11 @@
 //! - a global palette's index image, for frames of at most 1024 colors;
 //! - per-group palettes, for screens whose 256-px groups are low-color.
 //!
+//! A frame without a global palette whose channels skip levels (a levels
+//! edit, 12-bit data in 16-bit samples) runs the tournament on the ranks of
+//! its levels instead, under one Palette transform per channel
+//! ([`encode_level_compacted`]).
+//!
 //! First a ranking ([`SourcePlan::rank`]) compares the RGB and palette
 //! sources by one coarse learn each and ranks the WP presets per source: the
 //! corner-sampled WP proxy mis-ranks on a third of images. Then each
@@ -46,20 +51,22 @@ use super::{ColorTransform, CoreFrame, SmallestFrame, TreeSearch, learned_tree_i
 use crate::bit_writer::BitWriter;
 use crate::coder_scratch::CoderScratch;
 use crate::lossless::GroupLayout;
+use crate::lossless::level_compaction::LevelCompaction;
 use crate::lossless::ma_encoding::write_learned_tree_frame;
 use crate::lossless::ma_learning::{
-    dense_no_wp_final, finish_ma_learn, learn_best_layout, learn_ma_candidate, rank_coarse,
-    rank_presets,
+    dense_no_wp_final, finish_ma_learn, learn_best_layout, learn_ma_candidate, rank_bits,
+    rank_coarse, rank_presets,
 };
 use crate::lossless::ma_source::{
     CoarseLearn, DENSE_FINAL_MIN_BITS_PER_VALUE, LearnedCandidate, MA_COARSE_TARGET_SAMPLES,
     MA_DENSE_SAMPLING, MA_FULL_SAMPLING, MA_LITE_SAMPLING, MaSource, PALETTE_LAYOUT_MARGIN,
     PER_GROUP_MARGIN, RANK_MIN_VALUES, RGB_SINGLE_LAYOUT_MIN_VALUES, mixed_ma_source,
-    rgb_ma_source, source_values_of,
+    source_values_of,
 };
 use crate::lossless::palette::{
-    self, GlobalPalette, LARGE_PALETTE_COARSE_MARGIN, OrderRace, PALETTE_COARSE_MARGIN,
-    PALETTE_FINAL_MARGIN, PackedPalette, build_global_palettes,
+    self, GlobalPalette, LARGE_PALETTE_COARSE_MARGIN, LEVELS_ALONE_COARSE_LEAD, OrderRace,
+    PALETTE_COARSE_MARGIN, PALETTE_FINAL_MARGIN, PackedPalette, TENTATIVE_PALETTE_COARSE_LEAD,
+    build_global_palettes,
 };
 use crate::patches::ModularFrameKind;
 use crate::thread_pool::ThreadPool;
@@ -107,9 +114,48 @@ pub(super) fn learn_tree_candidates(
     }
     let effort = frame.effort;
 
+    // 5a': channels that skip levels code their ranks. That frame stands
+    // alone: its coarse learn already ranked it ahead. A gray frame of more
+    // levels than eight bits hold tries it before any palette (12-bit data
+    // in 16-bit samples: the ranks code 1.1-1.4 % smaller than a palette of
+    // 4096 levels, whose index order alone took ten times the encode).
+    let level_compacted = |compaction: &LevelCompaction,
+                           color: &mut ColorTransform<'_>,
+                           best: &mut SmallestFrame,
+                           scratch: &mut CoderScratch| {
+        let (written, decisive) =
+            encode_level_compacted(frame, compaction, color, wp_params, &layouts, pool, scratch)?;
+        best.offer(written);
+        Some(TreeOutcome {
+            layout: layouts.all[0],
+            wp_params,
+            decisive,
+            skip_alternatives: true,
+        })
+    };
+    let detect_levels =
+        || LevelCompaction::detect(frame.ycocg, frame.num_color, frame.xsize, frame.ysize);
+    let learn_levels = frame.allows_level_compaction() && !frame.levels_on_gradient_cost();
+    let gray_levels = (frame.num_color == 1 && learn_levels)
+        .then(detect_levels)
+        .flatten();
+    let ranks_first = gray_levels.as_ref().is_some_and(|compaction| {
+        let levels = &compaction.palettes[0].levels;
+        let span = i64::from(levels[levels.len() - 1]) - i64::from(levels[0]) + 1;
+        levels.len() > GRAY_PALETTE_MAX_LEVELS
+            || (2 * levels.len() as i64 > span
+                && frame.left_repeat_share() < GRAY_LINE_ART_MIN_RUN_SHARE)
+    });
+    if ranks_first
+        && let Some(compaction) = &gray_levels
+        && let Some(outcome) = level_compacted(compaction, color, best, scratch)
+    {
+        return outcome;
+    }
+
     // 5a: the global palette, when the frame has one.
     let vector = matches!(frame.tree_search, TreeSearch::Vector);
-    let palettes = if effort.tree_global_palette {
+    let palettes = if effort.tree_global_palette && frame.compaction.is_none() {
         build_global_palettes(
             frame.ycocg,
             frame.alpha,
@@ -145,8 +191,26 @@ pub(super) fn learn_tree_candidates(
         None => (None, None),
     };
 
+    // 5a' again, for the frames no palette holds.
+    if palette.is_none() && !ranks_first && learn_levels {
+        let levels = if frame.num_color == 1 {
+            gray_levels
+        } else {
+            detect_levels()
+        };
+        if let Some(compaction) = &levels
+            && let Some(outcome) = level_compacted(compaction, color, best, scratch)
+        {
+            return outcome;
+        }
+    }
+
     // 5b: which sources to learn, under which presets.
     let mut sources = SourcePlan::new(frame, wp_params, palette.is_some());
+    // A bi-level palette carries the same repeats as the RGB planes: its
+    // estimates rank right (two pages: the RGB frame written in vain, x2
+    // the time).
+    sources.keep_both = layouts.far && !palette.as_ref().is_some_and(GlobalPalette::is_bilevel);
     if effort.tree_rank && matches!(frame.settings.decoding_speed, crate::DecodingSpeed::Slow) {
         sources.rank(frame, color, palette.as_ref(), &layouts, pool, scratch);
     } else if matches!(frame.tree_search, TreeSearch::Vector)
@@ -186,7 +250,11 @@ pub(super) fn learn_tree_candidates(
     let global_palette_won = best.bits() != bits_before_palette;
     // A large palette is one more candidate: it does not stand in for the
     // per-group ones.
-    if effort.tree_group_palette && frame.num_color == 3 && (large_palette || !global_palette_won) {
+    if effort.tree_group_palette
+        && frame.num_color == 3
+        && frame.compaction.is_none()
+        && (large_palette || !global_palette_won)
+    {
         tournament.learn_group_palettes(frame, color, &sources, best, pool, scratch);
     }
 
@@ -196,6 +264,102 @@ pub(super) fn learn_tree_candidates(
         decisive: tournament.decisive,
         skip_alternatives: tournament.skip_alternatives,
     }
+}
+
+/// The ranks of a frame's levels are coded in place of the levels when their
+/// coarse learn, palettes included, estimates at most this share of the
+/// levels' own.
+const LEVEL_COMPACTION_MARGIN: f64 = 0.995;
+
+/// Frames whose levels the coarse learn prices under this many bits per
+/// value are line art and screentone. Their trees code exact relations
+/// between neighboring levels, which the ranks break and no estimate sees,
+/// so they are held to `LEVEL_COMPACTION_LINE_ART_MARGIN`; photographs and
+/// scans from 1.79 bits up all follow their estimate.
+const LEVEL_COMPACTION_LINE_ART_BITS_PER_VALUE: f64 = 1.6;
+
+/// The share of the levels' estimate a line-art frame's ranks must stay
+/// under, on the coarse learn and on the transform ranking's gradient cost
+/// both.
+const LEVEL_COMPACTION_LINE_ART_MARGIN: f64 = 0.96;
+
+/// A gray frame of more levels than this tries its ranks before a palette.
+const GRAY_PALETTE_MAX_LEVELS: usize = 256;
+
+/// So does one of fewer levels whose palette could only keep the order of
+/// their values (`build_global_palettes`), unless this share of its samples
+/// repeats the one to the left.
+const GRAY_LINE_ART_MIN_RUN_SHARE: f64 = 0.3;
+
+/// Sample budget of the two coarse learns that decide it.
+const LEVEL_COMPACTION_SAMPLING: (usize, usize) = (1 << 17, 1 << 17);
+
+/// The learned-tree frame of the ranks of `frame`'s levels (`compaction`)
+/// with its decisive flag, when one coarse learn of the ranks beats one of
+/// the levels, each under its own color transform. Steps 3 to 5 then run
+/// on the ranks.
+fn encode_level_compacted(
+    frame: &CoreFrame<'_>,
+    compaction: &LevelCompaction,
+    color: &mut ColorTransform<'_>,
+    wp_params: WpParams,
+    layouts: &LayoutPlan,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> Option<(BitWriter, bool)> {
+    let coarse = |source: &MaSource<'_>, scratch: &mut CoderScratch| {
+        rank_coarse(
+            source,
+            frame.xsize,
+            frame.ysize,
+            frame.min_symbol,
+            wp_params,
+            frame.use_wp,
+            layouts.rank_layout(),
+            LEVEL_COMPACTION_SAMPLING,
+            pool,
+            scratch,
+        )
+        .map(|stage| rank_bits(&stage))
+    };
+    let levels = {
+        let rct_type = color.rct_type;
+        let planes = color.planes(pool, scratch);
+        coarse(&frame.rgb_source(planes, rct_type), scratch)?
+    };
+    let values = source_values_of(frame.xsize, frame.ysize, frame.coded_chans);
+    let ranked = frame.level_compacted(compaction);
+    let mut ranked_color = ColorTransform::rank(&ranked, pool, scratch);
+    let ranks = {
+        let rct_type = ranked_color.rct_type;
+        let planes = ranked_color.planes(pool, scratch);
+        coarse(&ranked.rgb_source(planes, rct_type), scratch)?
+    };
+    let palette_bits = compaction.palette_bits();
+    if levels < LEVEL_COMPACTION_LINE_ART_BITS_PER_VALUE * values as f64 {
+        let margin = LEVEL_COMPACTION_LINE_ART_MARGIN;
+        if ranks + palette_bits > levels * margin {
+            return None;
+        }
+        let levels = color.gradient_bits(frame, scratch);
+        let ranks = ranked_color.gradient_bits(&ranked, scratch);
+        if ranks + palette_bits > levels * margin {
+            return None;
+        }
+    } else if ranks + palette_bits > levels * LEVEL_COMPACTION_MARGIN {
+        return None;
+    }
+    let ranked_wp = ranked.choose_wp_params(ranked_color.rct_type, pool, scratch);
+    let mut best = SmallestFrame::default();
+    let trees = learn_tree_candidates(
+        &ranked,
+        &mut ranked_color,
+        ranked_wp,
+        &mut best,
+        pool,
+        scratch,
+    );
+    best.writer.map(|written| (written, trees.decisive))
 }
 
 /// In the palette order race, an order whose complete estimate under the
@@ -263,6 +427,9 @@ struct LayoutPlan {
     all: Vec<GroupLayout>,
     /// How many of them the RGB source learns.
     rgb_count: usize,
+    /// The first layout was taken for content repeating past a 256-px
+    /// group (`far_repeat_layout`).
+    far: bool,
 }
 
 impl LayoutPlan {
@@ -288,7 +455,26 @@ impl LayoutPlan {
             // A frame too small for that many 256-px groups (0.4 MP, or a
             // cropped region frame) decodes in no time: it keeps the density.
             .unwrap_or(GroupLayout::LARGE);
-        let all: Vec<GroupLayout> = if dual && large != GroupLayout::DEFAULT {
+        // Content repeating past a 256-px group's reach takes the layout
+        // that brings it within LZ77's.
+        let far = frame
+            .effort
+            .far_repeat_layout
+            .then(|| {
+                far_repeat_layout(
+                    frame.ycocg,
+                    frame.settings.num_color,
+                    frame.alpha.filter(|_| frame.alpha_constant.is_none()),
+                )
+            })
+            .flatten();
+        let all: Vec<GroupLayout> = if let Some(layout) = far {
+            if dual {
+                vec![layout, GroupLayout::DEFAULT]
+            } else {
+                vec![layout]
+            }
+        } else if dual && large != GroupLayout::DEFAULT {
             vec![large, GroupLayout::DEFAULT]
         } else {
             vec![GroupLayout::DEFAULT]
@@ -307,7 +493,11 @@ impl LayoutPlan {
         } else {
             all.len()
         };
-        Self { all, rgb_count }
+        Self {
+            all,
+            rgb_count,
+            far: far.is_some(),
+        }
     }
 
     fn rank_layout(&self) -> GroupLayout {
@@ -317,6 +507,104 @@ impl LayoutPlan {
     fn rgb(&self) -> &[GroupLayout] {
         &self.all[..self.rgb_count]
     }
+}
+
+/// Pixels in the row windows of [`far_repeat_layout`].
+const REPEAT_WINDOW: usize = 16;
+/// One window in 32 (by five bits of its hash) is looked up.
+const REPEAT_ANCHOR_MASK: u64 = 31;
+/// Busy anchors (a quarter of the window's pixels differ from their left
+/// neighbor) whose copy only bigger groups bring within LZ77's reach, as a
+/// share of all busy anchors, that switch the layout.
+const FAR_REPEAT_MIN_SHARE: f64 = 0.25;
+/// The smallest layout keeping this share of the largest one's gain wins.
+const FAR_REPEAT_KEEP: f64 = 0.9;
+
+/// The group layout for a frame whose content repeats exactly at distances
+/// a 256-px group cannot reach and a 512 or 1024 px one can (a tiled dither
+/// or texture with a 256-px period, a pattern repeated across a wide
+/// banner).
+///
+/// Anchored 16-px row windows (one in 32, by hash, so copies at any offset
+/// share their anchors) are kept per group of each layout; a busy anchor
+/// already seen in its group is reachable there.
+fn far_repeat_layout(
+    ycocg: &crate::image::Image3Si,
+    colors: usize,
+    alpha: Option<&crate::encode_image::AlphaPlane>,
+) -> Option<GroupLayout> {
+    const ROW_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
+    let (w, h) = (ycocg.xsize(), ycocg.ysize());
+    let small = GroupLayout::DEFAULT;
+    if w < REPEAT_WINDOW || (w <= small.dim() && h <= small.dim()) {
+        return None;
+    }
+    let row_out = (0..REPEAT_WINDOW).fold(1u64, |acc, _| acc.wrapping_mul(ROW_MUL));
+    let shifts = small.shift..=GroupLayout::LARGE.shift;
+    let mut seen: std::collections::HashSet<
+        u64,
+        std::hash::BuildHasherDefault<crate::patches::ContentHasher>,
+    > = Default::default();
+    let mut reach = [0usize; 4];
+    let mut busy = 0usize;
+    let mut keys = vec![0u64; w];
+    let colors = colors.min(3);
+    for y in 0..h {
+        for (x, k) in keys.iter_mut().enumerate() {
+            *k = (alpha.map_or(0, |a| a.get_i32(y * w + x)) as u32 as u64).rotate_left(48);
+        }
+        for c in 0..colors {
+            for (k, &v) in keys.iter_mut().zip(ycocg.plane_row(c, y)) {
+                *k ^= (v as u32 as u64).rotate_left(16 * c as u32);
+            }
+        }
+        for k in &mut keys {
+            *k = (*k ^ (*k >> 29)).wrapping_mul(0xff51_afd7_ed55_8ccd) | 1;
+        }
+        let mut rh = 0u64;
+        let mut changes = 0usize;
+        for x in 0..w {
+            rh = rh.wrapping_mul(ROW_MUL).wrapping_add(keys[x]);
+            if x > 0 && keys[x] != keys[x - 1] {
+                changes += 1;
+            }
+            if x >= REPEAT_WINDOW {
+                rh = rh.wrapping_sub(keys[x - REPEAT_WINDOW].wrapping_mul(row_out));
+                let first = x + 1 - REPEAT_WINDOW;
+                if keys[first] != keys[first - 1] {
+                    changes -= 1;
+                }
+            }
+            if x + 1 < REPEAT_WINDOW
+                || (rh >> 40) & REPEAT_ANCHOR_MASK != 0
+                || changes < REPEAT_WINDOW / 4
+            {
+                continue;
+            }
+            busy += 1;
+            let x0 = x + 1 - REPEAT_WINDOW;
+            for shift in shifts.clone() {
+                let dim = 128usize << shift;
+                let group = ((y / dim) * w.div_ceil(dim) + x0 / dim) as u64;
+                let key = rh ^ (group << 2 | u64::from(shift)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+                if !seen.insert(key) {
+                    reach[shift as usize] += 1;
+                }
+            }
+        }
+    }
+    if busy == 0 {
+        return None;
+    }
+    let gain =
+        |shift: u32| (reach[shift as usize] - reach[small.shift as usize]) as f64 / busy as f64;
+    let best = gain(GroupLayout::LARGE.shift);
+    if best < FAR_REPEAT_MIN_SHARE {
+        return None;
+    }
+    let shift = (small.shift + 1..=GroupLayout::LARGE.shift)
+        .find(|&s| gain(s) >= FAR_REPEAT_KEEP * best)?;
+    Some(GroupLayout { shift, ..small })
 }
 
 /// Which sources the tournament learns, and how.
@@ -339,10 +627,20 @@ struct SourcePlan {
     rgb_dense_no_wp: bool,
     /// The same for the palette source.
     palette_dense_no_wp: bool,
+    /// The RGB source's final learns take the dense budget and keep the
+    /// Weighted Predictor: a gray frame that could spare it.
+    rgb_dense_wp: bool,
+    /// The same for the palette source.
+    palette_dense_wp: bool,
     /// Ranking stages kept for the final learns (`tree_fresh_final_samples`
     /// off): a final learn may start from them instead of sampling again.
     rgb_stage: Option<CoarseLearn>,
     palette_stage: Option<CoarseLearn>,
+    /// Both sources are learned and written whatever the estimates say: on
+    /// a frame repeating past a 256-px group LZ77 carries the bytes, and
+    /// the estimates do not see it (a dithered RGBA gradient: the palette
+    /// ranked ahead and came out 1.45x the RGB frame).
+    keep_both: bool,
 }
 
 impl SourcePlan {
@@ -369,8 +667,11 @@ impl SourcePlan {
             final_sampling,
             rgb_dense_no_wp: false,
             palette_dense_no_wp: false,
+            rgb_dense_wp: false,
+            palette_dense_wp: false,
             rgb_stage: None,
             palette_stage: None,
+            keep_both: false,
         }
     }
 
@@ -384,7 +685,12 @@ impl SourcePlan {
 
     /// The sample budget of a source's final learns.
     fn final_budget(&self, palette: bool) -> (usize, usize) {
-        if self.dense_no_wp(palette) {
+        let dense_wp = if palette {
+            self.palette_dense_wp
+        } else {
+            self.rgb_dense_wp
+        };
+        if self.dense_no_wp(palette) || dense_wp {
             MA_DENSE_SAMPLING
         } else {
             self.final_sampling
@@ -434,14 +740,7 @@ impl SourcePlan {
         };
         let rct_type = color.rct_type;
         let planes = color.planes(pool, scratch);
-        let rgb = rgb_ma_source(
-            planes,
-            frame.alpha,
-            frame.xsize,
-            rct_type,
-            frame.alpha_constant,
-            frame.num_color,
-        );
+        let rgb = frame.rgb_source(planes, rct_type);
         if let Some(rgb_stage) = sample(&rgb, scratch) {
             if palette_stage.candidate.est_real
                 <= VECTOR_PALETTE_MAX_SHARE * rgb_stage.candidate.est_real
@@ -531,14 +830,7 @@ impl SourcePlan {
         } else {
             let rct_type = color.rct_type;
             let planes = color.planes(pool, scratch);
-            let source = rgb_ma_source(
-                planes,
-                frame.alpha,
-                xsize,
-                rct_type,
-                frame.alpha_constant,
-                frame.num_color,
-            );
+            let source = frame.rgb_source(planes, rct_type);
             let stage = coarse(&source, wp_params, scratch);
             if stage.as_ref().is_some_and(|stage| !photo(stage)) {
                 rgb_spare_wp = spare_wp(&source, wp_params, scratch);
@@ -546,15 +838,26 @@ impl SourcePlan {
             stage
         };
         let dense = effort.tree_dense_sampling && rgb_stage.as_ref().is_some_and(photo);
+        let coarse_of = |stage: &Option<CoarseLearn>| {
+            stage.as_ref().map_or(f64::INFINITY, |s| {
+                s.candidate.est_real + header_bits(wp_params)
+            })
+        };
         let mut palette_spare_wp = None;
         // A two-color palette is learned whatever its coarse learn says:
         // nothing ranks against it, and without the preset ranking nothing
         // starts from that learn either (26 pages byte-identical, 5 % of
         // their encode).
         let unranked = !rank_presets_deep && palette.is_some_and(GlobalPalette::is_bilevel);
+        let rgb_coarse = coarse_of(&rgb_stage);
         let mut palette_stage = palette.filter(|_| !unranked).and_then(|p| {
             let source = p.source(xsize, ysize);
             let stage = coarse(&source, wp_params, scratch)?;
+            // A tentative palette goes no further without a lead.
+            let lead = rgb_coarse * TENTATIVE_PALETTE_COARSE_LEAD;
+            if p.is_tentative() && stage.candidate.est_real + header_bits(wp_params) > lead {
+                return None;
+            }
             // A two-color index keeps the predictor and the regular budget:
             // dense without it, 10 of 26 bi-level pages coded 0.4-5.3 %
             // larger and a scanned manga page 0.3 % smaller at 1.5 times
@@ -564,30 +867,46 @@ impl SourcePlan {
             }
             Some(stage)
         });
-        let coarse_of = |stage: &Option<CoarseLearn>| {
-            stage.as_ref().map_or(f64::INFINITY, |s| {
-                s.candidate.est_real + header_bits(wp_params)
-            })
-        };
-        let (rgb_coarse, palette_coarse) = (coarse_of(&rgb_stage), coarse_of(&palette_stage));
+        let palette_coarse = coarse_of(&palette_stage);
         if dense {
             self.final_sampling = MA_DENSE_SAMPLING;
         }
         // A source that needs the predictor keeps it for the other one too.
         if rgb_spare_wp != Some(false) && palette_spare_wp != Some(false) {
-            self.rgb_dense_no_wp = rgb_spare_wp == Some(true);
-            self.palette_dense_no_wp = palette_spare_wp == Some(true);
+            // A gray frame takes the dense budget and keeps the predictor:
+            // the lite pair rated it spare (1.00-1.04) on halftone pages
+            // whose frames came out up to 8.6 % larger without it (a scanned
+            // manga cover, Slow above Medium). The regular budget is no way
+            // out there: its stride-5 samples met the cover's screen at one
+            // phase, and that tree estimated 13 % under its frame.
+            let (rgb, palette) = if frame.gray {
+                (&mut self.rgb_dense_wp, &mut self.palette_dense_wp)
+            } else {
+                (&mut self.rgb_dense_no_wp, &mut self.palette_dense_no_wp)
+            };
+            *rgb = rgb_spare_wp == Some(true);
+            *palette = palette_spare_wp == Some(true);
         }
         let large_palette = palette.is_some_and(GlobalPalette::is_large);
-        self.rgb =
-            large_palette || (!unranked && rgb_coarse <= palette_coarse * PALETTE_COARSE_MARGIN);
+        self.rgb = self.keep_both
+            || large_palette
+            || (!unranked && rgb_coarse <= palette_coarse * PALETTE_COARSE_MARGIN);
+        // A gray plane's levels well ahead are learned alone
+        // (`LEVELS_ALONE_COARSE_LEAD`).
+        if !self.keep_both
+            && palette.is_some_and(|p| p.is_value_order() && !p.is_tentative())
+            && palette_coarse <= rgb_coarse * LEVELS_ALONE_COARSE_LEAD
+        {
+            self.rgb = false;
+        }
         let palette_margin = if large_palette {
             LARGE_PALETTE_COARSE_MARGIN
         } else {
             PALETTE_COARSE_MARGIN
         };
-        self.palette =
-            unranked || (palette_stage.is_some() && palette_coarse <= rgb_coarse * palette_margin);
+        self.palette = unranked
+            || (palette_stage.is_some()
+                && (self.keep_both || palette_coarse <= rgb_coarse * palette_margin));
 
         // Small images stop here: the preset ranking costs more than it finds.
         let rank_more = source_values_of(xsize, ysize, frame.coded_chans) >= RANK_MIN_VALUES;
@@ -596,14 +915,7 @@ impl SourcePlan {
             let (_, _, params, stage) = {
                 let rct_type = color.rct_type;
                 let planes = color.planes(pool, scratch);
-                let source = rgb_ma_source(
-                    planes,
-                    frame.alpha,
-                    xsize,
-                    rct_type,
-                    frame.alpha_constant,
-                    frame.num_color,
-                );
+                let source = frame.rgb_source(planes, rct_type);
                 rank_presets(
                     &source,
                     xsize,
@@ -733,14 +1045,7 @@ impl Tournament {
         let first_stage = sources.rgb_stage.take();
         let rct_type = color.rct_type;
         let planes = color.planes(pool, scratch);
-        let source = rgb_ma_source(
-            planes,
-            frame.alpha,
-            frame.xsize,
-            rct_type,
-            frame.alpha_constant,
-            frame.num_color,
-        );
+        let source = frame.rgb_source(planes, rct_type);
         let Some((layout, cand, coarse)) = learn_best_layout(
             frame.settings.speed,
             &source,
@@ -811,12 +1116,15 @@ impl Tournament {
         // no file of thirteen and took a fifth of their encode time. So does
         // a two-color one, in each of its forms: over 56 bi-level pages the
         // second layout's estimate led in 4 of 91 learns, by 0.6-2.2 % and
-        // in a form that lost to another, so no file changed.
-        let palette_layouts = if palette.is_large() || palette.is_bilevel() {
-            &layouts.all[..1]
-        } else {
-            &layouts.all[..]
-        };
+        // in a form that lost to another, so no file changed. So does a
+        // gray plane's levels in the order of their values: of 34 such
+        // pages the second layout changed.
+        let palette_layouts =
+            if palette.is_large() || palette.is_bilevel() || palette.is_value_order() {
+                &layouts.all[..1]
+            } else {
+                &layouts.all[..]
+            };
         // A frame of a few colors also codes its index image two pixels to a
         // sample; past four colors that form waits for the plain one's
         // estimate. A bi-level one holding a repeated screen codes
@@ -1139,7 +1447,7 @@ impl Tournament {
         pool: &ThreadPool,
         scratch: &mut CoderScratch,
     ) {
-        if cand.est_real > self.rgb_final * PALETTE_FINAL_MARGIN {
+        if !sources.keep_both && cand.est_real > self.rgb_final * PALETTE_FINAL_MARGIN {
             return;
         }
         let mut candidate = BitWriter::new();
@@ -1191,6 +1499,7 @@ impl Tournament {
                 palette::build_local_palette_group_limited(
                     frame.ycocg,
                     frame.alpha,
+                    frame.num_color,
                     frame.xsize,
                     x0,
                     y0,
@@ -1317,5 +1626,43 @@ impl Tournament {
             GROUP_PALETTE_CREDIT
         };
         best.offer_credited(candidate, credit);
+    }
+}
+
+#[cfg(test)]
+mod far_repeat_tests {
+    use super::*;
+    use crate::image::Image3Si;
+
+    /// A gray image of noise repeating every `period` columns.
+    fn periodic(w: usize, h: usize, period: usize) -> Image3Si {
+        let mut img = Image3Si::new(w, h);
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let tile: Vec<i32> = (0..period * h)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s % 255) as i32
+            })
+            .collect();
+        for y in 0..h {
+            for (x, v) in img.plane_row_mut(0, y).iter_mut().enumerate() {
+                *v = tile[y * period + x % period];
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn period_past_a_group_takes_large_groups() {
+        let layout = far_repeat_layout(&periodic(834, 300, 256), 3, None);
+        assert_eq!(layout.map(GroupLayout::dim), Some(1024));
+    }
+
+    #[test]
+    fn period_inside_a_group_keeps_the_default() {
+        assert!(far_repeat_layout(&periodic(834, 300, 64), 3, None).is_none());
+        assert!(far_repeat_layout(&periodic(834, 300, 834), 3, None).is_none());
     }
 }

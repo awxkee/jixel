@@ -33,10 +33,16 @@
 //!    codes as a palette and an index channel and is done.
 //! 2. Squeeze: a progressive frame codes its Squeeze pyramid and is done.
 //! 3. Color transform: the RCTs are ranked; YCoCg stays unless one wins.
+//!    A tier without learned trees decides here, on the ranking's cost,
+//!    whether a frame whose channels skip levels codes the ranks of its
+//!    levels (`LevelCompaction`): steps 4 to 8 then run on those.
 //! 4. Weighted-predictor parameters for the chosen transform.
 //! 5. Learned trees ([`trees`]): the RGB planes, a global palette and
 //!    per-group palettes each grow a tree and write a complete frame. A tree
-//!    estimated to win clearly ends the search here.
+//!    estimated to win clearly ends the search here. A frame without a
+//!    palette whose channels skip levels codes the ranks of its levels
+//!    instead when its coarse learn ranks them ahead: steps 3 to 5 run on
+//!    those.
 //! 6. Per-channel predictors for the remaining candidates.
 //! 7. The v1 context tree (WP-activity contexts) writes its frame.
 //! 8. The flat coder ([`flat`]) writes its frame.
@@ -48,6 +54,8 @@ mod flat;
 mod trees;
 
 use super::context::{try_encode_context_tree_multi_group, try_encode_context_tree_single_group};
+use super::level_compaction::LevelCompaction;
+use super::ma_source::{MaSource, rgb_ma_source};
 use super::palette::{
     is_bilevel_image, try_encode_local_palette_multi_group, try_encode_palette_single_group,
 };
@@ -55,7 +63,7 @@ use super::predictor::{
     GradPackInteriorFn, choose_predictors_with_wp, choose_wp_params, fixed_predictor,
     selected_grad_pack_interior_fn,
 };
-use super::rct::{rank_rcts, rct_candidates, rct_planes};
+use super::rct::{gradient_plane_cost, rank_rcts, rct_candidates, rct_planes};
 use super::squeeze::{encode_squeeze_multigroup, encode_squeeze_single_group};
 use super::{GroupGrid, GroupLayout, LosslessSettings, constant_alpha_value, lossless_min_symbol};
 use crate::bit_writer::BitWriter;
@@ -154,7 +162,19 @@ pub(super) fn encode_frame_lossless_core_impl(
     }
 
     // Step 3: the color transform.
-    let mut color = ColorTransform::rank(&frame, pool, scratch);
+    let color = ColorTransform::rank(&frame, pool, scratch);
+
+    // Step 3a: a tier without the coarse tree learns takes a frame's level
+    // compaction here, and steps 4 to 8 then run on the ranks.
+    let compaction = gradient_level_compaction(&frame, &color, pool, scratch);
+    let (frame, mut color) = match &compaction {
+        Some((compaction, rct_type)) => {
+            let ranked = frame.level_compacted(compaction);
+            let color = ColorTransform::of_type(&ranked, *rct_type);
+            (ranked, color)
+        }
+        None => (frame, color),
+    };
 
     // Step 4: the Weighted Predictor's parameters under that transform.
     let wp_params = frame.choose_wp_params(color.rct_type, pool, scratch);
@@ -202,7 +222,11 @@ pub(super) fn encode_frame_lossless_core_impl(
 
     // Step 7: the v1 context tree splits each channel's context on the WP
     // activity property; a big win on smooth+edge content.
-    if frame.compare_tree_candidates && frame.effort.tree_ctx_v1 && frame.use_wp {
+    if frame.compare_tree_candidates
+        && frame.effort.tree_ctx_v1
+        && frame.use_wp
+        && frame.compaction.is_none()
+    {
         let mut candidate = BitWriter::new();
         let written = if grid.single_group() {
             try_encode_context_tree_single_group(
@@ -301,6 +325,42 @@ struct CoreFrame<'a> {
     /// choices and LZ77 can otherwise reverse the order predicted from
     /// residual entropy.
     compare_tree_candidates: bool,
+    /// One plane carries every sample (gray, or RGB with R = G = B) and the
+    /// tier learns its tree for that reason alone (`flat_chroma_tree`); the
+    /// palette transform then stays off.
+    one_plane_tree: bool,
+    /// One plane carries every sample: gray, or RGB with R = G = B.
+    gray: bool,
+    /// The frame is coded over the ranks of its levels: `ycocg` holds the
+    /// compaction's planes, and every tree source opens with its palettes.
+    compaction: Option<&'a LevelCompaction>,
+}
+
+/// The YCoCg chroma planes are all zero: the RGB image is gray.
+fn chroma_is_flat(ycocg: &Image3Si) -> bool {
+    (1..3).all(|c| ycocg.plane_data(c).iter().all(|&v| v == 0))
+}
+
+/// A one-plane frame learns its tree below `learned_tree` when at least this
+/// share of its samples repeats the one to the left.
+const ONE_PLANE_TREE_MIN_RUN_SHARE: f64 = 0.15;
+
+/// Share of samples equal to their left neighbor, over every third row
+/// (coprime with the 2-, 4- and 8-row periods of ordered dithers).
+fn left_repeat_share(plane: &[i32], xsize: usize) -> f64 {
+    if xsize < 2 {
+        return 0.0;
+    }
+    let (mut equal, mut total) = (0usize, 0usize);
+    for row in plane.chunks_exact(xsize).step_by(3) {
+        equal += row.array_windows::<2>().filter(|p| p[0] == p[1]).count();
+        total += xsize - 1;
+    }
+    if total == 0 {
+        0.0
+    } else {
+        equal as f64 / total as f64
+    }
 }
 
 impl<'a> CoreFrame<'a> {
@@ -311,9 +371,25 @@ impl<'a> CoreFrame<'a> {
         kind: ModularFrameKind<'a>,
         tree_search: TreeSearch,
     ) -> Self {
-        let effort = *settings.speed.effort();
+        let mut effort = *settings.speed.effort();
         let (xsize, ysize) = (ycocg.xsize(), ycocg.ysize());
         let num_color = settings.num_color;
+        let gray = num_color == 1 || (num_color == 3 && chroma_is_flat(ycocg));
+        let one_plane_tree = !effort.learned_tree
+            && effort.flat_chroma_tree
+            && !settings.near_lossless
+            && !settings.lossy_layer
+            && kind.is_regular()
+            && gray
+            && left_repeat_share(ycocg.plane_data(0), xsize) >= ONE_PLANE_TREE_MIN_RUN_SHARE;
+        effort.learned_tree |= one_plane_tree;
+        // ... with the frame-wide trees only: per-group trees were two
+        // thirds of such an encode.
+        let tree_search = if one_plane_tree {
+            TreeSearch::Global
+        } else {
+            tree_search
+        };
         let alpha_constant = alpha.and_then(constant_alpha_value);
         Self {
             ycocg,
@@ -337,7 +413,66 @@ impl<'a> CoreFrame<'a> {
                 && effort.learned_tree
                 && (num_color == 3 || num_color == 1)
                 && settings.decoding_speed.use_ma_trees(),
+            one_plane_tree,
+            gray,
+            compaction: None,
         }
+    }
+
+    /// The color planes (`planes` under `rct_type`) and alpha as a
+    /// learned-tree source.
+    fn rgb_source<'s>(&'s self, planes: &'s Image3Si, rct_type: u32) -> MaSource<'s> {
+        rgb_ma_source(
+            planes,
+            self.alpha,
+            self.xsize,
+            rct_type,
+            self.alpha_constant,
+            self.num_color,
+            self.compaction,
+        )
+    }
+
+    /// Share of the first plane's samples equal to their left neighbor.
+    fn left_repeat_share(&self) -> f64 {
+        left_repeat_share(self.ycocg.plane_data(0), self.xsize)
+    }
+
+    /// Whether the frame may code the ranks of its levels: a plain lossless
+    /// frame, not already compacted.
+    fn allows_level_compaction(&self) -> bool {
+        self.effort.level_compaction
+            && self.compaction.is_none()
+            && matches!(self.kind, ModularFrameKind::Regular)
+            && !matches!(self.tree_search, TreeSearch::Vector)
+            && !self.settings.near_lossless
+            && !self.settings.lossy_layer
+            && !self.settings.progressive
+            && self.settings.upsampling == 1
+    }
+
+    /// Whether step 3a's gradient cost decides the frame's level compaction
+    /// (otherwise step 5a's coarse tree learns do): a frame of a tier
+    /// without learned trees, the one-plane frames that learn one there
+    /// included.
+    fn levels_on_gradient_cost(&self) -> bool {
+        self.one_plane_tree || !self.compare_tree_candidates
+    }
+
+    /// The frame over `compaction`'s planes, the ranks of its levels.
+    fn level_compacted<'c>(&self, compaction: &'c LevelCompaction) -> CoreFrame<'c>
+    where
+        'a: 'c,
+    {
+        let mut frame = CoreFrame::new(
+            &compaction.planes,
+            self.alpha,
+            self.settings,
+            self.kind,
+            self.tree_search,
+        );
+        frame.compaction = Some(compaction);
+        frame
     }
 
     /// The codestream-default layout at the frame's upsampling.
@@ -366,15 +501,22 @@ impl<'a> CoreFrame<'a> {
     /// Step 1: the Palette transform, for regular RGB(A) frames whose single
     /// group holds at most 256 colors, or whose 256-px groups are each
     /// low-color although the frame is not (large graphics). High-color
-    /// groups stay on the normal path. Returns `None` when it does not apply,
-    /// else the decisive flag of the frame written.
+    /// groups stay on the normal path. A gray frame takes it below the
+    /// learned trees, for the groups whose levels leave gaps
+    /// (`gray_palette_frame`). Returns `None` when it does not apply, else
+    /// the decisive flag of the frame written.
     fn encode_palette_transform(
         &self,
         pool: &ThreadPool,
         scratch: &mut CoderScratch,
         writer: &mut BitWriter,
     ) -> Option<bool> {
-        if !self.kind.is_regular() || self.num_color != 3 {
+        let colors = match self.num_color {
+            3 => true,
+            1 => self.gray_palette_frame(),
+            _ => false,
+        };
+        if !self.kind.is_regular() || !colors || self.one_plane_tree {
             return None;
         }
         // A two-color image in several groups leaves this frame to the
@@ -393,6 +535,7 @@ impl<'a> CoreFrame<'a> {
             try_encode_palette_single_group(
                 self.ycocg,
                 self.alpha,
+                self.num_color,
                 self.xsize,
                 self.ysize,
                 self.min_symbol,
@@ -408,6 +551,7 @@ impl<'a> CoreFrame<'a> {
             try_encode_local_palette_multi_group(
                 self.ycocg,
                 self.alpha,
+                self.num_color,
                 self.xsize,
                 self.ysize,
                 self.grid.x_groups,
@@ -448,6 +592,22 @@ impl<'a> CoreFrame<'a> {
         }
         writer.append(&palette_writer);
         Some(false)
+    }
+
+    /// Whether a gray frame tries step 1's palettes. Not beside the learned
+    /// trees: on 14 gray pages at Medium the palette frame an RGB frame of
+    /// the same pixels built never beat its tree. And not where the levels
+    /// leave gaps over the whole frame and step 3a may code their ranks:
+    /// one palette then serves every group (two comb photographs at Fast,
+    /// 0.4 and 3.3 % smaller than under group palettes).
+    fn gray_palette_frame(&self) -> bool {
+        if self.effort.learned_tree {
+            return false;
+        }
+        let compacts = self.alpha.is_none()
+            && self.allows_level_compaction()
+            && LevelCompaction::detect(self.ycocg, 1, self.xsize, self.ysize).is_some();
+        !compacts
     }
 
     /// Step 2: the Squeeze pyramid of a progressive regular RGB(A) frame.
@@ -544,6 +704,19 @@ struct ColorTransform<'a> {
     rct_type: u32,
     /// The color planes under a non-YCoCg `rct_type`, once built.
     planes: Option<Image3Si>,
+    /// The ranking's cost of `rct_type`, over the rows it scored.
+    cost: Option<f32>,
+}
+
+/// Rows between the ones the transform ranking scores.
+fn rct_row_step(effort: &Effort) -> usize {
+    if effort.rct_every_row {
+        1
+    } else if effort.rct_dense_rows {
+        RCT_DENSE_ROW_STEP
+    } else {
+        RCT_SPARSE_ROW_STEP
+    }
 }
 
 impl<'a> ColorTransform<'a> {
@@ -553,18 +726,11 @@ impl<'a> ColorTransform<'a> {
             && (effort.rct_search || frame.settings.near_lossless)
             && frame.num_color == 3
         {
-            let row_step = if effort.rct_every_row {
-                1
-            } else if effort.rct_dense_rows {
-                RCT_DENSE_ROW_STEP
-            } else {
-                RCT_SPARSE_ROW_STEP
-            };
             rank_rcts(
                 frame.ycocg,
                 frame.xsize,
                 frame.ysize,
-                row_step,
+                rct_row_step(&effort),
                 rct_candidates(effort.rct_all_types),
                 pool,
                 scratch,
@@ -578,7 +744,39 @@ impl<'a> ColorTransform<'a> {
             num_color: frame.num_color,
             rct_type: ranked.first().map_or(default_rct, |&(t, _)| t),
             planes: None,
+            cost: ranked.first().map(|&(_, cost)| cost),
         }
+    }
+
+    /// The transform `rct_type`, ranked for `frame` before.
+    fn of_type(frame: &CoreFrame<'a>, rct_type: u32) -> Self {
+        Self {
+            ycocg: frame.ycocg,
+            num_color: frame.num_color,
+            rct_type,
+            planes: None,
+            cost: None,
+        }
+    }
+
+    /// The ranking's gradient cost of the color planes in bits, scaled from
+    /// the scored rows to the frame. Without a ranking (a gray plane, a tier
+    /// that keeps YCoCg) the input planes are scored the same way.
+    fn gradient_bits(&self, frame: &CoreFrame<'_>, scratch: &CoderScratch) -> f64 {
+        let row_step = rct_row_step(&frame.effort);
+        let cost = self.cost.unwrap_or_else(|| {
+            (0..self.num_color)
+                .map(|c| {
+                    gradient_plane_cost(
+                        self.ycocg.plane_data(c),
+                        frame.xsize,
+                        row_step,
+                        scratch.entropy_of_hist,
+                    )
+                })
+                .sum()
+        });
+        f64::from(cost) * frame.ysize as f64 / frame.ysize.div_ceil(row_step) as f64
     }
 
     /// The color planes under `rct_type`, built on first use.
@@ -599,6 +797,50 @@ impl<'a> ColorTransform<'a> {
     fn release_planes(&mut self) {
         self.planes = None;
     }
+}
+
+/// Step 3a takes a level compaction when the gradient cost of the ranks
+/// and the palettes stays under this share of the levels' cost.
+const GRADIENT_LEVEL_COMPACTION_MARGIN: f64 = 0.995;
+
+/// The same share for a one-plane frame, which learns a tree. The tree
+/// codes exact relations between neighboring levels that the ranks break
+/// and the gradient cost does not see: its frames came out up to four
+/// points worse than the cost predicted (a screentone page of 231 levels:
+/// 2.0 % smaller predicted, 1.8 % larger written).
+const ONE_PLANE_LEVEL_COMPACTION_MARGIN: f64 = 0.96;
+
+/// Step 3a: the level compaction of a frame of a tier without learned
+/// trees, with the transform ranked for its ranks. No coarse learn compares
+/// levels and ranks there, so the transform ranking's gradient cost
+/// decides, each side under its own transform.
+fn gradient_level_compaction(
+    frame: &CoreFrame<'_>,
+    color: &ColorTransform<'_>,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> Option<(LevelCompaction, u32)> {
+    if !frame.levels_on_gradient_cost() || !frame.allows_level_compaction() {
+        return None;
+    }
+    let compaction =
+        LevelCompaction::detect(frame.ycocg, frame.num_color, frame.xsize, frame.ysize)?;
+    let rct_type = {
+        let ranked = frame.level_compacted(&compaction);
+        let ranked_color = ColorTransform::rank(&ranked, pool, scratch);
+        let levels = color.gradient_bits(frame, scratch);
+        let ranks = ranked_color.gradient_bits(&ranked, scratch) + compaction.palette_bits();
+        let margin = if frame.one_plane_tree {
+            ONE_PLANE_LEVEL_COMPACTION_MARGIN
+        } else {
+            GRADIENT_LEVEL_COMPACTION_MARGIN
+        };
+        if ranks > levels * margin {
+            return None;
+        }
+        ranked_color.rct_type
+    };
+    Some((compaction, rct_type))
 }
 
 /// The smallest complete frame among the candidates written so far. A

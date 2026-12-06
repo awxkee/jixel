@@ -50,7 +50,7 @@ use super::global::{
     ColorMap, cooccurrence_chain_path, improve_chain_tour, index_cooccurrence, index_cost_rows,
     order_of_path,
 };
-use super::{visit_palette_colors, write_palette_transform};
+use super::{visit_group_colors, write_palette_transform};
 use crate::bit_writer::BitWriter;
 use crate::coder_scratch::CoderScratch;
 use crate::encode_image::AlphaPlane;
@@ -299,6 +299,7 @@ fn local_palette_is_better(
     palette: LocalPaletteGroup,
     linear: &Image3Si,
     alpha: Option<&AlphaPlane>,
+    num_color: usize,
     xsize: usize,
     x0: usize,
     y0: usize,
@@ -308,7 +309,7 @@ fn local_palette_is_better(
     use_wp: bool,
     scratch: &mut CoderScratch,
 ) -> Option<(LocalPaletteGroup, SqueezePredictorCost)> {
-    let nb_chans = 3 + usize::from(alpha.is_some());
+    let nb_chans = num_color + usize::from(alpha.is_some());
     let (palette, palette_bits, index_cost) = race_local_palette_orders(
         palette,
         nb_chans,
@@ -322,7 +323,7 @@ fn local_palette_is_better(
     let plain_predictors: Vec<u32> = if speed.effort().predictor_search {
         (0..nb_chans)
             .map(|chan| {
-                if chan < 3 {
+                if chan < num_color {
                     let plane = linear.plane_data(chan);
                     choose_predictor_for_rows(
                         |y| &plane[(y0 + y) * xsize + x0..][..palette.w],
@@ -351,7 +352,7 @@ fn local_palette_is_better(
         y0,
         palette.w,
         palette.h,
-        3,
+        num_color,
         &plain_predictors,
         grad_pack_fn,
         scratch,
@@ -375,6 +376,7 @@ fn local_palette_is_better(
 fn build_local_palette_group(
     linear: &Image3Si,
     alpha: Option<&AlphaPlane>,
+    num_color: usize,
     xsize: usize,
     x0: usize,
     y0: usize,
@@ -384,6 +386,7 @@ fn build_local_palette_group(
     build_local_palette_group_limited(
         linear,
         alpha,
+        num_color,
         xsize,
         x0,
         y0,
@@ -393,9 +396,18 @@ fn build_local_palette_group(
     )
 }
 
-pub(in crate::lossless) fn build_local_palette_group_limited(
+/// A gray group codes as many indices as samples, so its palette pays only
+/// where its levels leave gaps: at most this share of their span is used.
+const GRAY_LEVELS_MAX_SPAN_SHARE: (usize, usize) = (15, 16);
+
+/// Longest span of gray levels a group's palette is looked for in.
+const GRAY_LEVELS_MAX_SPAN: usize = 1 << 16;
+
+/// The palette of a gray group without alpha: its levels, ascending, when
+/// they leave gaps (`GRAY_LEVELS_MAX_SPAN_SHARE`). No hashing: the levels
+/// are found in a table over their span.
+fn build_gray_levels_group(
     linear: &Image3Si,
-    alpha: Option<&AlphaPlane>,
     xsize: usize,
     x0: usize,
     y0: usize,
@@ -403,7 +415,55 @@ pub(in crate::lossless) fn build_local_palette_group_limited(
     h: usize,
     max_colors: usize,
 ) -> Option<LocalPaletteGroup> {
-    let num_c = 3 + usize::from(alpha.is_some());
+    let plane = linear.plane_data(0);
+    let samples = || (y0..y0 + h).flat_map(|y| &plane[y * xsize + x0..][..w]);
+    let (lo, hi) = samples().fold((i32::MAX, i32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    let span = usize::try_from(i64::from(hi) - i64::from(lo) + 1).ok()?;
+    if span > GRAY_LEVELS_MAX_SPAN {
+        return None;
+    }
+    const ABSENT: u16 = u16::MAX;
+    let mut rank = vec![ABSENT; span];
+    for &v in samples() {
+        rank[(v - lo) as usize] = 0;
+    }
+    let mut palette = Vec::new();
+    for (level, rank) in rank.iter_mut().enumerate() {
+        if *rank != ABSENT {
+            *rank = palette.len() as u16;
+            palette.push(lo + level as i32);
+        }
+    }
+    let nb_colors = palette.len();
+    let (num, den) = GRAY_LEVELS_MAX_SPAN_SHARE;
+    if nb_colors > max_colors || nb_colors * den > span * num || nb_colors + 16 >= w * h {
+        return None;
+    }
+    let indices = samples().map(|&v| rank[(v - lo) as usize]).collect();
+    Some(LocalPaletteGroup {
+        palette,
+        indices,
+        nb_colors,
+        w,
+        h,
+    })
+}
+
+pub(in crate::lossless) fn build_local_palette_group_limited(
+    linear: &Image3Si,
+    alpha: Option<&AlphaPlane>,
+    num_color: usize,
+    xsize: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    max_colors: usize,
+) -> Option<LocalPaletteGroup> {
+    if num_color == 1 && alpha.is_none() {
+        return build_gray_levels_group(linear, xsize, x0, y0, w, h, max_colors);
+    }
+    let num_c = num_color + usize::from(alpha.is_some());
     let num_pixels = w * h;
     // Most photographic groups exceed the palette limit almost immediately.
     // Probe only the distinct set first, avoiding a full-group tuple allocation
@@ -412,7 +472,7 @@ pub(in crate::lossless) fn build_local_palette_group_limited(
     // hash-table iteration order. Reuse the global palette's cheap hasher.
     let mut seen = ColorMap::<()>::with_capacity_and_hasher(max_colors + 1, Default::default());
     let mut previous = None;
-    if !visit_palette_colors::<false>(linear, alpha, xsize, x0, y0, w, h, |color| {
+    if !visit_group_colors(linear, alpha, num_color, xsize, x0, y0, w, h, |color| {
         if previous != Some(color) {
             seen.entry(color).or_insert(());
             previous = Some(color);
@@ -445,7 +505,7 @@ pub(in crate::lossless) fn build_local_palette_group_limited(
     }
     let mut indices = Vec::with_capacity(num_pixels);
     let mut previous = ([0; 4], -1);
-    visit_palette_colors::<false>(linear, alpha, xsize, x0, y0, w, h, |color| {
+    visit_group_colors(linear, alpha, num_color, xsize, x0, y0, w, h, |color| {
         if previous.1 < 0 || previous.0 != color {
             previous = (color, index_of[&color]);
         }
@@ -472,6 +532,12 @@ pub(in crate::lossless) fn local_palette_order_candidates(
 ) -> Vec<Vec<i32>> {
     let n = group.nb_colors;
     if n < 3 {
+        return Vec::new();
+    }
+    // Gray entries (a gray frame's, or both chroma rows zero) are sorted by
+    // value already, the order a gradient predictor wants; the tour over a
+    // scan's ~200 grays took most of a Fast encode.
+    if group.palette.len() < 3 * n || group.palette[n..3 * n].iter().all(|&v| v == 0) {
         return Vec::new();
     }
     let cooc = index_cooccurrence(&group.indices, group.w, group.h, n);
@@ -539,6 +605,7 @@ const PLAIN_PREDICTOR_GROUP_STEP: usize = 4;
 pub(in crate::lossless) fn try_encode_local_palette_multi_group(
     linear: &Image3Si,
     alpha: Option<&AlphaPlane>,
+    num_color: usize,
     xsize: usize,
     ysize: usize,
     xsize_groups: usize,
@@ -554,7 +621,12 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
     scratch: &mut CoderScratch,
     writer: &mut BitWriter,
 ) -> bool {
-    let nb_chans = 3 + usize::from(alpha.is_some());
+    let nb_chans = num_color + usize::from(alpha.is_some());
+    // A palette group codes two channels, its palette and its indices: a
+    // gray frame without alpha, one channel of its own, has a context for
+    // each, and its plain groups code their channel under the first.
+    let tree_chans = nb_chans.max(2);
+    let plain_context_shift = (tree_chans - nb_chans) as u32;
     let num_ac_groups = xsize_groups * ysize_groups;
     // Index samples are bytes, so these residual histograms stay small.
     // Merge only accepted palettes while their group costs are still available;
@@ -568,7 +640,7 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
             let y0 = gy * GROUP_DIM;
             let w = GROUP_DIM.min(xsize - x0);
             let h = GROUP_DIM.min(ysize - y0);
-            build_local_palette_group(linear, alpha, xsize, x0, y0, w, h)
+            build_local_palette_group(linear, alpha, num_color, xsize, x0, y0, w, h)
         });
         let palette_pixels: usize = palettes
             .iter()
@@ -587,6 +659,7 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
                 palette,
                 linear,
                 alpha,
+                num_color,
                 xsize,
                 gx * GROUP_DIM,
                 gy * GROUP_DIM,
@@ -611,11 +684,12 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
             let y0 = gy * GROUP_DIM;
             let w = GROUP_DIM.min(xsize - x0);
             let h = GROUP_DIM.min(ysize - y0);
-            let palette = build_local_palette_group(linear, alpha, xsize, x0, y0, w, h)?;
+            let palette = build_local_palette_group(linear, alpha, num_color, xsize, x0, y0, w, h)?;
             local_palette_is_better(
                 palette,
                 linear,
                 alpha,
+                num_color,
                 xsize,
                 x0,
                 y0,
@@ -644,6 +718,12 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
         } else {
             PLAIN_PREDICTOR_GROUP_STEP
         };
+        // Without `predictor_search` no index costs were pooled. A gray
+        // frame samples them here: its index slot is otherwise costed on
+        // the alpha of its plain groups alone, a predictor for a mask's
+        // edges (an aerial photograph under a round mask: 6.3 % larger
+        // than at the tier below).
+        let sample_indices = num_color == 1 && !speed.effort().predictor_search;
         // Split the remaining palette-meta and plain-channel work by group.
         // Each crop still resets WP; integer histogram merging leaves the
         // final costs and predictor tie-breaking unchanged.
@@ -660,7 +740,9 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
             let end = (begin + groups_per_task).min(num_ac_groups);
             for group_index in begin..end {
                 let palette = &palettes[group_index];
-                for (slot, cost) in costs[..nb_chans].iter_mut().enumerate() {
+                let sampled = (group_index % xsize_groups + group_index / xsize_groups)
+                    .is_multiple_of(plain_step);
+                for (slot, cost) in costs[..tree_chans].iter_mut().enumerate() {
                     if let Some(palette) = palette {
                         if slot == 0 {
                             cost.add_rows(
@@ -669,13 +751,18 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
                                 nb_chans,
                                 use_wp,
                             );
+                        } else if slot == 1 && sample_indices && sampled {
+                            cost.add_rows(
+                                |y| &palette.indices[y * palette.w..][..palette.w],
+                                palette.w,
+                                palette.h,
+                                use_wp,
+                            );
                         }
                         // Slot 1 already includes accepted palette indices.
                         continue;
                     }
-                    if !(group_index % xsize_groups + group_index / xsize_groups)
-                        .is_multiple_of(plain_step)
-                    {
+                    if !sampled {
                         continue;
                     }
 
@@ -685,7 +772,10 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
                     let y0 = gy * GROUP_DIM;
                     let w = GROUP_DIM.min(xsize - x0);
                     let h = GROUP_DIM.min(ysize - y0);
-                    if slot < 3 {
+                    if slot >= nb_chans {
+                        continue;
+                    }
+                    if slot < num_color {
                         let plane = linear.plane_data(slot);
                         cost.add_rows(|y| &plane[(y0 + y) * xsize + x0..][..w], w, h, use_wp);
                     } else {
@@ -704,15 +794,15 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
                 cost.costs.merge(&part.costs);
             }
         }
-        costs[..nb_chans]
+        costs[..tree_chans]
             .iter()
             .map(|cost| cost.predictor(use_wp))
             .collect()
     } else {
-        vec![fixed_predictor(use_wp); nb_chans]
+        vec![fixed_predictor(use_wp); tree_chans]
     };
 
-    let distance_ctx = nb_chans as u32;
+    let distance_ctx = tree_chans as u32;
     let group_lz_tokens: Vec<Vec<LzToken>> = {
         let deep_lz = speed
             .effort()
@@ -728,7 +818,7 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
                     if let Some(deep_lz) = &deep_lz {
                         let mut tokens = Vec::with_capacity(capacity);
                         palette.tokenize(
-                            nb_chans,
+                            tree_chans,
                             &predictors,
                             grad_pack_fn,
                             &mut scratch.gradient,
@@ -747,7 +837,7 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
                     } else {
                         let mut runs = RunLzWriter::with_capacity(capacity.min(16 * 1024));
                         palette.tokenize(
-                            nb_chans,
+                            tree_chans,
                             &predictors,
                             grad_pack_fn,
                             &mut scratch.gradient,
@@ -763,7 +853,7 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
                     let w = GROUP_DIM.min(xsize - x0);
                     let h = GROUP_DIM.min(ysize - y0);
                     if speed.effort().lz_deep {
-                        let channel_tokens = tokenize_channels_with_wp(
+                        let mut channel_tokens = tokenize_channels_with_wp(
                             linear,
                             alpha,
                             xsize,
@@ -772,7 +862,7 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
                             y0,
                             w,
                             h,
-                            3,
+                            num_color,
                             &predictors,
                             grad_pack_fn,
                             pool,
@@ -781,6 +871,9 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
                             None,
                             None,
                         );
+                        for token in channel_tokens.iter_mut().flatten() {
+                            token.context += plain_context_shift;
+                        }
                         deep_lz.as_ref().unwrap().with_depth(|depth| {
                             lz77_compress_channels_for_speed_with_depth(
                                 channel_tokens,
@@ -791,7 +884,7 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
                             )
                         })
                     } else {
-                        tokenize_runs_with_wp(
+                        let mut runs = tokenize_runs_with_wp(
                             linear,
                             alpha,
                             xsize,
@@ -799,14 +892,18 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
                             y0,
                             w,
                             h,
-                            3,
+                            num_color,
                             &predictors,
                             grad_pack_fn,
                             scratch,
                             WpParams::DEFAULT,
                             None,
                             None,
-                        )
+                        );
+                        for token in &mut runs {
+                            token.raise_context(plain_context_shift);
+                        }
+                        runs
                     }
                 }
             },
@@ -822,7 +919,7 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
     let code = build_lz_pixel_code(
         speed.effort().lz_exhaustive_entropy(),
         group_lz_tokens.iter().map(Vec::as_slice),
-        nb_chans,
+        tree_chans,
         min_symbol,
         speed.effort().lz_refined_entropy,
         &mut scratch.lz_entropy,

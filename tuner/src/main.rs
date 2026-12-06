@@ -33,7 +33,10 @@ fn usage() -> ! {
     eprintln!("         [--dots] (experimental dot coding; requires --speed slow)");
     eprintln!("         [--patches | --no-patches] (override the speed preset)");
     eprintln!("         [--patch-epf] (experimental glyph-patch filter fit; MediumSlow or higher)");
-    eprintln!("         [--alpha] (encode the RGBA input with its alpha channel)");
+    eprintln!(
+        "         [--alpha] (encode the RGBA input with its alpha channel)
+         [--gray] (encode the input as one 8-bit gray channel)"
+    );
     eprintln!("         [--alpha-distance <d>] (lossy alpha distance; 0 = lossless)");
     eprintln!("         [--arbiter ssimulacra2|cvvdp]");
     eprintln!("         [--progressive-dc] (code the DC as a progressive DC frame)");
@@ -56,6 +59,7 @@ fn main() -> ExitCode {
     let mut positional: Vec<String> = Vec::new();
     let mut distance: Option<f32> = None;
     let mut threads: usize = 1;
+    let mut gray = false;
     let mut speed = jixel::Speed::Fast;
     let mut lossless = false;
     let mut near_lossless: u16 = 0;
@@ -152,6 +156,10 @@ fn main() -> ExitCode {
             }
             "--alpha" => {
                 keep_alpha = true;
+                i += 1;
+            }
+            "--gray" => {
+                gray = true;
                 i += 1;
             }
             "--alpha-distance" => {
@@ -335,6 +343,7 @@ fn main() -> ExitCode {
     };
     let start = Instant::now();
     let encoded = match &rgba {
+        _ if gray => jixel::encode_image_gray(image.to_luma8().as_raw(), width, height, &cfg),
         Some(rgba) => jixel::encode_image_with_alpha(rgba.as_raw(), width, height, &cfg),
         None => jixel::encode_image(rgb.as_raw(), width, height, &cfg),
     };

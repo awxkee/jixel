@@ -38,7 +38,8 @@ use std::sync::OnceLock;
 
 mod properties;
 pub(crate) use properties::{
-    MaProperties, MaProperty, MaPropertySlice, with_ma_properties, write_property_row,
+    MaProperties, MaProperty, MaPropertySlice, NUM_STORED_PROPS, PropRow, with_ma_properties,
+    write_property_row,
 };
 
 /// Property vector length (libjxl ids 0..=15). Index 1 is the decoder's
@@ -143,16 +144,12 @@ pub(crate) struct LearnedTree {
 impl LearnedTree {
     /// Route a property vector to (leaf node index, predictor id).
     #[inline]
-    pub(crate) fn lookup<T: MaProperty>(&self, p: &[T; NUM_MA_PROPS]) -> (u32, u32) {
+    pub(crate) fn lookup<R: PropRow>(&self, p: &R) -> (u32, u32) {
         let mut i = 0usize;
         loop {
             match self.nodes[i] {
                 MaNode::Split { prop, val, gt, le } => {
-                    i = if p[prop as usize].into() > val {
-                        gt
-                    } else {
-                        le
-                    } as usize;
+                    i = if p.prop(prop as usize) > val { gt } else { le } as usize;
                 }
                 MaNode::Leaf { pred, .. } => return (i as u32, pred),
             }
@@ -259,7 +256,10 @@ impl MaSamples {
             let values = val_range(&mut self.val, start, end);
             partition_by(
                 &mut rows[start..end],
-                |row| i32::from(row[prop as usize]) > threshold,
+                {
+                    let read = prop_reader(prop as usize);
+                    move |row| read(row) > threshold
+                },
                 |a, b| {
                     tokens.swap(a, b);
                     if !values.is_empty() {
@@ -284,7 +284,10 @@ impl MaSamples {
         let split = with_ma_properties!(&self.props, |rows| {
             partition_by(
                 &mut indices,
-                |&i| i32::from(rows[i as usize][prop as usize]) > threshold,
+                {
+                    let read = prop_reader(prop as usize);
+                    move |&i| read(&rows[i as usize]) > threshold
+                },
                 |_, _| {},
             )
         });
@@ -815,7 +818,7 @@ fn sort_unique_probe(probe: &mut Vec<i32>, bitmap: &mut [u64; PROBE_BITMAP_BITS 
 }
 
 fn pick_candidates<T: MaProperty>(
-    properties: &[[T; NUM_MA_PROPS]],
+    properties: &[[T; NUM_STORED_PROPS]],
     prop: usize,
     max_candidates: usize,
     scratch: &mut MaPropertyScratch,
@@ -825,12 +828,9 @@ fn pick_candidates<T: MaProperty>(
     if stride > 1 && stride.is_multiple_of(2) {
         stride += 1;
     }
-    scratch.probe.extend(
-        properties
-            .iter()
-            .step_by(stride)
-            .map(|props| Into::<i32>::into(props[prop])),
-    );
+    scratch
+        .probe
+        .extend(properties.iter().step_by(stride).map(prop_reader(prop)));
     sort_unique_probe(&mut scratch.probe, &mut scratch.probe_bitmap);
     if scratch.probe.len() < 2 {
         return 0;
@@ -865,6 +865,9 @@ const LUT_MAX_SPAN: usize = 4096;
 #[derive(Clone, Copy)]
 struct SplitPlan {
     prop: u8,
+    /// `prop`'s stored column, and whether it reads as the column's |·|.
+    column: u8,
+    abs: bool,
     ncand: u8,
     use_lut: bool,
     lo_v: i32,
@@ -879,6 +882,12 @@ struct SplitPlan {
 }
 
 impl SplitPlan {
+    #[inline(always)]
+    fn value<T: MaProperty>(&self, row: &[T; NUM_STORED_PROPS]) -> i32 {
+        let v: i32 = row[self.column as usize].into();
+        if self.abs { v.abs() } else { v }
+    }
+
     /// bin = number of candidates < v; v <= cands[j] iff bin <= j.
     #[inline]
     fn bin_for(&self, v: i32, luts: &[u8]) -> usize {
@@ -951,7 +960,7 @@ impl SymbolWindow {
 /// property's block will live and `bin_stride` is its number of cells per bin.
 #[allow(clippy::too_many_arguments)]
 fn plan_split<T: MaProperty>(
-    properties: &[[T; NUM_MA_PROPS]],
+    properties: &[[T; NUM_STORED_PROPS]],
     prop: usize,
     max_candidates: usize,
     bin_stride: usize,
@@ -1003,8 +1012,11 @@ fn plan_from_candidates(
     }
     let mut cands = [0i32; MAX_CANDIDATES];
     cands[..ncand].copy_from_slice(cands_src);
+    let (column, abs) = properties::prop_column(prop);
     SplitPlan {
         prop: prop as u8,
+        column: column as u8,
+        abs,
         ncand: ncand as u8,
         use_lut,
         lo_v,
@@ -1020,7 +1032,7 @@ fn plan_from_candidates(
 /// `None`) other than `at`, at most `max_fine` at even quantiles of the
 /// node's distinct probed values, into `scratch.cands`. Returns how many.
 fn pick_fine_candidates<T: MaProperty>(
-    properties: &[[T; NUM_MA_PROPS]],
+    properties: &[[T; NUM_STORED_PROPS]],
     prop: usize,
     (lo, at, hi): (Option<i32>, i32, Option<i32>),
     max_fine: usize,
@@ -1031,12 +1043,9 @@ fn pick_fine_candidates<T: MaProperty>(
     if stride > 1 && stride.is_multiple_of(2) {
         stride += 1;
     }
-    scratch.probe.extend(
-        properties
-            .iter()
-            .step_by(stride)
-            .map(|props| Into::<i32>::into(props[prop])),
-    );
+    scratch
+        .probe
+        .extend(properties.iter().step_by(stride).map(prop_reader(prop)));
     sort_unique_probe(&mut scratch.probe, &mut scratch.probe_bitmap);
     scratch.cands.clear();
     let Some(&max) = scratch.probe.last() else {
@@ -1062,7 +1071,7 @@ const FINE_MAX_ROWS: usize = 4096;
 /// the sum of any predictor's span. Pure integer counting, so chunks of rows
 /// may be scanned separately and summed.
 fn scan_split_plans<T: MaProperty>(
-    properties: &[[T; NUM_MA_PROPS]],
+    properties: &[[T; NUM_STORED_PROPS]],
     tokens: &[[u8; NUM_MA_PREDS]],
     plans: &[SplitPlan],
     luts: &[u8],
@@ -1084,7 +1093,7 @@ fn scan_split_plans<T: MaProperty>(
             let t2 = s2.slot(toks[p2]);
             let t3 = s3.slot(toks[p3]);
             for plan in plans {
-                let bin = plan.bin_for(props[plan.prop as usize].into(), luts);
+                let bin = plan.bin_for(plan.value(props), luts);
                 let base = plan.hist_start as usize + bin * plan.bin_stride as usize;
                 hist[base + t0] += 1;
                 hist[base + t1] += 1;
@@ -1102,7 +1111,7 @@ fn scan_split_plans<T: MaProperty>(
                 *slot = span.slot(toks[p]) as u32;
             }
             for plan in plans {
-                let bin = plan.bin_for(props[plan.prop as usize].into(), luts);
+                let bin = plan.bin_for(plan.value(props), luts);
                 let stride = plan.bin_stride as usize;
                 let base = plan.hist_start as usize + bin * stride;
                 let cells = &mut hist[base..base + stride];
@@ -1118,7 +1127,7 @@ fn scan_split_plans<T: MaProperty>(
 /// thresholds once, so classification does not reload the plan in each row.
 #[allow(clippy::too_many_arguments)]
 fn scan_split_plan<T: MaProperty>(
-    properties: &[[T; NUM_MA_PROPS]],
+    properties: &[[T; NUM_STORED_PROPS]],
     tokens: &[[u8; NUM_MA_PREDS]],
     plan: &SplitPlan,
     luts: &[u8],
@@ -1180,8 +1189,27 @@ fn split_slots<'a>(
     })
 }
 
+/// A reader of `prop` from stored rows, its column and abs resolved once.
+#[inline(always)]
+fn prop_reader<T: MaProperty>(prop: usize) -> impl Fn(&[T; NUM_STORED_PROPS]) -> i32 + Copy {
+    let (column, abs) = properties::prop_column(prop);
+    move |row| {
+        let v: i32 = row[column].into();
+        if abs { v.abs() } else { v }
+    }
+}
+
+/// `prop` of every row.
+#[inline]
+fn prop_values<T: MaProperty>(
+    rows: &[[T; NUM_STORED_PROPS]],
+    prop: usize,
+) -> impl Iterator<Item = i32> + '_ {
+    rows.iter().map(prop_reader(prop))
+}
+
 fn scan_split_plan_four<T: MaProperty>(
-    properties: &[[T; NUM_MA_PROPS]],
+    properties: &[[T; NUM_STORED_PROPS]],
     plan: &SplitPlan,
     luts: &[u8],
     slots: impl Iterator<Item = [usize; 4]>,
@@ -1189,7 +1217,7 @@ fn scan_split_plan_four<T: MaProperty>(
 ) {
     let prop = plan.prop as usize;
     assert!(prop < NUM_MA_PROPS);
-    let values = properties.iter().map(|row| row[prop].into());
+    let values = prop_values(properties, prop);
     let stride = plan.bin_stride as usize;
     if plan.use_lut {
         let lo = plan.lo_v;
@@ -1238,6 +1266,57 @@ fn raw_bits_windowed(bin: &[u32], syms: &[(u16, u8)]) -> u64 {
     syms.iter()
         .map(|&(s, bits)| bin[s as usize] as u64 * u64::from(bits))
         .sum()
+}
+
+/// One symbol of a split's two entropy sums: the `le` side's count grows by
+/// the bin's, the `gt` side holds the rest of the node's.
+#[inline(always)]
+fn split_entropy_step(
+    e: &mut (f32, f32),
+    left: &mut u32,
+    b: u32,
+    n: u32,
+    log_left: f32,
+    log_right: f32,
+    logs: &[f32; 4096],
+) {
+    let l = *left + b;
+    *left = l;
+    if l != 0 {
+        e.0 += l as f32 * (log_left - count_log2(l, logs));
+    }
+    let c = n - l;
+    if c != 0 {
+        e.1 += c as f32 * (log_right - count_log2(c, logs));
+    }
+}
+
+/// `split_entropy_step` over two predictors' windows, interleaved.
+#[inline]
+fn split_entropy_pair(
+    a: (&mut [u32], &[u32], &[u32]),
+    b: (&mut [u32], &[u32], &[u32]),
+    log_left: f32,
+    log_right: f32,
+    logs: &[f32; 4096],
+) -> ((f32, f32), (f32, f32)) {
+    let (la, ba, na) = a;
+    let (lb, bb, nb) = b;
+    let (wa, wb) = (la.len(), lb.len());
+    let (ba, na, bb, nb) = (&ba[..wa], &na[..wa], &bb[..wb], &nb[..wb]);
+    let (mut ea, mut eb) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));
+    let both = wa.min(wb);
+    for j in 0..both {
+        split_entropy_step(&mut ea, &mut la[j], ba[j], na[j], log_left, log_right, logs);
+        split_entropy_step(&mut eb, &mut lb[j], bb[j], nb[j], log_left, log_right, logs);
+    }
+    for j in both..wa {
+        split_entropy_step(&mut ea, &mut la[j], ba[j], na[j], log_left, log_right, logs);
+    }
+    for j in both..wb {
+        split_entropy_step(&mut eb, &mut lb[j], bb[j], nb[j], log_left, log_right, logs);
+    }
+    (ea, eb)
 }
 
 /// Best threshold of one planned property from its binned block. `hist` is
@@ -1299,27 +1378,54 @@ fn score_split_plan(
         let log_right = count_log2(total_count - left_count, logs);
         let mut best_l = f32::INFINITY;
         let mut best_r = f32::INFINITY;
+        // Each predictor's two sums run in ascending symbol order, as one
+        // serial chain each: predictors are taken two at a time so that the
+        // chains of both overlap (the sums and their order are unchanged).
+        let mut entropy = [(0.0f32, 0.0f32); NUM_MA_PREDS];
+        let side = preds.len().min(window.spans.len());
+        let mut i = 0;
+        while i < side {
+            let a = &window.spans[i];
+            let node_a = &all_hist[preds[i] * alphabet + a.first..][..a.width];
+            let bin_a = &bin[a.offset..a.offset + a.width];
+            if i + 1 < side {
+                let b = &window.spans[i + 1];
+                let node_b = &all_hist[preds[i + 1] * alphabet + b.first..][..b.width];
+                let bin_b = &bin[b.offset..b.offset + b.width];
+                let (head, tail) = left_hist.split_at_mut(b.offset);
+                let (ea, eb) = split_entropy_pair(
+                    (&mut head[a.offset..a.offset + a.width], bin_a, node_a),
+                    (&mut tail[..b.width], bin_b, node_b),
+                    log_left,
+                    log_right,
+                    logs,
+                );
+                entropy[i] = ea;
+                entropy[i + 1] = eb;
+                i += 2;
+            } else {
+                let left = &mut left_hist[a.offset..a.offset + a.width];
+                let mut e = (0.0f32, 0.0f32);
+                for j in 0..a.width {
+                    split_entropy_step(
+                        &mut e,
+                        &mut left[j],
+                        bin_a[j],
+                        node_a[j],
+                        log_left,
+                        log_right,
+                        logs,
+                    );
+                }
+                entropy[i] = e;
+                i += 1;
+            }
+        }
         for (i, (&p, span)) in preds.iter().zip(&window.spans).enumerate() {
             let range = span.offset..span.offset + span.width;
             let bin = &bin[range.clone()];
             left_nbits[i] += raw_bits_windowed(bin, &span.raw_syms);
-            let left = &mut left_hist[range];
-            let node = &all_hist[p * alphabet + span.first..][..span.width];
-            // Update and score in ascending symbol order. Outside this
-            // predictor's active range both populations are zero.
-            let mut cost_l = 0.0f32;
-            let mut cost_r = 0.0f32;
-            for ((left, &b), &n) in left.iter_mut().zip(bin).zip(node) {
-                let l = *left + b;
-                *left = l;
-                if l != 0 {
-                    cost_l += l as f32 * (log_left - count_log2(l, logs));
-                }
-                let c = n - l;
-                if c != 0 {
-                    cost_r += c as f32 * (log_right - count_log2(c, logs));
-                }
-            }
+            let (mut cost_l, mut cost_r) = entropy[i];
             cost_l += left_nbits[i] as f32;
             cost_r += (all_nbits[p] - left_nbits[i]) as f32;
             if let Some(cb) = cb {
@@ -1577,7 +1683,7 @@ impl Learner<'_> {
         node_id: u32,
         start: usize,
         end: usize,
-        properties: &[[T; NUM_MA_PROPS]],
+        properties: &[[T; NUM_STORED_PROPS]],
         tokens: &[[u8; NUM_MA_PREDS]],
         depth: u16,
         modal: ModalOffsets,
@@ -1592,7 +1698,7 @@ impl Learner<'_> {
             let first: i32 = properties[0][0].into();
             properties
                 .iter()
-                .all(|row| Into::<i32>::into(row[0]) == first)
+                .all(|row| row.prop(0) == first)
                 .then_some(first)
         });
         let no_wp = matches!(channel, Some(Some(c)) if (0..32).contains(&c) && self.p.no_wp_channels >> c & 1 != 0);
@@ -1709,8 +1815,8 @@ impl Learner<'_> {
                     if let Some(absolute) = absolute
                         && planned & (1 << absolute) != 0
                         && properties.iter().all(|row| {
-                            let a: i32 = row[absolute as usize].into();
-                            let b: i32 = row[prop as usize].into();
+                            let a = row.prop(absolute as usize);
+                            let b = row.prop(prop as usize);
                             a == b
                         })
                     {
@@ -2210,21 +2316,21 @@ fn near_counts(tok: &[[u8; NUM_MA_PREDS]]) -> [[u32; EXACT_TOKENS]; MODAL_PREDS.
 /// Residuals of `MODAL_PREDS[k]` in sample order.
 #[inline]
 fn modal_residuals<'a, T: MaProperty>(
-    props: &'a [[T; NUM_MA_PROPS]],
+    props: &'a [[T; NUM_STORED_PROPS]],
     val: &'a [i32],
     k: usize,
 ) -> impl ExactSizeIterator<Item = i64> + Clone + 'a {
     debug_assert_eq!(props.len(), val.len());
     let property = MODAL_PRED_PROPS[k];
     val.iter().zip(props).map(move |(&value, row)| {
-        i64::from(value) - property.map_or(0, |prop| i64::from(row[prop].into()))
+        i64::from(value) - property.map_or(0, |prop| i64::from(row.prop(prop)))
     })
 }
 
 /// Code the `MODAL_PREDS[k]` tokens of the rows against `offset`.
 fn retoken<T: MaProperty>(
     tok: &mut [[u8; NUM_MA_PREDS]],
-    props: &[[T; NUM_MA_PROPS]],
+    props: &[[T; NUM_STORED_PROPS]],
     val: &[i32],
     k: usize,
     offset: i64,
@@ -2243,7 +2349,7 @@ const PARALLEL_REBASE_MIN_ROWS: usize = 1 << 15;
 
 fn retoken_modal<T: MaProperty>(
     tok: &mut [[u8; NUM_MA_PREDS]],
-    props: &[[T; NUM_MA_PROPS]],
+    props: &[[T; NUM_STORED_PROPS]],
     val: &[i32],
     base: Option<ModalOffsets>,
     modes: [i64; MODAL_PREDS.len()],
@@ -2286,7 +2392,7 @@ fn retoken_modal<T: MaProperty>(
 /// which settles its mode unless the far ones could outnumber it.
 fn rebase_modal<T: MaProperty + Sync>(
     tok: &mut [[u8; NUM_MA_PREDS]],
-    props: &[[T; NUM_MA_PROPS]],
+    props: &[[T; NUM_STORED_PROPS]],
     val: &[i32],
     base: Option<ModalOffsets>,
     pool: Option<&ThreadPool>,
@@ -2924,7 +3030,9 @@ mod tests {
                             _ => (state as usize % num_keys) as u16,
                         });
                         samples.push_val(
-                            core::array::from_fn(|p| ((i * 101 + p) % 30_000) as i32),
+                            properties::consistent(core::array::from_fn(|p| {
+                                ((i * 101 + p) % 30_000) as i32
+                            })),
                             core::array::from_fn(|p| (i * 13 + p) as u8),
                             i as i32,
                         );
@@ -3107,9 +3215,11 @@ mod tests {
                 let sample = i / 8;
                 let value = 11 + 13 * group + sample % 3;
                 let mut props = [0; NUM_MA_PROPS];
-                props[4] = group;
+                props[8] = group;
                 props[6] = (sample % 11) * 3;
                 props[7] = (sample % 13) * 5;
+                props[4] = props[6];
+                props[5] = props[7];
                 let mut tokens = [0; NUM_MA_PREDS];
                 for (pred, prediction) in [0, props[7], props[6]].into_iter().enumerate() {
                     tokens[pred] = uint_encode(pack_signed(value - prediction)).0 as u8;
@@ -3121,7 +3231,7 @@ mod tests {
         let seed = LearnedTree {
             nodes: vec![
                 MaNode::Split {
-                    prop: 4,
+                    prop: 8,
                     val: 3,
                     gt: 1,
                     le: 2,

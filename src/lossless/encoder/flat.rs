@@ -30,24 +30,30 @@
 //! Step 8 of a lossless frame: the flat coder. One fixed predictor per
 //! channel, per-channel contexts (WP-bucketed for displayed frames), LZ77
 //! over the residual tokens and one prefix code for the frame.
+//!
+//! A level-compacted frame opens with its palettes, one-row channels ahead
+//! of the color planes. A single group codes them in its stream under
+//! leaves of their own. Several groups leave them in the global stream,
+//! where channels count from zero as in every group, so each palette codes
+//! under the leaf of the color plane of its index.
 
 use super::CoreFrame;
 use crate::bit_writer::BitWriter;
 use crate::coder_scratch::CoderScratch;
+use crate::entropy::Token;
 use crate::image::Image3Si;
 use crate::lossless::context::{WpContextTree, wp_context_tree, write_flat_tree};
 use crate::lossless::groups::{DeepLzScratchPool, group_lz_threads, write_lz_groups};
 use crate::lossless::header::{
-    write_frame_header_modular_kind, write_modular_transforms, write_patch_dictionary,
-    write_toc_entry,
+    write_frame_header_modular_kind, write_patch_dictionary, write_toc_entry,
 };
 use crate::lossless::lz77::{
     ConstantTail, LzToken, build_lz_pixel_code_tails, lz77_compress_channels_for_speed,
     lz77_compress_channels_for_speed_with_depth, write_lz_section, write_lz_section_tail,
 };
 use crate::lossless::predictor::{
-    PREDICTOR_WEIGHTED, WpChannelContexts, channel_to_context, tokenize_channels_with_wp,
-    tokenize_runs_with_wp,
+    PREDICTOR_GRADIENT, PREDICTOR_WEIGHTED, WpChannelContexts, channel_to_context,
+    tokenize_channels_with_wp, tokenize_runs_with_wp,
 };
 use crate::lossless::{GroupGrid, GroupLayout};
 use crate::patches::ModularFrameKind;
@@ -62,11 +68,15 @@ pub(super) struct FlatCoder<'f, 'a> {
     rct_type: u32,
     layout: GroupLayout,
     grid: GroupGrid,
-    /// One predictor per modular channel: the color planes (Y for gray;
-    /// Y/Co/Cg for color), then alpha.
+    /// One predictor per channel of the tree: the `palette_chans` level
+    /// palettes, the color planes (Y for gray; Y/Co/Cg for color), then
+    /// alpha.
     predictors: Vec<u32>,
     /// Per-channel leaf offsets: a solid alpha plane's value.
     offsets: Vec<i32>,
+    /// Channels of the tree ahead of the color planes: the level palettes of
+    /// a single-group frame.
+    palette_chans: usize,
     /// The fixed WP context tree (`flat_wp_contexts`), for displayed frames
     /// with a Weighted channel; else one context per channel.
     wp_tree: Option<WpContextTree>,
@@ -86,8 +96,17 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
         predictors: &[u32; 4],
         wp_params: WpParams,
     ) -> Self {
-        let nb_chans = frame.nb_chans;
-        let mut chan_preds: Vec<u32> = (0..frame.num_color).map(|c| predictors[c]).collect();
+        let grid = GroupGrid::new(frame.xsize, frame.ysize, layout);
+        let palette_chans = match frame.compaction {
+            Some(compaction) if grid.single_group() => compaction.palettes.len(),
+            _ => 0,
+        };
+        let nb_chans = palette_chans + frame.nb_chans;
+        let first_extra = palette_chans + frame.num_color;
+        // A palette is one ascending row: Gradient predicts the level to
+        // the left.
+        let mut chan_preds = vec![PREDICTOR_GRADIENT; palette_chans];
+        chan_preds.extend((0..frame.num_color).map(|c| predictors[c]));
         if frame.alpha.is_some() {
             chan_preds.push(predictors[3]);
         }
@@ -116,8 +135,9 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
             .then(|| {
                 let bucketed: Vec<bool> = (0..nb_chans)
                     .map(|chan| {
-                        chan_preds[chan] == PREDICTOR_WEIGHTED
-                            && !(chan >= frame.num_color && frame.alpha_constant.is_some())
+                        chan >= palette_chans
+                            && chan_preds[chan] == PREDICTOR_WEIGHTED
+                            && !(chan >= first_extra && frame.alpha_constant.is_some())
                     })
                     .collect();
                 bucketed.contains(&true).then(|| {
@@ -136,9 +156,10 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
             planes,
             rct_type,
             layout,
-            grid: GroupGrid::new(frame.xsize, frame.ysize, layout),
+            grid,
             predictors: chan_preds,
             offsets,
+            palette_chans,
             wp_tree,
             wp_params,
         }
@@ -147,7 +168,7 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
     fn num_contexts(&self) -> usize {
         self.wp_tree
             .as_ref()
-            .map_or(self.frame.nb_chans, |tree| tree.num_ctx)
+            .map_or(self.predictors.len(), |tree| tree.num_ctx)
     }
 
     /// The LZ77 distance context, appended after the pixel contexts.
@@ -155,14 +176,75 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
         self.num_contexts() as u32
     }
 
+    /// The WP contexts of the color planes and alpha.
     fn buckets(&self) -> Option<&[WpChannelContexts]> {
-        self.wp_tree.as_ref().map(|tree| tree.buckets.as_slice())
+        self.wp_tree
+            .as_ref()
+            .map(|tree| &tree.buckets[self.palette_chans..])
+    }
+
+    /// The predictors of the color planes and alpha.
+    fn plane_predictors(&self) -> &[u32] {
+        &self.predictors[self.palette_chans..]
+    }
+
+    /// The transforms a GroupHeader of the whole image signals.
+    fn write_transforms(&self, writer: &mut BitWriter) {
+        self.frame
+            .rgb_source(self.planes, self.rct_type)
+            .write_transforms(writer);
+    }
+
+    /// The residual tokens of the level palettes, one stream per palette in
+    /// channel order (the last palette first): a one-row channel each, under
+    /// the tree's leaf for a channel of its index.
+    fn palette_tokens(&self, pool: &ThreadPool, scratch: &mut CoderScratch) -> Vec<Vec<Token>> {
+        let Some(compaction) = self.frame.compaction else {
+            return Vec::new();
+        };
+        compaction
+            .palettes
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(chan, palette)| {
+                let levels = palette.levels.len();
+                let mut row = Image3Si::new(levels, 1);
+                row.plane_row_mut(0, 0).copy_from_slice(&palette.levels);
+                let mut tokens = tokenize_channels_with_wp(
+                    &row,
+                    None,
+                    levels,
+                    1,
+                    0,
+                    0,
+                    levels,
+                    1,
+                    1,
+                    &self.predictors[chan..=chan],
+                    self.frame.grad_pack_fn,
+                    pool,
+                    scratch,
+                    self.wp_params,
+                    None,
+                    self.wp_tree.as_ref().map(|tree| &tree.buckets[chan..=chan]),
+                )
+                .swap_remove(0);
+                if self.wp_tree.is_none() {
+                    let context = channel_to_context(chan, self.predictors.len());
+                    for token in &mut tokens {
+                        token.context = context;
+                    }
+                }
+                tokens
+            })
+            .collect()
     }
 
     /// The solid alpha channel of a `w` x `h` stream, coded as a run of its
     /// one context's zero residuals.
     fn tail(&self, w: usize, h: usize) -> ConstantTail {
-        let nb_chans = self.frame.nb_chans;
+        let nb_chans = self.predictors.len();
         match self.frame.alpha_constant {
             Some(_) => ConstantTail {
                 context: self
@@ -200,7 +282,7 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
             w,
             h,
             frame.num_color,
-            &self.predictors,
+            self.plane_predictors(),
             frame.grad_pack_fn,
             pool,
             scratch,
@@ -246,11 +328,12 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
         // GroupHeader: use_global_tree=0, wp_default=1, RCT transform on R/G/B.
         section.write(1, 0);
         write_wp_header(self.wp_params, &mut section);
-        write_modular_transforms(frame.nb_chans, self.rct_type, &mut section);
+        self.write_transforms(&mut section);
 
         // Tokenize all channels, then collapse runs of identical tokens into
         // LZ77 back-references.
-        let channel_tokens = self.tokenize(0, 0, xsize, ysize, pool, scratch);
+        let mut channel_tokens = self.palette_tokens(pool, scratch);
+        channel_tokens.extend(self.tokenize(0, 0, xsize, ysize, pool, scratch));
         let tail = self.tail(xsize, ysize);
         let distance_ctx = self.distance_context();
         let lz_tokens =
@@ -351,7 +434,7 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
                         gw,
                         gh,
                         frame.num_color,
-                        &self.predictors,
+                        self.plane_predictors(),
                         frame.grad_pack_fn,
                         scratch,
                         self.wp_params,
@@ -372,11 +455,23 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
         if let ModularFrameKind::Patched { references, .. } = frame.kind {
             write_patch_dictionary(references, frame.alpha.is_some(), scratch, &mut sections[0]);
         }
-        let group_slices: Vec<&[LzToken]> = group_lz_tokens.iter().map(Vec::as_slice).collect();
+        // The global stream holds the level palettes, and the one code
+        // covers it with the groups.
+        let global_tokens = {
+            let palette_tokens = self.palette_tokens(pool, scratch);
+            lz77_compress_channels_for_speed(palette_tokens, distance_ctx, speed, scratch)
+        };
+        let mut stream_slices: Vec<&[LzToken]> =
+            group_lz_tokens.iter().map(Vec::as_slice).collect();
+        let mut stream_tails = group_tails.clone();
+        if !global_tokens.is_empty() {
+            stream_slices.push(&global_tokens);
+            stream_tails.push(ConstantTail::NONE);
+        }
         let code = build_lz_pixel_code_tails(
             speed.effort().lz_exhaustive_entropy(),
-            &group_slices,
-            &group_tails,
+            &stream_slices,
+            &stream_tails,
             self.num_contexts(),
             frame.min_symbol,
             speed.effort().lz_refined_entropy,
@@ -399,9 +494,15 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
         // GroupHeader for the global modular image: use_global_tree=1, wp=1, RCT transform.
         sections[0].write(1, 1);
         write_wp_header(self.wp_params, &mut sections[0]);
-        write_modular_transforms(frame.nb_chans, self.rct_type, &mut sections[0]);
+        self.write_transforms(&mut sections[0]);
         // An empty global stream still carries its ANS state: jxl-oxide reads it.
-        write_lz_section::<LzToken>(&[], distance_ctx, &code, frame.min_symbol, &mut sections[0]);
+        write_lz_section(
+            &global_tokens,
+            distance_ctx,
+            &code,
+            frame.min_symbol,
+            &mut sections[0],
+        );
         sections[0].zero_pad_to_byte();
 
         // ----- DC groups: empty GroupHeader only -----
