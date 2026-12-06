@@ -29,8 +29,8 @@
 
 use super::ans::{
     ANS_TAB_SIZE, AnsEncSymbolInfo, AnsHistogram, AnsTokenCodeRef, WIDE_TABLE_ENTRIES,
-    ans_tokens_bits_under, build_symbol_info, build_symbol_info_wide, choose_use_prefix_code,
-    encode_histogram, fast_ans_population_cost, normalize_counts_into, optimize_ans_histogram,
+    build_symbol_info, build_symbol_info_wide, choose_use_prefix_code, encode_histogram,
+    fast_ans_population_cost, normalize_counts_into, optimize_ans_histogram,
     refine_ans_histogram_precision,
 };
 use super::cluster::cluster_histograms;
@@ -324,8 +324,8 @@ fn select_hybrid_config_ans_sampled(
         }
         let config = HYBRID_CANDIDATES[candidate_index];
         let counts = &scratch.counts[candidate_index];
-        let cost =
-            hybrid_ans_candidate_cost(counts, scratch.extra_bits[candidate_index], stride, config);
+        let extra = scratch.extra_bits[candidate_index];
+        let cost = hybrid_ans_candidate_cost(counts, extra, stride, config, true);
         if candidate_index == DEFAULT_HYBRID_INDEX {
             default_cost = cost;
         }
@@ -694,7 +694,9 @@ fn select_free_config_counted_of<const N: usize>(
                     continue;
                 }
                 let (counts, extra) = histogram_of(config);
-                let proxy = hybrid_ans_candidate_cost(&counts, extra, stride, config);
+                // A ranking proxy over every candidate: the exact cost below
+                // judges the finalists, so it skips the coarse table's pass.
+                let proxy = hybrid_ans_candidate_cost(&counts, extra, stride, config, false);
                 candidates.push((proxy, config));
             }
         }
@@ -805,9 +807,10 @@ fn hybrid_ans_candidate_cost(
     extra_bits: u64,
     stride: usize,
     config: HybridUintConfig,
+    coarse: bool,
 ) -> f64 {
     extra_bits as f64 * stride as f64
-        + fast_ans_population_cost(counts, stride)
+        + fast_ans_population_cost(counts, stride, coarse)
         + hybrid_uint_config_bits(config, 3) as f64
 }
 
@@ -1770,15 +1773,17 @@ fn exact_ans_bundle_bits(
     const MIN_PARALLEL_TOKENS: usize = 16_384;
     let total_tokens: usize = streams.iter().map(|stream| stream.len()).sum();
     let num_lanes = thread_pool.num_threads().min(streams.len());
+    // Streams are counted in groups whose ANS chains run interleaved.
+    let groups = super::ans::ans_count_groups(streams);
     let data: usize = if num_lanes <= 1 || total_tokens < MIN_PARALLEL_TOKENS {
-        streams
+        groups
             .iter()
-            .map(|tokens| ans_tokens_bits_under(*tokens, &code))
+            .map(|group| super::ans::ans_streams_bits_under(group, &code))
             .sum()
     } else {
         thread_pool
-            .steal_map(scratch, streams.len(), |i, _scratch| {
-                ans_tokens_bits_under(streams[i], &code)
+            .steal_map(scratch, groups.len(), |i, _scratch| {
+                super::ans::ans_streams_bits_under(&groups[i], &code)
             })
             .into_iter()
             .sum()
@@ -2225,10 +2230,10 @@ fn refine_ans_bundle(
         );
     }
     // Precision changes do not feed back into clustering or provisional RDO
-    // prices. Fast retains its existing table search at every distance.
-    if matches!(refinement, AnsRefinement::Slow) {
-        changed |= refine_ans_precisions(code, streams, thread_pool, scratch, &mut incumbent_bits);
-    }
+    // prices, so every refinement can take the full shift search on its final
+    // tables: the clustering steps above build them with only the
+    // full-precision, flat and shift 0/6 probes.
+    changed |= refine_ans_precisions(code, streams, thread_pool, scratch, &mut incumbent_bits);
     changed |= fill_unused_contexts(code, streams, scratch);
     if exhaustive {
         changed |=

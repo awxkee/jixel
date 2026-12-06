@@ -45,7 +45,7 @@ use super::ma_source::{
 use super::tree::emit_learned_tree;
 use crate::coder_scratch::CoderScratch;
 use crate::ma_tree::{
-    LearnedTree, MaLearnParams, MaNode, MaSamples, NUM_MA_PREDS, NUM_MA_PROPS, SharedTables,
+    LearnedTree, MaLearnParams, MaNode, MaSamples, NUM_MA_PREDS, NUM_STORED_PROPS, SharedTables,
     deepen_ma_tree, learn_ma_tree, learn_ma_tree_indexed,
 };
 use crate::thread_pool::ThreadPool;
@@ -84,7 +84,7 @@ pub(super) fn leaf_offsets<'a, T: crate::ma_tree::MaProperty + 'a>(
     tree: &LearnedTree,
     leaf_ctx: &[u32],
     num_ctx: u32,
-    samples: impl Iterator<Item = (&'a [T; NUM_MA_PROPS], &'a [u8; NUM_MA_PREDS])>,
+    samples: impl Iterator<Item = (&'a [T; NUM_STORED_PROPS], &'a [u8; NUM_MA_PREDS])>,
 ) -> Vec<i32> {
     const BINS: usize = 2 * MA_LEAF_OFFSET_LIMIT as usize + 1;
     let mut hist = vec![[0u32; BINS]; num_ctx as usize];
@@ -123,6 +123,11 @@ pub(super) fn leaf_offsets<'a, T: crate::ma_tree::MaProperty + 'a>(
         })
         .collect()
 }
+
+/// Flat planes (`MaSource::flat_planes`) are sampled at this many
+/// times the stride: enough samples for the tree to route them to their own
+/// leaf (unsampled, their zero residuals fell into the alpha and luma leaves.
+const FLAT_PLANE_STRIDE_MUL: usize = 8;
 
 /// Sampling stride for tree learning; odd to avoid column aliasing.
 fn ma_sample_stride(total_px: usize, target_samples: usize, full_sample_limit: usize) -> usize {
@@ -578,8 +583,8 @@ pub(super) fn dense_no_wp_final(
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> Option<bool> {
-    let stride =
-        |(target, limit): (usize, usize)| ma_sample_stride(source.total_values(), target, limit);
+    let sampled = source.sampled_values(&source.flat_planes());
+    let stride = |(target, limit): (usize, usize)| ma_sample_stride(sampled, target, limit);
     if stride(rank_sampling) == stride(MA_DENSE_SAMPLING) {
         return None;
     }
@@ -628,7 +633,12 @@ pub(super) fn learn_ma_candidate(
     let num_groups = xsize_groups * ysize.div_ceil(gdim);
     let placement = source.placement(layout, num_groups == 1);
     let max_candidates = source.max_candidates();
-    let stride = ma_sample_stride(source.total_values(), target_samples, full_sample_limit);
+    let flat = source.flat_planes();
+    let stride = ma_sample_stride(
+        source.sampled_values(&flat),
+        target_samples,
+        full_sample_limit,
+    );
 
     // Sampling jobs: global streams first, then group-major / channel-minor.
     struct Job<'a> {
@@ -641,7 +651,12 @@ pub(super) fn learn_ma_candidate(
         y0: usize,
         w: usize,
         h: usize,
+        stride: usize,
     }
+    let flat_stride = (stride * FLAT_PLANE_STRIDE_MUL) | 1;
+    let job_stride = |channel: usize| {
+        if flat[channel] { flat_stride } else { stride }
+    };
     let num_dc_groups = xsize.div_ceil(layout.lf_dim()) * ysize.div_ceil(layout.lf_dim());
     let mut jobs: Vec<Job> = Vec::new();
     // A packed palette has two meta channels of a few samples each. A
@@ -649,7 +664,10 @@ pub(super) fn learn_ma_candidate(
     // single stray sample of another channel may only split on the channel,
     // which never pays: the tree would stop at its root. Their values code
     // under whatever leaves the index image's tree routes them to.
-    let skip_meta = matches!(source.transform, MaTransform::PackedPalette { .. });
+    // Level palettes are a few hundred samples beside a photograph's
+    // planes and code under the first color channels' leaves as well.
+    let skip_meta = matches!(source.transform, MaTransform::PackedPalette { .. })
+        || !source.level_palettes.is_empty();
     for p in placement.iter().filter(|p| p.global) {
         let ch = &source.channels[p.channel];
         if ch.constant.is_some() || (skip_meta && ch.meta) {
@@ -665,6 +683,7 @@ pub(super) fn learn_ma_candidate(
             y0: 0,
             w: ch.w,
             h: ch.h,
+            stride: job_stride(p.channel),
         });
     }
     if num_groups > 1 {
@@ -686,6 +705,7 @@ pub(super) fn learn_ma_candidate(
                         y0: 0,
                         w: ch.w,
                         h: ch.h,
+                        stride,
                     });
                 }
                 continue;
@@ -705,6 +725,7 @@ pub(super) fn learn_ma_candidate(
                     y0,
                     w: source.group_columns(gdim).min(ch.w - x0),
                     h: source.group_rows(gdim).min(ch.h - y0),
+                    stride: job_stride(p.channel),
                 });
             }
         }
@@ -714,7 +735,7 @@ pub(super) fn learn_ma_candidate(
     // row phase gives this exact count, including narrow and partial groups.
     let counts: Vec<usize> = jobs
         .iter()
-        .map(|job| ma_channel_sample_count(job.w, job.h, stride))
+        .map(|job| ma_channel_sample_count(job.w, job.h, job.stride))
         .collect();
     let total_samples = counts.iter().sum();
     let leaf_offsets = matches!(source.transform, MaTransform::Rct(_));
@@ -756,7 +777,7 @@ pub(super) fn learn_ma_candidate(
                     &job.refs,
                     wp_params,
                     use_wp,
-                    stride,
+                    job.stride,
                     |p, t, v| {
                         let (props, tok) = rows.next().expect("sample count");
                         range.3 |= !crate::ma_tree::write_property_row(props, p);
@@ -778,7 +799,8 @@ pub(super) fn learn_ma_candidate(
         // order. Release the narrow buffer before allocating its replacement;
         // the wide fallback does not keep both full property arrays alive.
         samples.props = crate::ma_tree::MaProperties::Wide(Vec::new());
-        samples.props = crate::ma_tree::MaProperties::Wide(vec![[0; NUM_MA_PROPS]; total_samples]);
+        samples.props =
+            crate::ma_tree::MaProperties::Wide(vec![[0; NUM_STORED_PROPS]; total_samples]);
     }
     learn_ma_coarse(
         samples,

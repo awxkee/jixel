@@ -111,7 +111,8 @@ pub(super) fn priced_tree_streams<T: lz77::LiteralToken>(
             tables.with_depth(|table| parser(tokens[k], &prices, match_prices, max_probes, table))
         })
     };
-    // A stream without a parse stays literal.
+    // A stream without a parse stays literal. Only the parse that is
+    // returned copies its literal streams into LZ77 tokens.
     let complete = |streams: Vec<Option<Vec<LzToken>>>| -> Vec<Vec<LzToken>> {
         streams
             .into_iter()
@@ -121,9 +122,8 @@ pub(super) fn priced_tree_streams<T: lz77::LiteralToken>(
             })
             .collect()
     };
-    let estimate = |streams: &[Vec<LzToken>], scratch: &mut CoderScratch| {
-        let slices: Vec<&[LzToken]> = streams.iter().map(Vec::as_slice).collect();
-        estimate_streams_bits(&slices, num_contexts, min_symbol, pool, scratch)
+    let estimate = |streams: &[Option<Vec<LzToken>>], scratch: &mut CoderScratch| {
+        lz77::estimate_parsed_streams_bits(streams, tokens, num_contexts, min_symbol, pool, scratch)
     };
     let first = parse(
         scratch,
@@ -137,7 +137,6 @@ pub(super) fn priced_tree_streams<T: lz77::LiteralToken>(
         let kept: Vec<&[LzToken]> = first.iter().flatten().map(Vec::as_slice).collect();
         lz77::MatchPrices::learned(&kept, num_contexts)
     };
-    let first = complete(first);
     let first_bits = estimate(&first, scratch);
     let max_ratio = if speed.effort().lz_priced_search() {
         0.99
@@ -154,13 +153,14 @@ pub(super) fn priced_tree_streams<T: lz77::LiteralToken>(
     };
     let second = parse(scratch, &learned, second_parser);
     if second.iter().all(Option::is_none) {
-        return Some(first);
+        return Some(complete(first));
     }
-    let second = complete(second);
     if estimate(&second, scratch) < first_bits {
-        Some(second)
+        drop(first);
+        Some(complete(second))
     } else {
-        Some(first)
+        drop(second);
+        Some(complete(first))
     }
 }
 

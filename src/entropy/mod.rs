@@ -32,7 +32,6 @@ mod cluster;
 mod dlog2;
 mod entropy_code;
 mod estimate;
-mod fast_div_u16;
 mod histogram;
 mod huffman_tree;
 mod prefix_code;
@@ -42,7 +41,7 @@ mod write;
 
 pub(crate) use ans::{
     ANS_LOG_TAB_SIZE, ANS_SIGNATURE, ANS_TAB_SIZE, AnsCoder, AnsEncSymbolInfo, AnsHistogram,
-    WIDE_TABLE_ENTRIES, write_ans_tokens,
+    AnsWriteCode, WIDE_TABLE_ENTRIES, write_ans_tokens, write_ans_tokens_pair,
 };
 pub(crate) use cluster::{
     ANS_CLUSTERS_LIMIT, CLUSTERS_LIMIT, FixedClusterScratch, cluster_histograms,

@@ -51,7 +51,7 @@ use crate::encode_image::AlphaPlane;
 use crate::image::Image3Si;
 use crate::patches::PatchReference;
 use crate::patches::{
-    LosslessPatches, ModularFrameKind, find_lossless_additive_glyph_patches,
+    LosslessPatches, ModularFrameKind, find_lossless_additive_glyph_patches, find_lossless_copies,
     find_lossless_glyph_patches, find_lossless_patches,
 };
 use crate::region_frames::{Region, RegionSheets};
@@ -107,9 +107,20 @@ const GLYPH_REGULAR_COARSE_MARGIN: f64 = 1.10;
 const GLYPH_UNSURE_CODED_SHARE: f64 = 0.55;
 const GLYPH_REGULAR_UNSURE_MARGIN: f64 = 1.25;
 
+/// The share of the regular frame's first-stage estimate a gray frame's
+/// patched base must stay under for the pair to be encoded: the five pages
+/// the pair won stand at 0.952 to 0.983, four it lost at 0.991 to 1.029.
+const GRAY_GLYPH_BASE_LEAD: f64 = 0.987;
+
 /// A glyph plan covering this share of the image races the regular frame
 /// whatever the estimates say.
 const GLYPH_REGULAR_COVERAGE: f64 = 0.6;
+/// A copy plan whose copies carry less of the image's rough residual cost
+/// (`copy_share`) than this is dropped: below it the patched pair won at
+/// most 0.4 %, at the price of a second complete encode.
+const COPY_MIN_SHARE: f64 = 0.03;
+/// ... and from this share on it is coded without the regular frame.
+const COPY_SURE_SHARE: f64 = 0.2;
 
 pub(super) fn keep_smaller_writer(best: &mut Option<BitWriter>, candidate: BitWriter) {
     if best
@@ -225,6 +236,7 @@ impl FrameCoder<'_, '_> {
         coarse_frame_bits(
             image,
             alpha,
+            self.settings.num_color,
             lossless_min_symbol(self.settings.max_bits),
             self.settings.decoding_speed.use_weighted_predictor(),
             self.pool,
@@ -521,7 +533,27 @@ impl FrameCoder<'_, '_> {
         } else {
             ModularFrameKind::Regular
         };
-        let with_patches = self.patches && self.settings.num_color == 3;
+        // A gray frame takes patches and copies as an RGB one of the same
+        // pixels does, in a lossless encode: the gray frames of a lossy one
+        // are left without. Three text pages at Slow code 0.5-1.6 % smaller
+        // with their glyph patches.
+        let colors = match self.settings.num_color {
+            3 => true,
+            1 => !self.settings.lossy_layer,
+            _ => false,
+        };
+        let with_patches = self.patches && colors;
+        // Far copies of large rectangles, which neither plan nor LZ77 reach.
+        let copies =
+            colors && !self.settings.lossy_layer && self.settings.speed.effort().lossless_copies;
+        // The searches read three planes: a gray frame lends them its one
+        // beside two flat ones.
+        let widened = (linear.plane_data(1).is_empty() && (with_patches || copies)).then(|| {
+            let flat = || vec![0; linear.plane_data(0).len()];
+            let planes = [linear.plane_data(0).to_vec(), flat(), flat()];
+            Image3Si::from_plane_data(linear.xsize(), linear.ysize(), planes)
+        });
+        let search = widened.as_ref().unwrap_or(linear);
 
         // Step 1: the patch plan. Glyph plans (arbitrary-position repeated
         // shapes: text, UI) come first; tile plans otherwise.
@@ -531,10 +563,10 @@ impl FrameCoder<'_, '_> {
             // smooth ground as additive patches. The depths are those of
             // images: the XYB lattice frames of the lossy path come through
             // this coder at 13 and 14 bits and are no RGB.
-            None if with_patches => find_lossless_glyph_patches(linear, self.pool).or_else(|| {
+            None if with_patches => find_lossless_glyph_patches(search, self.pool).or_else(|| {
                 let bits = self.settings.max_bits;
                 matches!(bits, 8 | 10 | 12 | 16)
-                    .then(|| find_lossless_additive_glyph_patches(linear, bits))?
+                    .then(|| find_lossless_additive_glyph_patches(search, bits))?
             }),
             None => None,
         };
@@ -544,18 +576,49 @@ impl FrameCoder<'_, '_> {
         // of their encode. The first-stage estimates do not rank the two
         // there (they miss the LZ77 a screen is coded by).
         if let Some(plan) = &glyph_plan
-            && bilevel_keeps_regular(linear, alpha, plan)
+            && bilevel_keeps_regular(search, alpha, plan)
         {
             drop(glyph_plan);
             self.core(linear, alpha, self.settings, regular, false, writer);
             return;
         }
+        // So does a gray page whose glyph plan shows no lead.
+        if self.settings.num_color == 1
+            && let Some(plan) = &glyph_plan
+            && self.gray_keeps_regular(linear, alpha, plan)
+        {
+            drop(glyph_plan);
+            drop(widened);
+            self.core(linear, alpha, self.settings, regular, true, writer);
+            return;
+        }
+        // And a page of few colors whose glyphs cover little of it.
+        if self.settings.num_color == 3
+            && let Some(plan) = &glyph_plan
+            && few_colors_keep_regular(linear, alpha, plan)
+        {
+            drop(glyph_plan);
+            self.core(linear, alpha, self.settings, regular, true, writer);
+            return;
+        }
         let is_glyph_plan = glyph_plan.is_some();
         let plan = if with_patches {
-            glyph_plan.or_else(|| find_lossless_patches(linear, self.pool, self.scratch))
+            glyph_plan.or_else(|| find_lossless_patches(search, self.pool, self.scratch))
         } else {
             None
         };
+        let (plan, copy_share) = match plan {
+            Some(plan) => (Some(plan), None),
+            None => match copies.then(|| find_lossless_copies(search)).flatten() {
+                Some(plan) => {
+                    let share = crate::patches::copy_share(search, &plan);
+                    ((share >= COPY_MIN_SHARE).then_some(plan), Some(share))
+                }
+                None => (None, None),
+            },
+        };
+        drop(widened);
+        let is_copy_plan = copy_share.is_some();
         let Some(plan) = plan else {
             self.core(linear, alpha, self.settings, regular, true, writer);
             return;
@@ -571,7 +634,8 @@ impl FrameCoder<'_, '_> {
         // tree (never beaten by a tile plan) or a plan covering little of the
         // image (cannot pay for its dictionary and reference frame) skips
         // the patched encode.
-        if !is_glyph_plan {
+        let sure_copies = copy_share.is_some_and(|share| share >= COPY_SURE_SHARE);
+        if !is_glyph_plan && !sure_copies {
             // A plan that cannot be used is released first: its base is a
             // copy of the image (12 bytes per pixel) that would otherwise
             // stay allocated through the whole regular encode.
@@ -588,7 +652,9 @@ impl FrameCoder<'_, '_> {
                 true,
                 &mut regular_writer,
             );
-            if decisive_tree {
+            // The flag compares the learned tree with flat coding, which a
+            // copy plan (half the pixels gone) does not depend on.
+            if decisive_tree && !is_copy_plan {
                 writer.append(&regular_writer);
                 return;
             }
@@ -684,6 +750,36 @@ impl FrameCoder<'_, '_> {
         atlas_bits
     }
 
+    /// A gray frame whose exact glyph plan is not worth its encode. The
+    /// patched pair is a second complete encode, and of eleven gray pages
+    /// with a plan it won five, by 0.01 to 1.6 %:
+    /// - a page of few levels (they fill at most half their span) whose
+    ///   glyphs cover little of it, as on a bi-level one
+    ///   (`bilevel_keeps_regular`): its frame is an index image the
+    ///   estimates do not describe (two screentone pages of 16 levels,
+    ///   16 and 69 % larger patched);
+    /// - a page whose base does not lead in the first-stage estimate
+    ///   ([`GRAY_GLYPH_BASE_LEAD`]).
+    fn gray_keeps_regular(
+        &mut self,
+        linear: &Image3Si,
+        alpha: Option<&AlphaPlane>,
+        plan: &LosslessPatches,
+    ) -> bool {
+        if plan.references.iter().any(|r| r.add) {
+            return false;
+        }
+        let pixels = linear.xsize() * linear.ysize();
+        if gray_levels_are_sparse(linear.plane_data(0))
+            && patch_coverage(plan, pixels) < BILEVEL_GLYPH_MIN_COVERAGE
+        {
+            return true;
+        }
+        let regular = self.coarse_bits(linear, alpha);
+        let base = self.coarse_bits(&plan.base, alpha);
+        matches!((regular, base), (Some(regular), Some(base)) if base > regular * GRAY_GLYPH_BASE_LEAD)
+    }
+
     /// The regular frame's first-stage estimate is within
     /// [`GLYPH_REGULAR_COARSE_MARGIN`] of the patched pair's (base estimate
     /// plus the atlas frame and dictionary), or within
@@ -757,6 +853,7 @@ fn zero_alpha_like(alpha: Option<&AlphaPlane>, pixels: usize) -> Option<AlphaPla
 fn coarse_frame_bits(
     linear: &Image3Si,
     alpha: Option<&AlphaPlane>,
+    num_color: usize,
     min_symbol: u32,
     use_wp: bool,
     pool: &ThreadPool,
@@ -769,7 +866,8 @@ fn coarse_frame_bits(
         xsize,
         6,
         alpha.and_then(constant_alpha_value),
-        3,
+        num_color,
+        None,
     );
     let stage = rank_coarse(
         &source,
@@ -784,6 +882,71 @@ fn coarse_frame_bits(
         scratch,
     )?;
     Some(stage.candidate.est_real.min(stage.candidate.flat_real))
+}
+
+/// Colors up to which a page's glyph plan is held to the coverage of a
+/// bi-level one's ([`few_colors_keep_regular`]).
+const FEW_COLORS: usize = 16;
+
+/// A page of at most [`FEW_COLORS`] colors whose exact glyph plan is not
+/// worth its encode: one covering less than [`BILEVEL_GLYPH_MIN_COVERAGE`]
+/// of it, as on a bi-level page. Its frame is the index image of a short
+/// palette, which the first-stage estimates do not describe: of six such
+/// pages (3 to 15 colors) the patched pair lost every one, by 5 to 23 %,
+/// and on one the estimates left the regular frame unwritten (8.6 %
+/// larger). From 208 colors up the pair wins or loses by the page, and no
+/// estimate tells which.
+fn few_colors_keep_regular(
+    linear: &Image3Si,
+    alpha: Option<&AlphaPlane>,
+    plan: &LosslessPatches,
+) -> bool {
+    alpha.is_none()
+        && !plan.references.iter().any(|r| r.add)
+        && patch_coverage(plan, linear.xsize() * linear.ysize()) < BILEVEL_GLYPH_MIN_COVERAGE
+        && has_few_colors(linear)
+}
+
+/// Whether the image holds at most [`FEW_COLORS`] colors.
+fn has_few_colors(image: &Image3Si) -> bool {
+    let [r, g, b] = [0, 1, 2].map(|c| image.plane_data(c));
+    let mut colors: Vec<[i32; 3]> = Vec::with_capacity(FEW_COLORS);
+    let mut last = None;
+    for ((&r, &g), &b) in r.iter().zip(g).zip(b) {
+        let color = [r, g, b];
+        if last == Some(color) {
+            continue;
+        }
+        last = Some(color);
+        if colors.contains(&color) {
+            continue;
+        }
+        if colors.len() == FEW_COLORS {
+            return false;
+        }
+        colors.push(color);
+    }
+    true
+}
+
+/// Whether a gray plane's levels fill at most half their span: its frame
+/// codes as the index image of a palette.
+fn gray_levels_are_sparse(plane: &[i32]) -> bool {
+    const MAX_SPAN: usize = 1 << 16;
+    let (lo, hi) = plane
+        .iter()
+        .fold((i32::MAX, i32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    let Some(span) = usize::try_from(i64::from(hi) - i64::from(lo) + 1)
+        .ok()
+        .filter(|&span| span <= MAX_SPAN)
+    else {
+        return false;
+    };
+    let mut seen = vec![false; span];
+    for &v in plane {
+        seen[(v - lo) as usize] = true;
+    }
+    2 * seen.iter().filter(|&&level| level).count() <= span
 }
 
 /// Glyph plans covering less than this share of a bi-level page are not
@@ -806,4 +969,44 @@ fn bilevel_keeps_regular(
                 || patch_coverage(plan, linear.xsize() * linear.ysize())
                     < BILEVEL_GLYPH_MIN_COVERAGE
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FEW_COLORS, gray_levels_are_sparse, has_few_colors};
+    use crate::image::Image3Si;
+
+    #[test]
+    fn few_colors_are_counted_to_the_bar() {
+        let page = |colors: usize| {
+            let plane = |scale: usize| -> Vec<i32> {
+                (0..4096)
+                    .map(|i| ((i / 3 % colors) * scale) as i32)
+                    .collect()
+            };
+            Image3Si::from_plane_data(64, 64, [plane(1), plane(5), plane(0)])
+        };
+        assert!(has_few_colors(&page(1)));
+        assert!(has_few_colors(&page(FEW_COLORS)));
+        assert!(!has_few_colors(&page(FEW_COLORS + 1)));
+    }
+
+    #[test]
+    fn sparse_gray_levels_fill_at_most_half_their_span() {
+        let every = |step: usize, levels: usize| -> Vec<i32> {
+            (0..4096).map(|i| ((i % levels) * step) as i32).collect()
+        };
+        // 16 levels 17 apart, as a 4-bit page widened to 8 bits.
+        assert!(gray_levels_are_sparse(&every(17, 16)));
+        assert!(gray_levels_are_sparse(&every(3, 64)));
+        // Every second level of 0..=254 is 128 of 255, over half.
+        assert!(!gray_levels_are_sparse(&every(2, 128)));
+        // Both levels of two, and a full range.
+        assert!(!gray_levels_are_sparse(&[0, 1, 0, 1]));
+        assert!(!gray_levels_are_sparse(&every(1, 256)));
+        // A flat plane is one level over a span of one.
+        assert!(!gray_levels_are_sparse(&[7; 64]));
+        // A span past the table's reach is left to the estimates.
+        assert!(!gray_levels_are_sparse(&[0, 1 << 20]));
+    }
 }

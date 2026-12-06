@@ -341,12 +341,12 @@ fn parallel_streams<R: Send, T: LzTokenSource>(
 /// Integer histogram reductions use at most one accumulator per pool lane.
 /// Claim streams dynamically: equal-size groups can have very different run
 /// counts. Only integer counts are merged, so scheduling cannot affect costs.
-fn pooled_streams<R: Send, T: Sync>(
-    streams: &[&[T]],
+fn pooled_streams<R: Send, S: Sync + ?Sized>(
+    streams: &[&S],
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
     init: impl Fn() -> R + Sync,
-    accumulate: impl Fn(&mut R, &[T]) + Sync,
+    accumulate: impl Fn(&mut R, &S) + Sync,
     mut merge: impl FnMut(&mut R, R),
 ) -> R {
     let lanes = pool.num_threads().min(streams.len()).max(1);
@@ -491,26 +491,43 @@ pub(in crate::lossless) fn estimate_streams_bits<T: LzTokenSource>(
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> f64 {
-    let distance_context = (num_contexts - 1) as u32;
     let (hists, raw_bits) = pooled_streams(
         streams,
         pool,
         scratch,
         || (vec![Histogram::new(); num_contexts], 0u64),
-        |acc, toks| {
-            for t in lz_tokens(toks) {
-                if t.is_lz77() {
-                    let (len_tok, nb, _) = lz77_length_encode(t.value);
-                    acc.0[t.context as usize].add(min_symbol + len_tok);
-                    let (sym, dnb, _) = crate::entropy::uint_encode(t.distance);
-                    acc.0[distance_context as usize].add(sym);
-                    acc.1 += nb as u64 + dnb as u64;
-                } else {
-                    let (sym, nb, _) = crate::entropy::uint_encode(t.value);
-                    acc.0[t.context as usize].add(sym);
-                    acc.1 += nb as u64;
-                }
+        |acc, toks| add_estimate_tokens(acc, lz_tokens(toks), num_contexts, min_symbol),
+        |acc, part| {
+            merge_histograms(&mut acc.0, &part.0);
+            acc.1 += part.1;
+        },
+    );
+    histogram_bits(&hists, raw_bits)
+}
+
+/// `estimate_streams_bits` over streams of which some were parsed and the
+/// rest stay literal (`None`: the literal stream of the same index), so no
+/// literal stream is copied into LZ77 tokens to be estimated.
+pub(in crate::lossless) fn estimate_parsed_streams_bits<T: LzTokenSource>(
+    parsed: &[Option<Vec<LzToken>>],
+    literal: &[&[T]],
+    num_contexts: usize,
+    min_symbol: u32,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> f64 {
+    let indices: Vec<usize> = (0..parsed.len()).collect();
+    let streams: Vec<&usize> = indices.iter().collect();
+    let (hists, raw_bits) = pooled_streams(
+        &streams,
+        pool,
+        scratch,
+        || (vec![Histogram::new(); num_contexts], 0u64),
+        |acc, &k| match &parsed[k] {
+            Some(tokens) => {
+                add_estimate_tokens(acc, tokens.iter().copied(), num_contexts, min_symbol)
             }
+            None => add_estimate_tokens(acc, lz_tokens(literal[k]), num_contexts, min_symbol),
         },
         |acc, part| {
             merge_histograms(&mut acc.0, &part.0);
@@ -518,6 +535,29 @@ pub(in crate::lossless) fn estimate_streams_bits<T: LzTokenSource>(
         },
     );
     histogram_bits(&hists, raw_bits)
+}
+
+#[inline]
+fn add_estimate_tokens(
+    acc: &mut (Vec<Histogram>, u64),
+    tokens: impl Iterator<Item = LzToken>,
+    num_contexts: usize,
+    min_symbol: u32,
+) {
+    let distance_context = num_contexts - 1;
+    for t in tokens {
+        if t.is_lz77() {
+            let (len_tok, nb, _) = lz77_length_encode(t.value);
+            acc.0[t.context as usize].add(min_symbol + len_tok);
+            let (sym, dnb, _) = uint_encode(t.distance);
+            acc.0[distance_context].add(sym);
+            acc.1 += nb as u64 + dnb as u64;
+        } else {
+            let (sym, nb, _) = uint_encode(t.value);
+            acc.0[t.context as usize].add(sym);
+            acc.1 += nb as u64;
+        }
+    }
 }
 
 fn histogram_bits(hists: &[Histogram], raw_bits: u64) -> f64 {

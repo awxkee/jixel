@@ -52,6 +52,78 @@ const GLOBAL_PALETTE_MAX_COLORS: usize = 4096;
 /// code below per-group palettes, and only on flat art.
 const RACED_PALETTE_MAX_COLORS: usize = 16384;
 
+/// A gray plane of at most this many levels, too many to be narrower as
+/// indices, still has a palette in the order of its values when its
+/// histogram is jagged. The index image is the plane itself, but an index
+/// source learns modal leaves where a plane source fits leaf offsets, and
+/// the two race.
+const GRAY_VALUE_PALETTE_MAX_LEVELS: usize = 256;
+
+/// `level_jaggedness` from which such a palette is built. The pages that
+/// gain measure 0.22 and up (most of them 0.55 to 1.65), photographs with a
+/// smooth histogram under 0.1; building it doubles the learning. Under
+/// 0.2, 3 of 68 gray images gained (0.2-0.4 %).
+const GRAY_VALUE_PALETTE_MIN_JAGGEDNESS: f64 = 0.2;
+
+/// `level_jaggedness` under which such a palette is tentative: learned in
+/// full only when its coarse learn leads the plane's
+/// (`TENTATIVE_PALETTE_COARSE_LEAD`). Of ten gray images between the two
+/// bars, seven are photographs that gain nothing for 3-4 times their
+/// encode; from here up 44 of 51 gain, and the coarse learn does not tell
+/// which (an aerial photograph 0.2 % behind in it codes 3.8 % smaller, a
+/// manga page 2.2 % behind 8.4 % smaller).
+const GRAY_VALUE_PALETTE_SURE_JAGGEDNESS: f64 = 0.32;
+
+/// A tentative palette's coarse learn must lead the plane's by this factor.
+/// The one page that gains there leads.
+pub(in crate::lossless) const TENTATIVE_PALETTE_COARSE_LEAD: f64 = 0.99;
+
+/// `level_jaggedness` from which the order of such a palette is raced. The
+/// race left the order of the values on two of 44 pages, a point-spread
+/// figure and a comics scan (1.03 and 1.11: 7.5 and 4.9 % smaller), and on
+/// none under 1.0, for 6 % of the 44 encodes.
+const GRAY_VALUE_PALETTE_RACE_JAGGEDNESS: f64 = 1.0;
+
+/// A gray plane's levels whose coarse learn leads the plane's by this
+/// factor are learned alone.
+pub(in crate::lossless) const LEVELS_ALONE_COARSE_LEAD: f64 = 0.975;
+
+/// What a palette's index image is to the samples it replaces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexImage {
+    /// Narrower than them.
+    Narrower,
+    /// A gray plane's levels in the order of their values.
+    Levels,
+    /// The same of a mildly jagged histogram
+    /// (`GRAY_VALUE_PALETTE_SURE_JAGGEDNESS`).
+    TentativeLevels,
+    /// The same of a comb, their order raced
+    /// (`GRAY_VALUE_PALETTE_RACE_JAGGEDNESS`).
+    CombLevels,
+}
+
+/// How far the histogram of a gray plane's levels is from smooth: the
+/// distance of each level's count from the mean of its two neighbors',
+/// summed over the span `lo..=hi` as a share of the samples. `indices` are
+/// ids into `levels`.
+fn level_jaggedness(levels: &[[i32; 4]], indices: &[u16], lo: i32, hi: i32) -> f64 {
+    let span = (i64::from(hi) - i64::from(lo) + 1) as usize;
+    let mut by_id = vec![0u64; levels.len()];
+    for &id in indices {
+        by_id[usize::from(id)] += 1;
+    }
+    let mut counts = vec![0.0f64; span];
+    for (level, &count) in levels.iter().zip(&by_id) {
+        counts[(i64::from(level[0]) - i64::from(lo)) as usize] = count as f64;
+    }
+    let at = |i: usize| counts[i.min(span - 1)];
+    let rough: f64 = (0..span)
+        .map(|i| (at(i) - (at(i.saturating_sub(1)) + at(i + 1)) / 2.0).abs())
+        .sum();
+    rough / indices.len().max(1) as f64
+}
+
 /// Pixels in a hundred that repeat the one before them for a palette past
 /// [`GLOBAL_PALETTE_MAX_COLORS`] to be tried: flat art holds 86-94, photos
 /// and dithers of as many colors under 40.
@@ -87,6 +159,11 @@ pub(in crate::lossless) struct GlobalPalette {
     pub(super) indices: Vec<u16>,
     pub(super) nb_colors: usize,
     pub(super) num_c: usize,
+    /// A gray plane's levels in the order of their values, the histogram
+    /// only mildly jagged (`GRAY_VALUE_PALETTE_SURE_JAGGEDNESS`).
+    pub(super) tentative: bool,
+    /// A gray plane's levels in the order of their values.
+    pub(super) value_order: bool,
 }
 
 impl GlobalPalette {
@@ -95,6 +172,18 @@ impl GlobalPalette {
     /// palettes it would otherwise stand in for are still learned.
     pub(in crate::lossless) fn is_large(&self) -> bool {
         self.nb_colors > GLOBAL_PALETTE_MAX_COLORS
+    }
+
+    /// Learned in full only when its coarse learn leads the other source's
+    /// by [`TENTATIVE_PALETTE_COARSE_LEAD`].
+    pub(in crate::lossless) fn is_tentative(&self) -> bool {
+        self.tentative
+    }
+
+    /// A gray plane's levels in the order of their values: the index image
+    /// is the plane.
+    pub(in crate::lossless) fn is_value_order(&self) -> bool {
+        self.value_order
     }
 
     /// Two colors: a bi-level image.
@@ -135,6 +224,7 @@ impl GlobalPalette {
             value_tree: false,
             gain_order: false,
             group_channels: Vec::new(),
+            level_palettes: Vec::new(),
         }
     }
 }
@@ -394,6 +484,7 @@ impl<'a> PackedPalette<'a> {
             value_tree: false,
             gain_order: false,
             group_channels: Vec::new(),
+            level_palettes: Vec::new(),
         }
     }
 }
@@ -1344,8 +1435,8 @@ pub(in crate::lossless) fn build_global_palettes(
     let gray = num_color == 1;
     let num_c = num_color + usize::from(alpha.is_some());
     let npx = xsize * ysize;
-    let (colors, canonical_of_id, mut indices) = {
-        let (first_seen, indices) = {
+    let (colors, canonical_of_id, mut indices, index_image) = {
+        let (first_seen, indices, index_image) = {
             // One pass: first-seen ids per pixel, remapped to the final order below.
             let mut seen: ColorMap<i32> = ColorMap::default();
             let cap = if race.is_some_and(|race| race.large) && !gray {
@@ -1391,18 +1482,31 @@ pub(in crate::lossless) fn build_global_palettes(
             }
             // The index image must be narrower than the samples it replaces:
             // fewer indices than samples per pixel, or for one channel a
-            // palette at most half as long as the span of its values.
-            let narrower = if num_c == 1 {
+            // palette at most half as long as the span of its values. A
+            // longer one of a jagged histogram is kept in the order of its
+            // values (`GRAY_VALUE_PALETTE_MAX_LEVELS`).
+            let index_image = if num_c == 1 {
                 let (lo, hi) = first_seen.iter().fold((i32::MAX, i32::MIN), |(lo, hi), c| {
                     (lo.min(c[0]), hi.max(c[0]))
                 });
-                2 * nb_colors as i64 <= i64::from(hi) - i64::from(lo) + 1
+                if 2 * nb_colors as i64 <= i64::from(hi) - i64::from(lo) + 1 {
+                    Some(IndexImage::Narrower)
+                } else if nb_colors > GRAY_VALUE_PALETTE_MAX_LEVELS {
+                    None
+                } else {
+                    match level_jaggedness(&first_seen, &indices, lo, hi) {
+                        j if j < GRAY_VALUE_PALETTE_MIN_JAGGEDNESS => None,
+                        j if j < GRAY_VALUE_PALETTE_SURE_JAGGEDNESS => {
+                            Some(IndexImage::TentativeLevels)
+                        }
+                        j if j < GRAY_VALUE_PALETTE_RACE_JAGGEDNESS => Some(IndexImage::Levels),
+                        _ => Some(IndexImage::CombLevels),
+                    }
+                }
             } else {
-                npx + num_c * nb_colors < num_c * npx
+                (npx + num_c * nb_colors < num_c * npx).then_some(IndexImage::Narrower)
             };
-            if !narrower {
-                return None;
-            }
+            let index_image = index_image?;
             if nb_colors > GLOBAL_PALETTE_MAX_COLORS
                 && npx > LARGE_PALETTE_FREE_PIXELS
                 && repeats * 100 < LARGE_PALETTE_MIN_REPEATS * npx
@@ -1431,7 +1535,7 @@ pub(in crate::lossless) fn build_global_palettes(
                     }
                 }
             }
-            (first_seen, indices)
+            (first_seen, indices, index_image)
         };
         let nb_colors = first_seen.len();
         // Canonical order (luma) gives one index image; every other candidate
@@ -1446,14 +1550,23 @@ pub(in crate::lossless) fn build_global_palettes(
         for (index, &id) in canonical_ids.iter().enumerate() {
             canonical_of_id[id] = index as i32;
         }
-        (colors, canonical_of_id, indices)
+        (colors, canonical_of_id, indices, index_image)
     };
     for v in indices.iter_mut() {
         *v = canonical_of_id[*v as usize] as u16;
     }
     let nb_colors = colors.len();
-    let race = race.filter(|race| race.small || nb_colors > GLOBAL_PALETTE_MAX_COLORS);
-    let (orders, estimated, ramp) = {
+    let tentative = index_image == IndexImage::TentativeLevels;
+    let value_order = index_image != IndexImage::Narrower;
+    let race = race.filter(|race| {
+        (!value_order || index_image == IndexImage::CombLevels)
+            && (race.small || nb_colors > GLOBAL_PALETTE_MAX_COLORS)
+    });
+    // Without an order race a gray plane's levels keep the order of their
+    // values: the estimate left it on none of 50 gray images.
+    let (orders, estimated, ramp) = if index_image != IndexImage::Narrower && race.is_none() {
+        (vec![(0..nb_colors as i32).collect()], 0, None)
+    } else {
         let cooc = index_cooccurrence(&indices, xsize, ysize, nb_colors);
         let (mut orders, estimated) =
             palette_order_candidates(&colors, &cooc, race.is_some() && !gray);
@@ -1500,6 +1613,8 @@ pub(in crate::lossless) fn build_global_palettes(
             indices,
             nb_colors,
             num_c,
+            tentative,
+            value_order,
         }
     };
     let Some(race) = race else {

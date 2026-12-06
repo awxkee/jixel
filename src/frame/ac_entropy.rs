@@ -220,32 +220,71 @@ pub(super) fn encode_ac_sections(
     // (pass, group) = 2 + num_dc_groups + pass*num_groups + group_idx
     // (jxl-frame toc.rs:196-200): raw tokens via the shared plain code.
     let num_ac_sections = pending.len() * num_passes;
-    ctx.thread_pool
-        .steal_map(scratch, num_ac_sections, |task, _scratch| {
-            let i = task / num_passes;
+    // rANS sections go two groups (of one pass) per task, so their serial
+    // coder chains interleave. Results return in the one-task-per-section
+    // order: task = group * num_passes + pass.
+    let num_pairs = num_groups.div_ceil(2);
+    let paired = ctx
+        .thread_pool
+        .steal_map(scratch, num_pairs * num_passes, |task, _scratch| {
+            let pair = task / num_passes;
             let pass = task % num_passes;
-            let pg = &pending[i];
-            let pass_tokens = pg.tokens[pass].as_slice();
-            let mut w = BitWriter::new();
-            let section_idx = 2 + num_dc_groups + pass * num_groups + pg.group_idx;
             let code_ref = codes[pass].as_ref();
+            let groups = (2 * pair..(2 * pair + 2).min(num_groups)).collect::<Vec<_>>();
+            let mut writers: Vec<BitWriter> = groups.iter().map(|_| BitWriter::new()).collect();
             if code_ref.use_prefix_code {
-                pass_tokens
-                    .iter()
-                    .for_each(|t| write_token(t, &code_ref, &mut w));
+                for (&i, w) in groups.iter().zip(writers.iter_mut()) {
+                    pending[i].tokens[pass]
+                        .as_slice()
+                        .iter()
+                        .for_each(|t| write_token(t, &code_ref, w));
+                }
             } else {
-                // rANS: the whole group's tokens are encoded as one LIFO unit.
-                crate::entropy::write_ans_tokens(
-                    pass_tokens,
-                    code_ref.context_map,
-                    code_ref.ans_symbols,
-                    code_ref.ans_reverse_maps,
-                    code_ref.hybrid_uint_configs,
-                    &mut w,
-                );
+                // rANS: each group's tokens are encoded as one LIFO unit.
+                let code = crate::entropy::AnsWriteCode {
+                    context_map: code_ref.context_map,
+                    symbol_info: code_ref.ans_symbols,
+                    reverse_maps: code_ref.ans_reverse_maps,
+                    hybrid_uint_configs: code_ref.hybrid_uint_configs,
+                };
+                match writers.as_mut_slice() {
+                    [a, b] => crate::entropy::write_ans_tokens_pair(
+                        [
+                            pending[groups[0]].tokens[pass].as_slice(),
+                            pending[groups[1]].tokens[pass].as_slice(),
+                        ],
+                        &code,
+                        [a, b],
+                    ),
+                    [a] => crate::entropy::write_ans_tokens(
+                        pending[groups[0]].tokens[pass].as_slice(),
+                        code.context_map,
+                        code.symbol_info,
+                        code.reverse_maps,
+                        code.hybrid_uint_configs,
+                        a,
+                    ),
+                    _ => unreachable!(),
+                }
             }
-            (section_idx, w)
-        })
+            groups
+                .into_iter()
+                .zip(writers)
+                .map(|(i, w)| {
+                    let section_idx = 2 + num_dc_groups + pass * num_groups + pending[i].group_idx;
+                    (i * num_passes + pass, (section_idx, w))
+                })
+                .collect::<Vec<_>>()
+        });
+    let mut sections: Vec<Option<(usize, BitWriter)>> =
+        (0..num_ac_sections).map(|_| None).collect();
+    for (task, section) in paired.into_iter().flatten() {
+        sections[task] = Some(section);
+    }
+    sections
+        .into_iter()
+        .map(|s| s.expect("every AC section written"))
+        .collect()
 }
 
 /// One coefficient-scan arm of ExtraSlow's final race.
