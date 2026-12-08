@@ -219,6 +219,11 @@ pub(crate) struct LearnedCandidate {
     /// The context of the constant channel's leaf, once `with_constant_channel`
     /// wrapped the tree (always 0: the leaf is the root's first child).
     pub(crate) constant_ctx: Option<u32>,
+    /// The deeper tree that failed its gate and left the source to this
+    /// one (`MA_RACE_MIN_SAVINGS`). The RGB and global-palette frames are
+    /// written under both and the smaller is kept; every estimate and
+    /// decision stays this tree's.
+    pub(crate) raced: Option<Box<LearnedCandidate>>,
 }
 
 impl LearnedCandidate {
@@ -280,6 +285,7 @@ impl LearnedCandidate {
             flat_real: self.flat_real,
             estimated_savings: self.estimated_savings,
             constant_ctx: Some(0),
+            raced: None,
         }
     }
 
