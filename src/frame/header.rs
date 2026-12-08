@@ -384,6 +384,11 @@ pub(super) fn write_block_ctx_map(
     scratch: &mut CoderScratch,
     w: &mut BitWriter,
 ) {
+    // The baseline plan is the format's default map: one bit.
+    if *plan == crate::ac_context::AcCtxPlan::baseline() {
+        w.write(1, 1);
+        return;
+    }
     w.write(1, 0); // non-default BlockCtxMap
     w.write(4, 0); // dc thresholds, channel 0
     w.write(4, 0); // dc thresholds, channel 1

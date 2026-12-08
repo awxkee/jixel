@@ -490,11 +490,17 @@ static WP_FIXED_DC_CUTOFFS: [i32; 33] = [
 /// `8 * (14 - ceil(log2(samples)))` cutoffs, so small images do not pay for a
 /// 34-leaf tree their few samples cannot use. `None` at full size, where the
 /// static tree is that same tree.
-pub(crate) fn fixed_wp_dc_tree(num_dc_groups: usize, dc_samples: usize) -> Option<LearnedDcTree> {
-    let log_px = dc_samples.max(1).next_power_of_two().trailing_zeros() as usize;
-    if log_px >= 14 {
-        return None;
-    }
+///
+/// `used_meta` marks the static metadata contexts that carry tokens; the
+/// leaves of the others are dropped, each split with one live side becoming
+/// that side. A JPEG transcode's metadata is constant, so about half of the
+/// metadata side goes.
+pub(crate) fn fixed_wp_dc_tree(
+    num_dc_groups: usize,
+    dc_samples: usize,
+    used_meta: &[bool; NUM_META_CONTEXTS],
+) -> Option<LearnedDcTree> {
+    let log_px = small_dc_tree_log(dc_samples)?;
     let min_gap = 8 * (14 - log_px);
     fn build(begin: usize, end: usize, min_gap: usize) -> Node {
         if begin + min_gap >= end {
@@ -515,7 +521,35 @@ pub(crate) fn fixed_wp_dc_tree(num_dc_groups: usize, dc_samples: usize) -> Optio
         }
     }
     let dc_root = build(0, WP_FIXED_DC_CUTOFFS.len(), min_gap);
-    let (meta_side, _) = static_sides();
+    fn prune(node: Node, used: &[bool; NUM_META_CONTEXTS]) -> Option<Node> {
+        match node {
+            Node::Leaf {
+                tag: LeafTag::Static(id),
+                ..
+            } => used
+                .get(id as usize)
+                .copied()
+                .unwrap_or(true)
+                .then_some(node),
+            Node::Leaf { .. } => Some(node),
+            Node::Split {
+                prop,
+                splitval,
+                gt,
+                le,
+            } => match (prune(*gt, used), prune(*le, used)) {
+                (Some(gt), Some(le)) => Some(Node::Split {
+                    prop,
+                    splitval,
+                    gt: Box::new(gt),
+                    le: Box::new(le),
+                }),
+                (side, None) | (None, side) => side,
+            },
+        }
+    }
+    let (static_meta, _) = static_sides();
+    let meta_side = prune(static_meta.clone(), used_meta).unwrap_or(static_meta);
     let root = Node::Split {
         prop: 1,
         splitval: 1 + num_dc_groups as i32,
@@ -523,6 +557,12 @@ pub(crate) fn fixed_wp_dc_tree(num_dc_groups: usize, dc_samples: usize) -> Optio
         le: Box::new(dc_root),
     };
     Some(learned_from_root(root))
+}
+
+/// `ceil(log2(dc_samples))` where `fixed_wp_dc_tree` prunes the static tree.
+pub(crate) fn small_dc_tree_log(dc_samples: usize) -> Option<usize> {
+    let log_px = dc_samples.max(1).next_power_of_two().trailing_zeros() as usize;
+    (log_px < 14).then_some(log_px)
 }
 
 /// Learn a per-image tree from both predictor arms of the DC tokens.
@@ -684,7 +724,8 @@ fn meta_context_lookup(meta_root: &Node, leaves: &[(LeafTag, u16)]) -> Vec<u16> 
                         }
                     }
                 }
-                None => static_ctx[sc].expect("unrefined static context must exist"),
+                // A pruned tree has no leaf for a context without tokens.
+                None => static_ctx[sc].unwrap_or(0),
             };
             meta_context[(sc << 10) | bin] = ctx;
         }

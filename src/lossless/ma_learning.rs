@@ -328,10 +328,38 @@ fn learn_ma_coarse(
                 index_first_depth,
             )
         };
-        let params = with_value_tree(with_ma_prune(best_first(), stride as f64), value_tree);
+        let mut params = with_value_tree(with_ma_prune(best_first(), stride as f64), value_tree);
         let pruned = params.prune_leaf_bits > 0.0;
+        // A source sampled in full here has no final learn and takes that
+        // learn's split cost. Its tree goes to the frame race without the
+        // gate, whose overhead model is for trees of large frames: a 32 px
+        // photo's 9 contexts were priced at 2400 bits and cost 460, which
+        // left the frame to a fixed tree 4 % larger.
+        let whole = !pruned && stride == 1;
+        if whole {
+            params.split_cost_bits = MA_FINAL_SPLIT_COST_BITS;
+        }
         let leaf_price = ma_leaf_price(&params, stride as f64);
         let tree = learn_ma_tree(&samples, params, pool, scratch);
+        if whole {
+            if tree.est_bits.partial_cmp(&tree.flat_bits) != Some(std::cmp::Ordering::Less) {
+                return None;
+            }
+            let mut candidate = finish_ma_candidate(tree, 1.0, leaf_price);
+            if leaf_offsets {
+                candidate.set_leaf_offsets(&samples, 4);
+            }
+            return Some(CoarseLearn {
+                samples,
+                stride,
+                max_candidates,
+                leaf_offsets,
+                value_tree,
+                index_first_depth,
+                candidate,
+                deepen: false,
+            });
+        }
         let candidate = match gate_ma_tree(
             tree,
             stride as f64,

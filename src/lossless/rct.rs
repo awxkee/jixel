@@ -93,7 +93,7 @@ fn write_rct_type(rct_type: u32, w: &mut BitWriter) {
 
 /// One RCT transform entry operating on the three channels from `begin_c`
 /// (the color channels follow any palette meta-channels).
-pub(super) fn write_rct_transform(begin_c: u32, rct_type: u32, w: &mut BitWriter) {
+pub(crate) fn write_rct_transform(begin_c: u32, rct_type: u32, w: &mut BitWriter) {
     debug_assert!(begin_c < 8);
     w.write(2, 0b00); // id = RCT (Bits(2))
     w.write(2, 0b00); // begin_channel selector 0

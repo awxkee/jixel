@@ -29,6 +29,7 @@
 
 use crate::ac_strategy::{
     Chosen32Cost, FineMosaicScratch, LayoutDpScratch, LeafChoice, Recon64Scratch, SavedChild,
+    ScoreStrips,
 };
 use crate::adaptive_quant::AqMapScratch;
 use crate::dc_group_data::AcStrategyImage;
@@ -215,7 +216,9 @@ pub(crate) struct MergeUpgrade {
 pub(crate) struct AcStrategyBandScratch {
     pub(crate) fine_mosaic: LazyScratch<FineMosaicScratch>,
     pub(crate) strategy: AcStrategyImage,
-    pub(crate) benefit: f32,
+    /// RD gains of the sub-8x8 leaves the merge search committed in this
+    /// band, in raster order.
+    pub(crate) sub8_gains: Vec<f32>,
     pub(crate) chosen32: Vec<Chosen32Cost>,
     pub(crate) saved_children: Vec<SavedChild>,
     pub(crate) rerank_downgrades: Vec<RerankDowngrade>,
@@ -241,7 +244,7 @@ impl Default for AcStrategyBandScratch {
         Self {
             fine_mosaic: LazyScratch::default(),
             strategy: AcStrategyImage::new(0, 0),
-            benefit: 0.0,
+            sub8_gains: Vec::new(),
             chosen32: Vec::new(),
             saved_children: Vec::new(),
             rerank_downgrades: Vec::new(),
@@ -267,11 +270,11 @@ impl AcStrategyBandScratch {
         } else {
             self.strategy = AcStrategyImage::new(xsize, ysize);
         }
-        self.benefit = 0.0;
+        self.sub8_gains.clear();
     }
 
     fn clear(&mut self) {
-        self.benefit = 0.0;
+        self.sub8_gains.clear();
         self.chosen32.clear();
         self.saved_children.clear();
         self.rerank_downgrades.clear();
@@ -319,6 +322,9 @@ pub(crate) struct AcStrategyPipelineScratch {
     /// Source leaves across all selection bands, including those hidden by
     /// a 64-family merge spanning a band boundary.
     pub(crate) rerank_leaves: Vec<u8>,
+    /// Layout re-tiling scores kept across its tile grids, by block row
+    /// rather than by band.
+    pub(crate) layout_scores: ScoreStrips,
 }
 
 impl AcStrategyPipelineScratch {
