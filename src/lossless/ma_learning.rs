@@ -209,6 +209,7 @@ pub(super) fn finish_ma_candidate(
         flat_real,
         estimated_savings,
         constant_ctx: None,
+        raced: None,
     }
 }
 
@@ -429,8 +430,13 @@ fn learn_ma_coarse(
     })
 }
 
+/// Share of the flat estimate a deep tree must save, before its header, to
+/// be raced on coded size when the header model fails it.
+const MA_RACE_MIN_SAVINGS: f64 = 0.05;
+
 /// Second stage: re-score the coarse tree on the full probe and keep growing
-/// it, falling back to the coarse tree when the deep one fails its gate.
+/// it, falling back to the coarse tree when the deep one fails its gate (and
+/// carrying the deep one along when it is worth racing).
 pub(super) fn finish_ma_learn(
     speed: crate::Speed,
     coarse: CoarseLearn,
@@ -486,13 +492,21 @@ pub(super) fn finish_ma_learn(
         pool,
         scratch,
     );
-    gate_ma_tree(
-        deep_tree,
-        coarse.stride as f64,
-        coarse.leaf_offsets.then_some(&samples),
-        leaf_price,
-    )
-    .unwrap_or(coarse.candidate)
+    let mut deep = finish_ma_candidate(deep_tree, coarse.stride as f64, leaf_price);
+    let gated = deep.est_real < deep.flat_real;
+    if !gated && deep.tree.est_bits >= deep.tree.flat_bits * (1.0 - MA_RACE_MIN_SAVINGS) {
+        return coarse.candidate;
+    }
+    if coarse.leaf_offsets {
+        deep.set_leaf_offsets(&samples, 4);
+    }
+    if gated {
+        return deep;
+    }
+    LearnedCandidate {
+        raced: Some(Box::new(deep)),
+        ..coarse.candidate
+    }
 }
 
 /// Presets are ranked only when the weighted predictor matters to the

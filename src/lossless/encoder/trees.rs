@@ -1070,24 +1070,32 @@ impl Tournament {
         self.rgb_final = cand.est_real;
         self.best_source_coarse = coarse;
 
-        let mut candidate = BitWriter::new();
-        let estimated_savings = write_learned_tree_frame(
-            frame.settings.speed,
-            &source,
-            frame.alpha.is_some(),
-            frame.kind,
-            frame.xsize,
-            frame.ysize,
-            layout,
-            frame.min_symbol,
-            pool,
-            scratch,
-            sources.wp_params,
-            sources.final_wp(frame, false),
-            &cand,
-            frame.tree_search,
-            &mut candidate,
-        );
+        let mut write = |cand: &LearnedCandidate, scratch: &mut CoderScratch| {
+            let mut candidate = BitWriter::new();
+            let estimated_savings = write_learned_tree_frame(
+                frame.settings.speed,
+                &source,
+                frame.alpha.is_some(),
+                frame.kind,
+                frame.xsize,
+                frame.ysize,
+                layout,
+                frame.min_symbol,
+                pool,
+                scratch,
+                sources.wp_params,
+                sources.final_wp(frame, false),
+                cand,
+                frame.tree_search,
+                &mut candidate,
+            );
+            best.offer(candidate);
+            estimated_savings
+        };
+        let estimated_savings = write(&cand, scratch);
+        if let Some(raced) = &cand.raced {
+            write(raced, scratch);
+        }
         self.decisive = learned_tree_is_decisive(estimated_savings);
         self.skip_alternatives = estimated_savings >= MA_ALTERNATIVES_MIN_SAVINGS;
         // A small frame's tree that skipped its gate ends nothing.
@@ -1095,7 +1103,6 @@ impl Tournament {
             self.decisive = false;
             self.skip_alternatives = false;
         }
-        best.offer(candidate);
     }
 
     /// 5d: the global palette's index image, with its own learned tree, WP
@@ -1455,29 +1462,36 @@ impl Tournament {
         if !sources.keep_both && cand.est_real > self.rgb_final * PALETTE_FINAL_MARGIN {
             return;
         }
-        let mut candidate = BitWriter::new();
-        let estimated_savings = write_learned_tree_frame(
-            frame.settings.speed,
-            source,
-            frame.alpha.is_some(),
-            frame.kind,
-            frame.xsize,
-            frame.ysize,
-            layout,
-            frame.min_symbol,
-            pool,
-            scratch,
-            sources.palette_wp,
-            sources.final_wp(frame, true),
-            cand,
-            frame.tree_search,
-            &mut candidate,
-        );
+        let mut write = |cand: &LearnedCandidate, scratch: &mut CoderScratch| {
+            let mut candidate = BitWriter::new();
+            let estimated_savings = write_learned_tree_frame(
+                frame.settings.speed,
+                source,
+                frame.alpha.is_some(),
+                frame.kind,
+                frame.xsize,
+                frame.ysize,
+                layout,
+                frame.min_symbol,
+                pool,
+                scratch,
+                sources.palette_wp,
+                sources.final_wp(frame, true),
+                cand,
+                frame.tree_search,
+                &mut candidate,
+            );
+            best.offer(candidate);
+            estimated_savings
+        };
+        let estimated_savings = write(cand, scratch);
+        if let Some(raced) = &cand.raced {
+            write(raced, scratch);
+        }
         if learned_tree_is_decisive(estimated_savings) {
             self.decisive = true;
             color.release_planes();
         }
-        best.offer(candidate);
     }
 
     /// 5e: per-group palettes. Screen content is a mosaic of low-color
