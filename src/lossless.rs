@@ -81,7 +81,7 @@ mod tokens;
 mod tree;
 mod xyb;
 
-pub(crate) use rct::{rct_from_ycocg_pixel, selected_rct_row_fn};
+pub(crate) use rct::{rct_from_ycocg_pixel, selected_rct_row_fn, write_rct_transform};
 #[cfg(any(
     all(target_arch = "x86_64", feature = "avx"),
     all(any(target_arch = "x86", target_arch = "x86_64"), feature = "sse"),

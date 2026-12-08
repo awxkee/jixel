@@ -1223,13 +1223,57 @@ impl Default for CachedCost {
     }
 }
 
+/// Block rows per table of `ScoreStrips`: every tile of every grid covers
+/// whole tables.
+const STRIP_ROWS: usize = TILE / 2;
+const _: () = {
+    let mut i = 0;
+    while i < CROSSING_GRIDS.len() {
+        assert!(CROSSING_GRIDS[i].1.is_multiple_of(STRIP_ROWS));
+        i += 1;
+    }
+};
+
+/// Scores by absolute block position and strategy, kept across the tile
+/// grids of one re-tiling so a shifted grid rescores only the pieces the
+/// aligned grid could not place.
+///
+/// A kept score is not a pure memo: a piece scored in full stays available
+/// to a later grid whose bound would have given it up. The layout therefore
+/// depends on which scores a tile can see, and these must not follow the
+/// selection bands, whose rows change with the thread count. One table per
+/// `STRIP_ROWS` block rows of the DC group serves every band: a tile owns
+/// the tables of its rows on any grid, so a table is only ever touched by
+/// the one band searching that tile row, and its lock is never contended.
+#[derive(Default)]
+pub(crate) struct ScoreStrips(Vec<std::sync::Mutex<OpenTable<CachedCost>>>);
+
+impl ScoreStrips {
+    /// Forgets every score and covers `rows` block rows.
+    fn restart(&mut self, rows: usize) {
+        // One table past the last row keeps `slots` unconditional.
+        let tables = rows.div_ceil(STRIP_ROWS) + 1;
+        if self.0.len() < tables {
+            self.0.resize_with(tables, Default::default);
+        }
+        for table in &mut self.0 {
+            table.get_mut().expect("score strip").clear();
+        }
+    }
+
+    fn slots(&self, by: usize) -> &[std::sync::Mutex<OpenTable<CachedCost>>] {
+        &self.0[by / STRIP_ROWS..by / STRIP_ROWS + 2]
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LayoutDpScratch {
     reconstruction: Vec<CachedCost>,
-    /// Scores by absolute block position and strategy, kept across the
-    /// tile grids of one re-tiling so a shifted grid rescores only the
-    /// pieces the aligned grid could not place.
-    global: Option<OpenTable<CachedCost>>,
+    /// The tile's rows of the re-tiling's kept scores (see `ScoreStrips`),
+    /// checked out for the duration of its search.
+    strips: [OpenTable<CachedCost>; 2],
+    /// Block row of `strips[0]`, or `None` while no scores are kept.
+    strip_row: Option<usize>,
     candidates: Vec<Candidate>,
     planner: PlannerScratch,
     current: Vec<Piece>,
@@ -1241,20 +1285,31 @@ pub(crate) struct LayoutDpScratch {
     proposals: Vec<crate::dc_group_data::DpRegion>,
 }
 impl LayoutDpScratch {
-    fn start_grid(&mut self, grid: Grid) -> (bool, (usize, usize)) {
-        match grid {
-            Grid::Aligned { keep_scores } => {
-                // Aligned tiles have disjoint anchors. Only a later shifted
-                // grid can use scores outside the tile-local cache.
-                if keep_scores {
-                    self.global.get_or_insert_with(OpenTable::default).clear();
-                } else {
-                    self.global = None;
-                }
-                (false, (0, 0))
+    /// Takes the kept scores of the tile rows `by..by + STRIP_ROWS * 2`.
+    fn check_out(&mut self, kept: Option<&ScoreStrips>, by: usize) {
+        debug_assert!(by.is_multiple_of(STRIP_ROWS));
+        self.strip_row = kept.map(|_| by);
+        if let Some(kept) = kept {
+            for (table, slot) in self.strips.iter_mut().zip(kept.slots(by)) {
+                std::mem::swap(table, &mut slot.lock().expect("score strip"));
             }
-            Grid::Shifted(offset) => (true, offset),
         }
+    }
+
+    /// Returns what `check_out` took, with the tile's new scores.
+    fn check_in(&mut self, kept: Option<&ScoreStrips>) {
+        if let (Some(kept), Some(by)) = (kept, self.strip_row.take()) {
+            for (table, slot) in self.strips.iter_mut().zip(kept.slots(by)) {
+                std::mem::swap(table, &mut slot.lock().expect("score strip"));
+            }
+        }
+    }
+
+    /// The kept scores of block row `y` of the tile being searched.
+    #[inline]
+    fn kept(&mut self, y: usize) -> Option<&mut OpenTable<CachedCost>> {
+        let first = self.strip_row?;
+        Some(&mut self.strips[(y - first) / STRIP_ROWS])
     }
 
     fn reset(&mut self) {
@@ -1297,11 +1352,7 @@ impl Scores<'_, '_> {
             let params = self.rerank.params;
             let (x, y) = (self.bx + p.x as usize, self.by + p.y as usize);
             let global_key = ((y * 256 + x) << 5 | p.strategy as usize) as u32;
-            if let Some(hit) = cache
-                .global
-                .as_ref()
-                .and_then(|table| table.get(global_key))
-            {
+            if let Some(hit) = cache.kept(y).and_then(|table| table.get(global_key)) {
                 // A given-up piece keeps its exceeded bound as `base`: a limit
                 // under that bound would give it up again.
                 if hit.cost.is_finite() || hit.base > limit {
@@ -1352,8 +1403,8 @@ impl Scores<'_, '_> {
                     fine_admit_charge(coder.rate_prices.is_some(), params.distance, score.rate);
                 score.cost = fmla(lambda, bits, score.cost);
             }
-            if let Some(table) = &mut cache.global
-                && !score.cost.is_nan()
+            if !score.cost.is_nan()
+                && let Some(table) = cache.kept(y)
             {
                 // Finite scores do not depend on the limit; a given-up one
                 // keeps its bound for later, possibly lower, limits.
@@ -1750,11 +1801,7 @@ impl CoefficientScores<'_, '_> {
             let params = self.selection.params;
             let (x, y) = (self.bx + p.x as usize, self.by + p.y as usize);
             let global_key = ((y * 256 + x) << 5 | p.strategy as usize) as u32;
-            if let Some(hit) = cache
-                .global
-                .as_ref()
-                .and_then(|table| table.get(global_key))
-            {
+            if let Some(hit) = cache.kept(y).and_then(|table| table.get(global_key)) {
                 cache.reconstruction[key] = hit;
                 return hit.cost;
             }
@@ -1797,8 +1844,8 @@ impl CoefficientScores<'_, '_> {
                 cost,
                 ..CachedCost::default()
             };
-            if let Some(table) = &mut cache.global
-                && cost.is_finite()
+            if cost.is_finite()
+                && let Some(table) = cache.kept(y)
             {
                 table.insert(global_key, score);
             }
@@ -2206,11 +2253,12 @@ fn find(
     output: &mut AcStrategyBandScratch,
     rollbacks: &[(usize, usize, usize, usize)],
     grid: Grid,
+    kept: Option<&ScoreStrips>,
 ) {
     output.merge_upgrades.clear();
     output.dp_regions.clear();
     let mut cache = std::mem::take(&mut output.layout_dp);
-    let (crossing, (ox, oy)) = cache.start_grid(grid);
+    let (crossing, (ox, oy)) = grid.origin();
     let first_y = oy + band.0.saturating_sub(oy).div_ceil(TILE) * TILE;
     for by in (first_y..band.1.min(map.ysize())).step_by(TILE) {
         for bx in (ox..map.xsize()).step_by(TILE) {
@@ -2223,6 +2271,7 @@ fn find(
             {
                 continue;
             }
+            cache.check_out(kept, by);
             search_tile(
                 &Scores { rerank, bx, by },
                 coder,
@@ -2233,6 +2282,7 @@ fn find(
                 crossing,
                 &mut output.merge_upgrades,
             );
+            cache.check_in(kept);
             output.dp_regions.append(&mut cache.proposals);
         }
     }
@@ -2268,6 +2318,7 @@ pub(super) fn retile(
     bands: &mut [AcStrategyBandScratch],
     current_costs: &mut [f32],
     install: bool,
+    kept: &mut ScoreStrips,
 ) {
     let rollbacks: Vec<_> = bands
         .iter()
@@ -2275,6 +2326,12 @@ pub(super) fn retile(
         .map(|r| (r.bx, r.by, r.cov_x, r.cov_y))
         .collect();
     let offsets = crossing_grids(rerank.params.ctx.speed.effort());
+    // Aligned tiles have disjoint anchors. Only a later shifted grid can use
+    // scores outside the tile-local cache.
+    let kept = (install && !offsets.is_empty()).then(|| {
+        kept.restart(map.ysize());
+        &*kept
+    });
     let read: &AcStrategyImage = map;
     rerank
         .params
@@ -2289,9 +2346,8 @@ pub(super) fn retile(
                 rerank.bands[i],
                 out,
                 &rollbacks,
-                Grid::Aligned {
-                    keep_scores: install && !offsets.is_empty(),
-                },
+                Grid::Aligned,
+                kept,
             );
         });
     if install {
@@ -2319,6 +2375,7 @@ pub(super) fn retile(
                             out,
                             &rollbacks,
                             Grid::Shifted(offset),
+                            kept,
                         );
                     },
                 );
@@ -2331,10 +2388,20 @@ pub(super) fn retile(
 #[derive(Clone, Copy)]
 enum Grid {
     /// The 64px CfL tiles; pieces stay inside their tile.
-    Aligned { keep_scores: bool },
+    Aligned,
     /// A grid shifted by this many blocks, whose pieces may cross the CfL
     /// tiles (the decoder takes the tile of a piece's first block).
     Shifted((usize, usize)),
+}
+
+impl Grid {
+    /// Whether pieces may cross the CfL tiles, and the grid's first tile.
+    fn origin(self) -> (bool, (usize, usize)) {
+        match self {
+            Self::Aligned => (false, (0, 0)),
+            Self::Shifted(offset) => (true, offset),
+        }
+    }
 }
 
 fn find_coefficient(
@@ -2344,10 +2411,11 @@ fn find_coefficient(
     band: (usize, usize),
     output: &mut AcStrategyBandScratch,
     grid: Grid,
+    kept: Option<&ScoreStrips>,
 ) {
     output.merge_upgrades.clear();
     let mut cache = std::mem::take(&mut output.layout_dp);
-    let (crossing, (ox, oy)) = cache.start_grid(grid);
+    let (crossing, (ox, oy)) = grid.origin();
     let first_y = oy + band.0.saturating_sub(oy).div_ceil(TILE) * TILE;
     for by in (first_y..band.1.min(map.ysize())).step_by(TILE) {
         for bx in (ox..map.xsize()).step_by(TILE) {
@@ -2355,6 +2423,7 @@ fn find_coefficient(
             if w * h < 2 || (!crossing && !footprint_is_self_contained(map, bx, by, w, h)) {
                 continue;
             }
+            cache.check_out(kept, by);
             search_tile_coefficient(
                 &CoefficientScores {
                     selection,
@@ -2370,6 +2439,7 @@ fn find_coefficient(
                 crossing,
                 &mut output.merge_upgrades,
             );
+            cache.check_in(kept);
         }
     }
     output.layout_dp = cache;
@@ -2386,8 +2456,13 @@ pub(super) fn retile_coefficient(
     band_scratch: &mut [AcStrategyBandScratch],
     num_threads: usize,
     current_costs: &mut [f32],
+    kept: &mut ScoreStrips,
 ) {
     let offsets = crossing_grids(selection.params.ctx.speed.effort());
+    let kept = (!offsets.is_empty()).then(|| {
+        kept.restart(map.ysize());
+        &*kept
+    });
     let read: &AcStrategyImage = map;
     selection
         .params
@@ -2401,9 +2476,8 @@ pub(super) fn retile_coefficient(
                 read,
                 bands[i],
                 out,
-                Grid::Aligned {
-                    keep_scores: !offsets.is_empty(),
-                },
+                Grid::Aligned,
+                kept,
             );
         });
     apply(map, band_scratch, current_costs);
@@ -2426,6 +2500,7 @@ pub(super) fn retile_coefficient(
                         bands[i],
                         out,
                         Grid::Shifted(offset),
+                        kept,
                     );
                 },
             );
@@ -2484,6 +2559,36 @@ mod tests {
             }
         }
         assert_eq!(pieces_mask(pieces), expected);
+    }
+    /// A shifted tile sees the scores an aligned tile kept for its rows
+    /// whichever selection band searched that tile: the bands follow the
+    /// thread count, and the layout must not.
+    #[test]
+    fn kept_scores_follow_rows_not_bands() {
+        let mut kept = ScoreStrips::default();
+        kept.restart(16);
+        let (mut upper, mut lower) = (LayoutDpScratch::default(), LayoutDpScratch::default());
+        let score = CachedCost {
+            cost: 1.0,
+            base: 2.0,
+        };
+        // The aligned tile of rows 8..16, searched by the lower band.
+        lower.check_out(Some(&kept), 8);
+        lower.kept(9).unwrap().insert(7, score);
+        lower.check_in(Some(&kept));
+        // The shifted tile of rows 4..12 belongs to the upper band.
+        upper.check_out(Some(&kept), 4);
+        assert_eq!(upper.kept(9).unwrap().get(7).map(|c| c.cost), Some(1.0));
+        assert!(upper.kept(5).unwrap().get(7).is_none());
+        upper.check_in(Some(&kept));
+        // A new re-tiling starts empty, and one without grids keeps nothing.
+        kept.restart(16);
+        upper.check_out(Some(&kept), 8);
+        assert!(upper.kept(9).unwrap().get(7).is_none());
+        upper.check_in(Some(&kept));
+        upper.check_out(None, 8);
+        assert!(upper.kept(9).is_none());
+        upper.check_in(None);
     }
     #[test]
     fn every_family_uses_the_same_eight_pixel_grid() {
@@ -3014,7 +3119,8 @@ mod protection_tests {
             &map,
             (0, 8),
             &mut output,
-            Grid::Aligned { keep_scores: false },
+            Grid::Aligned,
+            None,
         );
         for up in &output.merge_upgrades {
             assert!(COEFFICIENT_STRATEGIES.contains(&up.strategy));
@@ -3043,7 +3149,8 @@ mod protection_tests {
             &large,
             (0, 16),
             &mut output,
-            Grid::Aligned { keep_scores: false },
+            Grid::Aligned,
+            None,
         );
         assert!(output.merge_upgrades.is_empty());
         // A shifted grid keeps the cells of an incumbent crossing its tile
@@ -3057,6 +3164,7 @@ mod protection_tests {
             (0, 8),
             &mut output,
             Grid::Shifted((4, 4)),
+            None,
         );
         for up in &output.merge_upgrades {
             let w = AcStrategyImage::covered_blocks_x_of(up.strategy);
@@ -3114,7 +3222,8 @@ mod protection_tests {
             (0, 16),
             &mut output,
             &[],
-            Grid::Aligned { keep_scores: false },
+            Grid::Aligned,
+            None,
         );
         assert!(output.merge_upgrades.is_empty());
         assert!(
@@ -3129,7 +3238,8 @@ mod protection_tests {
             (0, 8),
             &mut output,
             &[(1, 1, 2, 2)],
-            Grid::Aligned { keep_scores: false },
+            Grid::Aligned,
+            None,
         );
         assert!(output.merge_upgrades.is_empty());
         assert!(
@@ -3144,7 +3254,8 @@ mod protection_tests {
             (0, 8),
             &mut output,
             &[],
-            Grid::Aligned { keep_scores: false },
+            Grid::Aligned,
+            None,
         );
         assert!(
             output.merge_upgrades.is_empty(),
@@ -3158,7 +3269,8 @@ mod protection_tests {
             (0, 8),
             &mut output,
             &[],
-            Grid::Aligned { keep_scores: false },
+            Grid::Aligned,
+            None,
         );
         assert!(
             !output.layout_dp.candidates.is_empty(),
@@ -3178,6 +3290,7 @@ mod protection_tests {
             &mut output,
             &[],
             Grid::Shifted((4, 4)),
+            None,
         );
         assert!(!output.layout_dp.candidates.is_empty());
         for up in &output.merge_upgrades {

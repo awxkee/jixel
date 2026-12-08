@@ -665,12 +665,14 @@ struct BlockCtx {
 
 impl BlockCtx {
     /// libjxl's JPEG layout: one context per luma DC bucket, chroma buckets
-    /// paired up.
+    /// paired up. `flat` is the two-context map instead: no luma split, and
+    /// the chroma planes share a context.
     fn luma_quantiles(
         jpg: &JpegData,
         dim: &Dim,
         ss: &ChannelLayout,
         qtable: &[i32; 3 * DCT_BLOCK_SIZE],
+        flat: bool,
     ) -> Self {
         let luma = ss.luma(jpg);
         let mut counts = vec![0u32; 2048];
@@ -686,7 +688,11 @@ impl BlockCtx {
         let ceil_log2 = |v: usize| v.max(1).next_power_of_two().trailing_zeros() as i32;
         // More buckets for larger and higher-quality images.
         let qsum: i32 = qtable[1..6].iter().sum();
-        let num_thresholds = (ceil_log2(total) - ceil_log2(qsum.max(1) as usize) - 7).clamp(1, 7);
+        let num_thresholds = if flat {
+            0
+        } else {
+            (ceil_log2(total) - ceil_log2(qsum.max(1) as usize) - 7).clamp(1, 7)
+        };
         let mut luma_thresholds = Vec::new();
         let mut cumsum = 0usize;
         let mut cut = total / (num_thresholds as usize + 1);
@@ -702,7 +708,7 @@ impl BlockCtx {
             match row {
                 0 => i as u8,
                 // All-zero chroma shares a single context.
-                _ if ss.gray => num_dc as u8,
+                _ if ss.gray || flat => num_dc as u8,
                 1 => (num_dc + i / 2) as u8,
                 _ => (num_dc + (num_dc - 1) / 2 + 1 + i / 2) as u8,
             }
@@ -852,16 +858,18 @@ fn write_dequant_matrices(
 
 /// Emits the 8x8x3 modular sub-image of raw quantization values, where channel
 /// `c` row `y` column `x` is `qtable[c*64 + y*8 + x]`.
+///
+/// A JPEG rarely carries three distinct tables (the chroma planes share one,
+/// a grayscale image repeats its only one), so the image is also tried under
+/// the RCT that turns the repeats into zero channels, which a leaf of their
+/// own then codes for free: about 5 bytes on a color image and 55 on a
+/// grayscale one.
 fn write_raw_quant_image(
     w: &mut BitWriter,
     qtable: &[i32; 3 * DCT_BLOCK_SIZE],
     scratch: &mut CoderScratch,
 ) {
-    crate::modular::write_group_header_local_tree(w);
-
-    let mut tokens: Vec<Token> = Vec::with_capacity(3 * DCT_BLOCK_SIZE);
-    for c in 0..3usize {
-        let plane = &qtable[c * DCT_BLOCK_SIZE..(c + 1) * DCT_BLOCK_SIZE];
+    let residuals = |plane: &[i32], context: u32, tokens: &mut Vec<Token>| {
         for y in 0..8usize {
             for x in 0..8usize {
                 let at = |xx: usize, yy: usize| plane[yy * 8 + xx];
@@ -869,24 +877,98 @@ fn write_raw_quant_image(
                 let north = if y > 0 { at(x, y - 1) } else { 0 };
                 let northwest = if x > 0 && y > 0 { at(x - 1, y - 1) } else { 0 };
                 let pred = crate::modular::gradient(west, north, northwest);
-                tokens.push(Token::new(0, pack_signed(at(x, y) - pred)));
+                tokens.push(Token::new(context, pack_signed(at(x, y) - pred)));
             }
+        }
+    };
+
+    let mut plain = BitWriter::new();
+    {
+        crate::modular::write_group_header_local_tree(&mut plain);
+        let mut tokens: Vec<Token> = Vec::with_capacity(3 * DCT_BLOCK_SIZE);
+        for plane in qtable.as_chunks::<DCT_BLOCK_SIZE>().0 {
+            residuals(plane, 0, &mut tokens);
+        }
+        let code = crate::modular::build_pixel_code(&tokens, scratch);
+        crate::modular::write_tree_and_pixel_histograms(&code, scratch, &mut plain);
+        let code_ref = code.as_ref();
+        for t in &tokens {
+            write_token(*t, &code_ref, &mut plain);
         }
     }
 
-    let code = crate::modular::build_pixel_code(&tokens, scratch);
-    crate::modular::write_tree_and_pixel_histograms(&code, scratch, w);
-    let code_ref = code.as_ref();
-    for t in &tokens {
-        write_token(*t, &code_ref, w);
+    let folded = quant_table_rct(qtable).map(|(rct_type, planes, last_coded)| {
+        let mut folded = BitWriter::new();
+        crate::modular::write_group_header_local_tree_rct(rct_type, &mut folded);
+        crate::modular::write_zero_tail_tree(last_coded as u32, scratch, &mut folded);
+        let mut tokens: Vec<Token> = Vec::with_capacity(3 * DCT_BLOCK_SIZE);
+        for (c, plane) in planes.iter().enumerate() {
+            if c <= last_coded {
+                residuals(plane, 1, &mut tokens);
+            } else {
+                tokens.extend(std::iter::repeat_n(Token::new(0, 0), DCT_BLOCK_SIZE));
+            }
+        }
+        folded.append_bits(&crate::entropy::raced_token_stream(
+            &tokens,
+            2,
+            &mut scratch.huffman_pool,
+        ));
+        folded
+    });
+    match folded {
+        Some(folded) if folded.bits_written() < plain.bits_written() => w.append_bits(&folded),
+        _ => w.append_bits(&plain),
     }
 }
+
+/// The RCT under which the most trailing channels of the quantization image
+/// are all zero: its type, the transformed planes and the last nonzero one.
+/// `None` when the three tables are pairwise distinct.
+fn quant_table_rct(
+    qtable: &[i32; 3 * DCT_BLOCK_SIZE],
+) -> Option<(u32, [[i32; DCT_BLOCK_SIZE]; 3], usize)> {
+    let planes = qtable.as_chunks::<DCT_BLOCK_SIZE>().0;
+    let mut best = None;
+    for permutation in 0..6u32 {
+        let p = permutation as usize;
+        let order = [p % 3, (p + 1 + p / 3) % 3, (p + 2 - p / 3) % 3];
+        // Types 1..=3: third -= first, second -= first, both.
+        for transform in 1..=3u32 {
+            let mut out = [planes[order[0]], planes[order[1]], planes[order[2]]];
+            for k in 0..DCT_BLOCK_SIZE {
+                if transform & 2 != 0 {
+                    out[1][k] -= out[0][k];
+                }
+                if transform & 1 != 0 {
+                    out[2][k] -= out[0][k];
+                }
+            }
+            let zero = |c: usize| out[c].iter().all(|&v| v == 0);
+            let last_coded = match (zero(1), zero(2)) {
+                (true, true) => 0,
+                (_, true) => 1,
+                _ => continue,
+            };
+            if best.is_none_or(|(_, _, last)| last_coded < last) {
+                best = Some((permutation * 7 + transform, out, last_coded));
+            }
+        }
+    }
+    best
+}
+
+/// Images up to this many blocks take the two-context block map.
+const FLAT_BLOCK_CTX_BLOCKS: usize = 2048;
 
 /// Entropy-coding effort per speed tier; the coefficients are fixed.
 #[derive(Clone, Copy)]
 struct Effort {
     /// Also code the natural coefficient order and keep the cheaper one.
     try_natural_order: bool,
+    /// ... or only where the custom order's AC streams have up to this many
+    /// tokens (about a 100 px image).
+    natural_order_tokens: usize,
     /// Race the fixed DC tree against a per-image learned tree.
     learned_dc_tree: bool,
     /// ... and against the MA-learned DC tree (full property set, every
@@ -903,6 +985,14 @@ struct Effort {
     /// Pick per-cluster HybridUint configs instead of the default.
     select_configs: bool,
     refinement: Option<AnsRefinement>,
+    /// AC streams up to this many tokens are clustered straight on the rANS
+    /// model (about a 256 px image at quality 85)...
+    small_stream_tokens: usize,
+    /// ... into at most four clusters plus one per this many tokens.
+    small_cluster_tokens: usize,
+    /// The chosen AC plan's context map is smoothed up to this many tokens
+    /// (about a 512 px image at quality 85).
+    smooth_map_tokens: usize,
 }
 
 impl Effort {
@@ -910,6 +1000,7 @@ impl Effort {
         match speed {
             Speed::UltraFast => Self {
                 try_natural_order: false,
+                natural_order_tokens: 0,
                 learned_dc_tree: false,
                 ma_dc_tree: None,
                 dc_wp_race: false,
@@ -917,9 +1008,13 @@ impl Effort {
                 optimized_ctx_map: false,
                 select_configs: false,
                 refinement: None,
+                small_stream_tokens: 1 << 14,
+                small_cluster_tokens: 8192,
+                smooth_map_tokens: 1 << 18,
             },
             Speed::Fastest => Self {
                 try_natural_order: false,
+                natural_order_tokens: 1 << 13,
                 learned_dc_tree: false,
                 ma_dc_tree: None,
                 dc_wp_race: false,
@@ -927,9 +1022,13 @@ impl Effort {
                 optimized_ctx_map: false,
                 select_configs: false,
                 refinement: Some(AnsRefinement::Fast { recluster: false }),
+                small_stream_tokens: 1 << 15,
+                small_cluster_tokens: 8192,
+                smooth_map_tokens: 1 << 18,
             },
             Speed::Fast => Self {
                 try_natural_order: false,
+                natural_order_tokens: 1 << 13,
                 learned_dc_tree: false,
                 ma_dc_tree: Some(crate::frame::MaDcBudget {
                     learn_meta: false,
@@ -940,9 +1039,13 @@ impl Effort {
                 optimized_ctx_map: false,
                 select_configs: true,
                 refinement: Some(AnsRefinement::Fast { recluster: false }),
+                small_stream_tokens: 1 << 15,
+                small_cluster_tokens: 8192,
+                smooth_map_tokens: 1 << 18,
             },
             Speed::Medium | Speed::MediumSlow => Self {
                 try_natural_order: false,
+                natural_order_tokens: 1 << 13,
                 learned_dc_tree: false,
                 ma_dc_tree: Some(crate::frame::MaDcBudget {
                     learn_meta: false,
@@ -953,9 +1056,13 @@ impl Effort {
                 optimized_ctx_map: false,
                 select_configs: true,
                 refinement: Some(AnsRefinement::Fast { recluster: true }),
+                small_stream_tokens: 1 << 15,
+                small_cluster_tokens: 4096,
+                smooth_map_tokens: 1 << 18,
             },
             Speed::Slow | Speed::ExtraSlow => Self {
                 try_natural_order: true,
+                natural_order_tokens: 0,
                 learned_dc_tree: true,
                 // A transcode's metadata streams are constant (DCT8, one
                 // QF), so the learned metadata side has nothing to win.
@@ -969,7 +1076,21 @@ impl Effort {
                 optimized_ctx_map: speed == Speed::ExtraSlow,
                 select_configs: true,
                 refinement: Some(AnsRefinement::slow_for_speed(speed)),
+                small_stream_tokens: 1 << 15,
+                small_cluster_tokens: 4096,
+                smooth_map_tokens: usize::MAX,
             },
+        }
+    }
+
+    /// The AC refinement: a small stream's clustering already is the
+    /// reclustering proposal.
+    fn ac_refinement(&self, small: bool) -> Option<AnsRefinement> {
+        match self.refinement {
+            Some(AnsRefinement::Fast { .. }) if small => {
+                Some(AnsRefinement::Fast { recluster: false })
+            }
+            other => other,
         }
     }
 }
@@ -1079,13 +1200,12 @@ fn encode_jpeg_codestream_with_pool(
                     .sum::<usize>()
             })
             .sum();
-        let small_tree = crate::dc_tree::fixed_wp_dc_tree(dim.num_dc_groups, dc_samples);
+        let small = crate::dc_tree::small_dc_tree_log(dc_samples).is_some();
 
         // Fixed-tree tokens, with properties and gradient residuals only where
         // the pruned or learned tree needs them.
         let collected = pool.steal_map(scratch, dc_datas.len(), |i, _scratch| {
-            let collect_props =
-                small_tree.is_some() || effort.learned_dc_tree || effort.ma_dc_tree.is_some();
+            let collect_props = small || effort.learned_dc_tree || effort.ma_dc_tree.is_some();
             let (mut props, mut meta_props) = (Vec::new(), Vec::new());
             let (dc, gradient) = collect_dc_tokens_with_gradient(
                 &dc_datas[i],
@@ -1146,6 +1266,13 @@ fn encode_jpeg_codestream_with_pool(
             dc_props.push(props);
             meta_props.push(metadata_props);
         }
+
+        let mut used_meta = [false; crate::dc_tree::NUM_META_CONTEXTS];
+        for token in meta_tokens.iter().flatten() {
+            used_meta[token.context as usize] = true;
+        }
+        let small_tree =
+            crate::dc_tree::fixed_wp_dc_tree(dim.num_dc_groups, dc_samples, &used_meta);
 
         // Learn from the same predictor walk as the fixed-tree incumbent. The
         // final race compares serialized sections, including padding and TOC.
@@ -1364,7 +1491,12 @@ fn encode_jpeg_codestream_with_pool(
     };
     let primary_perm = || custom_scan.is_some().then(perm_tokens);
 
-    let mut bctx = BlockCtx::luma_quantiles(jpg, dim, ss, &qtable);
+    // Every block context is another 495 coefficient contexts, which up to
+    // about 2048 blocks cost more to map than they save (−1..−3.6 %; an
+    // image whose dark and bright blocks differ much gives back up to 1 %,
+    // and racing the two maps costs more time than the 0.1 % it recovers).
+    let flat_ctx = dim.xsize_blocks * dim.ysize_blocks <= FLAT_BLOCK_CTX_BLOCKS;
+    let mut bctx = BlockCtx::luma_quantiles(jpg, dim, ss, &qtable, flat_ctx);
     let mut primary = None;
     // Below about a megapixel the optimized map never won on the test sweep.
     if effort.optimized_ctx_map && dim.xsize_blocks * dim.ysize_blocks >= 1 << 14 {
@@ -1408,15 +1540,25 @@ fn encode_jpeg_codestream_with_pool(
     }
     let primary =
         primary.unwrap_or_else(|| plan_with(&bctx, primary_scan, primary_perm(), effort, scratch));
-    let ac = if custom_scan.is_some() && effort.try_natural_order {
+    // On a few thousand tokens the custom order's permutation can cost more
+    // than the reordering saves.
+    let race_natural =
+        effort.try_natural_order || primary.num_tokens() <= effort.natural_order_tokens;
+    let (ac, ac_perm) = if custom_scan.is_some() && race_natural {
         let natural = plan_with(&bctx, &natural_scan, None, effort, scratch);
         if primary.estimated_bits() < natural.estimated_bits() {
-            primary
+            (primary, primary_perm())
         } else {
-            natural
+            (natural, None)
         }
     } else {
-        primary
+        (primary, primary_perm())
+    };
+    // Past this the map is a few hundredths of a percent of the file.
+    let ac = if ac.num_tokens() <= effort.smooth_map_tokens {
+        ac.smoothed(dim, &qtable, ac_perm, pool, scratch)
+    } else {
+        ac
     };
 
     // Sections. Each is an independent BitWriter, so the per-group ones can be
@@ -1560,6 +1702,8 @@ struct AcPlan {
     global: BitWriter,
     tokens: Vec<Vec<Token>>,
     code: crate::entropy::OwnedEntropyCode,
+    /// Clustered as a small stream.
+    small: bool,
 }
 
 impl AcPlan {
@@ -1573,13 +1717,46 @@ impl AcPlan {
         pool: &ThreadPool,
         scratch: &mut CoderScratch,
     ) -> AcPlan {
+        let refinement = effort.ac_refinement(self.small);
         finish_ac_plan(
             self.tokens,
             self.code,
+            self.small,
             dim,
             qtable,
             perm,
-            effort.refinement,
+            refinement,
+            pool,
+            scratch,
+        )
+    }
+
+    /// The chosen plan with its context map traded against the payload:
+    /// see [`crate::entropy::smooth_context_map`].
+    fn smoothed(
+        mut self,
+        dim: &Dim,
+        qtable: &[i32; 3 * DCT_BLOCK_SIZE],
+        perm: Option<Vec<Token>>,
+        pool: &ThreadPool,
+        scratch: &mut CoderScratch,
+    ) -> AcPlan {
+        if !crate::entropy::smooth_context_map(
+            &mut self.code,
+            self.tokens.iter().map(Vec::as_slice),
+            pool,
+            scratch,
+        ) {
+            return self;
+        }
+        finish_ac_plan(
+            self.tokens,
+            self.code,
+            self.small,
+            dim,
+            qtable,
+            perm,
+            None,
             pool,
             scratch,
         )
@@ -1592,6 +1769,10 @@ impl AcPlan {
                 self.tokens.iter().map(Vec::as_slice),
                 &self.code,
             )
+    }
+
+    fn num_tokens(&self) -> usize {
+        self.tokens.iter().map(Vec::len).sum()
     }
 
     fn write_groups(&self, pool: &ThreadPool, scratch: &mut CoderScratch) -> Vec<BitWriter> {
@@ -1623,20 +1804,38 @@ fn plan_ac(
     scratch: &mut CoderScratch,
 ) -> AcPlan {
     let tokens = tokenize_ac(jpg, dim, ss, bctx, cfl, scan, pool, scratch);
-    let code = crate::entropy::optimize_entropy_code_jpeg_ac_streams(
-        tokens.iter().map(Vec::as_slice),
-        bctx.num_ac_contexts(),
-        &mut scratch.huffman_pool,
-        effort.select_configs,
-        Some(pool),
-    );
+    // A short stream cannot pay for the dozen tables the prefix-cost
+    // clustering keeps: cluster it on the rANS model, table headers priced.
+    let num_tokens = tokens.iter().map(Vec::len).sum::<usize>();
+    let small = num_tokens <= effort.small_stream_tokens;
+    let code = small
+        .then(|| {
+            crate::entropy::optimize_entropy_code_small_streams(
+                tokens.iter().map(Vec::as_slice),
+                bctx.num_ac_contexts(),
+                4 + num_tokens / effort.small_cluster_tokens,
+                pool,
+                scratch,
+            )
+        })
+        .flatten()
+        .unwrap_or_else(|| {
+            crate::entropy::optimize_entropy_code_jpeg_ac_streams(
+                tokens.iter().map(Vec::as_slice),
+                bctx.num_ac_contexts(),
+                &mut scratch.huffman_pool,
+                effort.select_configs,
+                Some(pool),
+            )
+        });
     finish_ac_plan(
         tokens,
         code,
+        small,
         dim,
         qtable,
         perm,
-        effort.refinement,
+        effort.ac_refinement(small),
         pool,
         scratch,
     )
@@ -1647,6 +1846,7 @@ fn plan_ac(
 fn finish_ac_plan(
     tokens: Vec<Vec<Token>>,
     mut code: crate::entropy::OwnedEntropyCode,
+    small: bool,
     dim: &Dim,
     qtable: &[i32; 3 * DCT_BLOCK_SIZE],
     perm: Option<Vec<Token>>,
@@ -1705,6 +1905,7 @@ fn finish_ac_plan(
         global,
         tokens,
         code,
+        small,
     }
 }
 

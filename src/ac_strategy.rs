@@ -63,7 +63,7 @@ use rate_prices::RatePricesScope;
 
 pub(crate) use selection::{
     Chosen32Cost, FineMosaicScratch, LayoutDpScratch, LeafChoice, Recon64Scratch, SavedChild,
-    aggregate_quant, fill_ac_strategy,
+    ScoreStrips, aggregate_quant, fill_ac_strategy,
 };
 
 const DCT8_ONLY_MAX_DISTANCE: f32 = 0.056_713_393;

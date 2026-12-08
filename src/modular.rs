@@ -669,6 +669,43 @@ fn write_group_header_global_tree(w: &mut BitWriter) {
     w.write(2, 0); // 0 transforms
 }
 
+/// GroupHeader with a local tree and one RCT over the first three channels.
+pub(crate) fn write_group_header_local_tree_rct(rct_type: u32, w: &mut BitWriter) {
+    w.write(1, 0); // use_global_tree = false
+    w.write(1, 1); // wp_header all_default
+    w.write(2, 1); // 1 transform
+    crate::lossless::write_rct_transform(0, rct_type, w);
+}
+
+/// A two-leaf tree on the channel index: channels above `last_coded` are
+/// constant zero and take leaf 0 (the Zero predictor), the others leaf 1
+/// (Gradient).
+pub(crate) fn write_zero_tail_tree(last_coded: u32, scratch: &mut CoderScratch, w: &mut BitWriter) {
+    const PROP_CHANNEL: u32 = 0;
+    const PREDICTOR_ZERO: u32 = 0;
+    let leaf = |predictor: u32| {
+        [
+            Token::new(TREE_CTX_PROPERTY, 0),
+            Token::new(TREE_CTX_PREDICTOR, predictor),
+            Token::new(TREE_CTX_OFFSET, pack_signed(0)),
+            Token::new(TREE_CTX_MULTIPLIER_LOG, 0),
+            Token::new(TREE_CTX_MULTIPLIER_BITS, 0),
+        ]
+    };
+    let mut tree_tokens = vec![
+        Token::new(TREE_CTX_PROPERTY, PROP_CHANNEL + 1),
+        Token::new(TREE_CTX_SPLITVAL, pack_signed(last_coded as i32)),
+    ];
+    tree_tokens.extend(leaf(PREDICTOR_ZERO));
+    tree_tokens.extend(leaf(PREDICTOR_GRADIENT));
+    crate::entropy::write_raced_token_stream(
+        &tree_tokens,
+        NUM_TREE_CONTEXTS,
+        &mut scratch.huffman_pool,
+        w,
+    );
+}
+
 pub(crate) fn write_tree_and_pixel_histograms(
     pixel_code: &OwnedEntropyCode,
     scratch: &mut CoderScratch,

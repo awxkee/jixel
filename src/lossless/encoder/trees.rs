@@ -1090,6 +1090,11 @@ impl Tournament {
         );
         self.decisive = learned_tree_is_decisive(estimated_savings);
         self.skip_alternatives = estimated_savings >= MA_ALTERNATIVES_MIN_SAVINGS;
+        // A small frame's tree that skipped its gate ends nothing.
+        if cand.est_real >= cand.flat_real {
+            self.decisive = false;
+            self.skip_alternatives = false;
+        }
         best.offer(candidate);
     }
 

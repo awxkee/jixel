@@ -39,7 +39,7 @@ mod layout_dp;
 mod leaf_first;
 mod recon64;
 mod search;
-pub(crate) use layout_dp::LayoutDpScratch;
+pub(crate) use layout_dp::{LayoutDpScratch, ScoreStrips};
 pub(crate) use leaf_first::LeafChoice;
 pub(crate) use recon64::Recon64Scratch;
 use search::{
@@ -941,7 +941,7 @@ fn block_qac_2x2(quant_field: &ImageB, bx: usize, by: usize, scale: f32) -> [[f3
 }
 
 /// Run AC-strategy selection for block rows `by` in `[y_begin, y_end)` into
-/// `ac_strategy`, returning the accumulated sub-8x8 RD benefit for those rows.
+/// `ac_strategy`, recording the RD gain of each sub-8x8 leaf of those rows.
 /// `ysize`/`xsize` are the *full* group dimensions: edge tests (`four_row`,
 /// loop bounds) use the global size, exactly as the serial loop would, so a
 /// 4-aligned `[y_begin, y_end)` partition reproduces the single-threaded
@@ -1005,7 +1005,8 @@ fn select_band(
     chosen32: &mut Vec<Chosen32Cost>,
     saved: &mut Vec<SavedChild>,
     upgrades: &mut Vec<MergeUpgradeCandidate>,
-) -> f32 {
+    gains: &mut Vec<f32>,
+) {
     let params = selection.params;
     let ctx = params.ctx;
     let opsin = params.opsin;
@@ -1207,14 +1208,14 @@ fn select_band(
     // Sub-8x8 refinement for this row band. `SearchScope::Squares` stops here:
     // it commits no sub-8 strategies, so the caller's activation gate (which
     // weighs their metadata cost) sees an empty set and is a no-op.
-    let mut benefit = 0.0f32;
+    gains.clear();
     if !scope.rectangles() {
-        return benefit;
+        return;
     }
     let with_dct4 = distance <= SUB8_MAX_DISTANCE;
     let with_fine = distance <= FINE_TRANSFORM_MAX_DISTANCE;
     if !with_dct4 && distance > AFV_MAX_DISTANCE && !with_fine {
-        return benefit;
+        return;
     }
     let bias_afv = BIAS_AFV.at(distance);
     for by in y_begin..y_end {
@@ -1236,11 +1237,10 @@ fn select_band(
                 bias_afv,
             ) {
                 ac_strategy.set_first(bx, by, cand);
-                benefit += gain;
+                gains.push(gain);
             }
         }
     }
-    benefit
 }
 
 /// A sub-8 candidate that beat DCT8 on the block's own comparison.
@@ -1986,14 +1986,13 @@ fn select_transforms(
     let run_band = |scratch: &mut CoderScratch,
                     output: &mut AcStrategyBandScratch,
                     strategy: &mut AcStrategyImage,
-                    band: (usize, usize)|
-     -> f32 {
+                    band: (usize, usize)| {
         if leaf_first {
             leaf_first::select_band_leaf_first(&selection, scratch, strategy, band, output);
             output.dct8_costs.clear();
-            0.0
+            output.sub8_gains.clear();
         } else {
-            let benefit = select_band(
+            select_band(
                 &selection,
                 scratch,
                 strategy,
@@ -2001,17 +2000,17 @@ fn select_transforms(
                 &mut output.chosen32,
                 &mut output.saved_children,
                 &mut output.upgrade_candidates,
+                &mut output.sub8_gains,
             );
             output.dct8_costs.clone_from(&scratch.dct8_costs);
-            benefit
         }
     };
-    let mut benefit = if !parallel_selection {
+    if !parallel_selection {
         let band0 = &mut pipeline.band_scratch[0];
         band0.chosen32.clear();
         band0.saved_children.clear();
         band0.upgrade_candidates.clear();
-        run_band(scratch, band0, ac_strategy, (0, ysize))
+        run_band(scratch, band0, ac_strategy, (0, ysize));
     } else {
         // Each band selects into its reusable strategy image, reading the shared
         // opsin/quant field; results merge deterministically by row.
@@ -2028,17 +2027,22 @@ fn select_transforms(
                 // `output.strategy` is a field of `output`; split the borrow.
                 let mut strategy =
                     std::mem::replace(&mut output.strategy, AcStrategyImage::new(0, 0));
-                output.benefit = run_band(scratch, output, &mut strategy, (y0, y1));
+                run_band(scratch, output, &mut strategy, (y0, y1));
                 output.strategy = strategy;
             },
         );
-        let mut benefit = 0.0f32;
         for (&(y0, y1), output) in bands.iter().zip(band_scratch) {
             ac_strategy.copy_rows_from(&output.strategy, y0, y1);
-            benefit += output.benefit;
         }
-        benefit
-    };
+    }
+    // The frame's metadata gate compares this sum with a threshold, so it is
+    // one chain over the leaves in raster order: partial sums per band would
+    // round differently with every split of the rows, which follows the
+    // thread count.
+    let mut benefit = pipeline.band_scratch[..pipeline.bands.len()]
+        .iter()
+        .flat_map(|band| &band.sub8_gains)
+        .fold(0.0f32, |sum, gain| sum + gain);
     if leaf_first {
         // Sub-8 gate credit is attributed to the layout that finally survives
         // (after the 64 pass and the rerank), so assemble the per-block leaf
@@ -2207,6 +2211,7 @@ fn select_transforms(
             &mut pipeline.band_scratch[..band_count],
             num_threads,
             &mut [],
+            &mut pipeline.layout_scores,
         );
     }
 
@@ -2387,6 +2392,7 @@ fn select_transforms(
             &mut pipeline.band_scratch[..band_count],
             &mut pipeline.current_costs,
             true,
+            &mut pipeline.layout_scores,
         );
     }
 
@@ -2417,6 +2423,7 @@ fn select_transforms(
             &mut pipeline.band_scratch[..band_count],
             &mut pipeline.current_costs,
             false,
+            &mut pipeline.layout_scores,
         );
         for band in &pipeline.band_scratch[..band_count] {
             dp_regions.extend(band.dp_regions.iter().cloned());

@@ -572,7 +572,10 @@ impl<'a> CoreFrame<'a> {
             return None;
         }
         // `palette_dual`: the frame without the transform competes on size.
-        if self.effort.palette_dual {
+        // So does a frame of so few pixels that any content fits a palette:
+        // a 32 px photograph's 1024 colors coded 42 % larger than its planes.
+        let few_pixels = self.xsize * self.ysize <= 2 * super::palette::LOCAL_PALETTE_MAX_COLORS;
+        if self.effort.palette_dual || few_pixels {
             let mut normal_writer = BitWriter::new();
             let normal_decisive = encode_frame_lossless_core_impl(
                 self.ycocg,

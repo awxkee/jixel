@@ -183,6 +183,15 @@ pub(super) fn finalize_ac_entropy(
     if let Some(refinement) = ans_refinement {
         refine_ac_codes(ctx, scratch, pending, &mut ac_code_per_pass, refinement);
     }
+    // Last, with the tables settled: trade cluster purity for context-map runs.
+    for (pass, code) in ac_code_per_pass.iter_mut().enumerate() {
+        crate::entropy::smooth_context_map(
+            code,
+            pending.iter().map(|p| p.tokens[pass].as_slice()),
+            &ctx.thread_pool,
+            scratch,
+        );
+    }
 
     (ac_plan, ac_code_per_pass)
 }
