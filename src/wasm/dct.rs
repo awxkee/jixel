@@ -27,14 +27,16 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#[cfg(feature = "extraslow")]
+use crate::dct::INV_WC16;
+#[cfg(feature = "extraslow")]
+use crate::dct::RESAMPLE_SCALE_64_TO_8;
 use crate::dct::{
-    DCT64_SPLIT_COS, DCT64_SPLIT_SIN, DctInput, INV_WC4, INV_WC8, INV_WC16, INV_WC32,
-    RESAMPLE_SCALE_32_TO_4, WC4, WC8, WC16, WC32,
+    DCT64_SPLIT_COS, DCT64_SPLIT_SIN, DctInput, INV_WC4, INV_WC8, RESAMPLE_SCALE_32_TO_4, WC4, WC8,
+    WC16, WC32,
 };
 #[cfg(feature = "extraslow")]
-use crate::dct::{INV_WC64, RESAMPLE_SCALE_64_TO_8};
-#[cfg(feature = "extraslow")]
-use crate::dct128::{DCT128_SPLIT_COS, DCT128_SPLIT_SIN, INV_WC128, RESAMPLE_SCALE_128_TO_16};
+use crate::dct128::{DCT128_SPLIT_COS, DCT128_SPLIT_SIN, RESAMPLE_SCALE_128_TO_16};
 use core::arch::wasm32::*;
 use std::mem::MaybeUninit;
 
@@ -1383,6 +1385,7 @@ fn inv_dct1d_8_s(c: &mut [v128; 8]) {
 
 #[inline]
 #[target_feature(enable = "simd128")]
+#[cfg(feature = "extraslow")]
 fn inv_dct1d_16_s(c: &mut [v128; 16]) {
     let mut t = [c[0]; 16];
     for i in 0..8 {
@@ -1403,60 +1406,6 @@ fn inv_dct1d_16_s(c: &mut [v128; 16]) {
     for i in 0..8 {
         c[i] = f32x4_mul(f32x4_add(e[i], o[i]), f32x4_splat(0.5));
         c[15 - i] = f32x4_mul(f32x4_sub(e[i], o[i]), f32x4_splat(0.5));
-    }
-}
-
-#[inline]
-#[target_feature(enable = "simd128")]
-fn inv_dct1d_32_s(c: &mut [v128; 32]) {
-    let mut t = [c[0]; 32];
-    for i in 0..16 {
-        t[i] = c[2 * i];
-        t[16 + i] = c[2 * i + 1];
-    }
-    for i in (17..=30).rev() {
-        t[i] = f32x4_sub(t[i], t[i + 1]);
-    }
-    t[16] = f32x4_mul(f32x4_sub(t[16], t[17]), f32x4_splat(IS2));
-    let mut o: [v128; 16] = std::array::from_fn(|i| t[16 + i]);
-    inv_dct1d_16_s(&mut o);
-    for i in 0..16 {
-        o[i] = f32x4_mul(o[i], f32x4_splat(INV_WC32[i]));
-    }
-    let mut e: [v128; 16] = std::array::from_fn(|i| t[i]);
-    inv_dct1d_16_s(&mut e);
-    for i in 0..16 {
-        c[i] = f32x4_mul(f32x4_add(e[i], o[i]), f32x4_splat(0.5));
-        c[31 - i] = f32x4_mul(f32x4_sub(e[i], o[i]), f32x4_splat(0.5));
-    }
-}
-
-#[inline]
-#[target_feature(enable = "simd128")]
-#[cfg(feature = "extraslow")]
-fn inv_dct1d_64_s(c: &mut [v128; 64]) {
-    let mut t = [c[0]; 64];
-    for i in 0..32 {
-        t[i] = c[2 * i];
-        t[32 + i] = c[2 * i + 1];
-    }
-    for i in (33..=62).rev() {
-        t[i] = f32x4_sub(t[i], t[i + 1]);
-    }
-    t[32] = f32x4_mul(
-        f32x4_sub(t[32], t[33]),
-        f32x4_splat(std::f32::consts::FRAC_1_SQRT_2),
-    );
-    let mut odd: [v128; 32] = std::array::from_fn(|i| t[32 + i]);
-    inv_dct1d_32_s(&mut odd);
-    for i in 0..32 {
-        odd[i] = f32x4_mul(odd[i], f32x4_splat(INV_WC64[i]));
-    }
-    let mut even: [v128; 32] = std::array::from_fn(|i| t[i]);
-    inv_dct1d_32_s(&mut even);
-    for i in 0..32 {
-        c[i] = f32x4_mul(f32x4_add(even[i], odd[i]), f32x4_splat(0.5));
-        c[63 - i] = f32x4_mul(f32x4_sub(even[i], odd[i]), f32x4_splat(0.5));
     }
 }
 
@@ -1509,12 +1458,8 @@ macro_rules! inv_dct_natural_wasm {
             let mut tmp_u = $scratch;
             let tmp_ptr = tmp_u.as_mut_ptr() as *mut f32;
             for u4 in (0..$w).step_by(4) {
-                let mut c: [v128; $h] = std::array::from_fn(|v| {
-                    f32x4_mul(
-                        load_strip(coeff.row(v)[u4..].as_ptr()),
-                        f32x4_splat($n as f32),
-                    )
-                });
+                let mut c: [v128; $h] =
+                    std::array::from_fn(|v| load_strip(coeff.row(v)[u4..].as_ptr()));
                 $inv_v(&mut c);
                 for y in 0..$h {
                     unsafe { v128_store((tmp_ptr.add(y * $w + u4)).cast(), c[y]) };
@@ -1553,10 +1498,10 @@ macro_rules! inv_dct_transposed_wasm {
                         load_strip(coeff.row(u4 + 2)[v4..].as_ptr()),
                         load_strip(coeff.row(u4 + 3)[v4..].as_ptr()),
                     );
-                    c[v4] = f32x4_mul(a, f32x4_splat($n as f32));
-                    c[v4 + 1] = f32x4_mul(b, f32x4_splat($n as f32));
-                    c[v4 + 2] = f32x4_mul(cc, f32x4_splat($n as f32));
-                    c[v4 + 3] = f32x4_mul(d, f32x4_splat($n as f32));
+                    c[v4] = a;
+                    c[v4 + 1] = b;
+                    c[v4 + 2] = cc;
+                    c[v4 + 3] = d;
                 }
                 $inv_v(&mut c);
                 for y in 0..$h {
@@ -1569,29 +1514,22 @@ macro_rules! inv_dct_transposed_wasm {
     };
 }
 
-inv_dct_natural_wasm!(inv_dct8x32_wasm, 256, 8, 32, inv_dct1d_8_s, inv_dct1d_32_s);
-inv_dct_transposed_wasm!(inv_dct32x8_wasm, 256, 32, 8, inv_dct1d_32_s, inv_dct1d_8_s);
-
-#[target_feature(enable = "simd128")]
-#[cfg(feature = "extraslow")]
-fn inv_dct1d_128(c: &mut [v128; 128]) {
-    let mut even: [v128; 64] = std::array::from_fn(|i| c[2 * i]);
-    let mut odd: [v128; 64] = std::array::from_fn(|i| c[2 * i + 1]);
-    for i in (1..63).rev() {
-        odd[i] = f32x4_sub(odd[i], odd[i + 1]);
-    }
-    odd[0] = f32x4_mul(
-        f32x4_sub(odd[0], odd[1]),
-        f32x4_splat(std::f32::consts::FRAC_1_SQRT_2),
-    );
-    inv_dct1d_64_s(&mut odd);
-    inv_dct1d_64_s(&mut even);
-    for i in 0..64 {
-        let o = f32x4_mul(odd[i], f32x4_splat(INV_WC128[i]));
-        c[i] = f32x4_mul(f32x4_add(even[i], o), f32x4_splat(0.5));
-        c[127 - i] = f32x4_mul(f32x4_sub(even[i], o), f32x4_splat(0.5));
-    }
-}
+inv_dct_natural_wasm!(
+    inv_dct8x32_wasm,
+    256,
+    8,
+    32,
+    crate::idct_sr::idct8,
+    crate::idct_sr::idct32
+);
+inv_dct_transposed_wasm!(
+    inv_dct32x8_wasm,
+    256,
+    32,
+    8,
+    crate::idct_sr::idct32,
+    crate::idct_sr::idct8
+);
 
 #[cfg(feature = "extraslow")]
 inv_dct_transposed_wasm!(
@@ -1599,8 +1537,8 @@ inv_dct_transposed_wasm!(
     16384,
     128,
     128,
-    inv_dct1d_128,
-    inv_dct1d_128,
+    crate::idct_sr::idct128,
+    crate::idct_sr::idct128,
     Box::<[f32; 16384]>::new_uninit()
 );
 #[cfg(feature = "extraslow")]
@@ -1609,8 +1547,8 @@ inv_dct_transposed_wasm!(
     8192,
     128,
     64,
-    inv_dct1d_128,
-    inv_dct1d_64_s,
+    crate::idct_sr::idct128,
+    crate::idct_sr::idct64,
     Box::<[f32; 8192]>::new_uninit()
 );
 #[cfg(feature = "extraslow")]
@@ -1619,8 +1557,8 @@ inv_dct_natural_wasm!(
     8192,
     64,
     128,
-    inv_dct1d_64_s,
-    inv_dct1d_128,
+    crate::idct_sr::idct64,
+    crate::idct_sr::idct128,
     Box::<[f32; 8192]>::new_uninit()
 );
 
