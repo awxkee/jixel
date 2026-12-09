@@ -27,12 +27,14 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#[cfg(feature = "extraslow")]
+use crate::dct::INV_WC16;
 use crate::dct::{
-    DCT64_SPLIT_COS, DCT64_SPLIT_SIN, DctInput, INV_WC4, INV_WC8, INV_WC16, INV_WC32, INV_WC64,
-    RESAMPLE_SCALE_16_TO_2, RESAMPLE_SCALE_32_TO_4, RESAMPLE_SCALE_64_TO_8, WC4, WC8, WC16, WC32,
+    DCT64_SPLIT_COS, DCT64_SPLIT_SIN, DctInput, INV_WC4, INV_WC8, RESAMPLE_SCALE_16_TO_2,
+    RESAMPLE_SCALE_32_TO_4, RESAMPLE_SCALE_64_TO_8, WC4, WC8, WC16, WC32,
 };
 #[cfg(feature = "extraslow")]
-use crate::dct128::{DCT128_SPLIT_COS, DCT128_SPLIT_SIN, INV_WC128, RESAMPLE_SCALE_128_TO_16};
+use crate::dct128::{DCT128_SPLIT_COS, DCT128_SPLIT_SIN, RESAMPLE_SCALE_128_TO_16};
 use std::arch::aarch64::*;
 use std::mem::MaybeUninit;
 
@@ -727,6 +729,7 @@ fn inv_dct1d_8_s(c: &mut [float32x4_t; 8]) {
 
 #[inline]
 #[target_feature(enable = "neon")]
+#[cfg(feature = "extraslow")]
 fn inv_dct1d_16_s(c: &mut [float32x4_t; 16]) {
     let mut t = [c[0]; 16];
     for i in 0..8 {
@@ -747,56 +750,6 @@ fn inv_dct1d_16_s(c: &mut [float32x4_t; 16]) {
     for i in 0..8 {
         c[i] = vmulq_n_f32(vaddq_f32(e[i], o[i]), 0.5);
         c[15 - i] = vmulq_n_f32(vsubq_f32(e[i], o[i]), 0.5);
-    }
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
-fn inv_dct1d_32_s(c: &mut [float32x4_t; 32]) {
-    let mut t = [c[0]; 32];
-    for i in 0..16 {
-        t[i] = c[2 * i];
-        t[16 + i] = c[2 * i + 1];
-    }
-    for i in (17..=30).rev() {
-        t[i] = vsubq_f32(t[i], t[i + 1]);
-    }
-    t[16] = vmulq_n_f32(vsubq_f32(t[16], t[17]), IS2);
-    let mut o: [float32x4_t; 16] = std::array::from_fn(|i| t[16 + i]);
-    inv_dct1d_16_s(&mut o);
-    for i in 0..16 {
-        o[i] = vmulq_n_f32(o[i], INV_WC32[i]);
-    }
-    let mut e: [float32x4_t; 16] = std::array::from_fn(|i| t[i]);
-    inv_dct1d_16_s(&mut e);
-    for i in 0..16 {
-        c[i] = vmulq_n_f32(vaddq_f32(e[i], o[i]), 0.5);
-        c[31 - i] = vmulq_n_f32(vsubq_f32(e[i], o[i]), 0.5);
-    }
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
-fn inv_dct1d_64_s(c: &mut [float32x4_t; 64]) {
-    let mut t = [c[0]; 64];
-    for i in 0..32 {
-        t[i] = c[2 * i];
-        t[32 + i] = c[2 * i + 1];
-    }
-    for i in (33..=62).rev() {
-        t[i] = vsubq_f32(t[i], t[i + 1]);
-    }
-    t[32] = vmulq_n_f32(vsubq_f32(t[32], t[33]), std::f32::consts::FRAC_1_SQRT_2);
-    let mut odd: [float32x4_t; 32] = std::array::from_fn(|i| t[32 + i]);
-    inv_dct1d_32_s(&mut odd);
-    for i in 0..32 {
-        odd[i] = vmulq_n_f32(odd[i], INV_WC64[i]);
-    }
-    let mut even: [float32x4_t; 32] = std::array::from_fn(|i| t[i]);
-    inv_dct1d_32_s(&mut even);
-    for i in 0..32 {
-        c[i] = vmulq_n_f32(vaddq_f32(even[i], odd[i]), 0.5);
-        c[63 - i] = vmulq_n_f32(vsubq_f32(even[i], odd[i]), 0.5);
     }
 }
 
@@ -849,9 +802,8 @@ macro_rules! inv_dct_natural_neon {
             let mut tmp_u = $scratch;
             let tmp_ptr = tmp_u.as_mut_ptr() as *mut f32;
             for u4 in (0..$w).step_by(4) {
-                let mut c: [float32x4_t; $h] = std::array::from_fn(|v| {
-                    vmulq_n_f32(load_strip(coeff.row(v)[u4..].as_ptr()), $n as f32)
-                });
+                let mut c: [float32x4_t; $h] =
+                    std::array::from_fn(|v| load_strip(coeff.row(v)[u4..].as_ptr()));
                 $inv_v(&mut c);
                 for y in 0..$h {
                     unsafe { vst1q_f32(tmp_ptr.add(y * $w + u4), c[y]) };
@@ -890,10 +842,10 @@ macro_rules! inv_dct_transposed_neon {
                         load_strip(coeff.row(u4 + 2)[v4..].as_ptr()),
                         load_strip(coeff.row(u4 + 3)[v4..].as_ptr()),
                     );
-                    c[v4] = vmulq_n_f32(a, $n as f32);
-                    c[v4 + 1] = vmulq_n_f32(b, $n as f32);
-                    c[v4 + 2] = vmulq_n_f32(cc, $n as f32);
-                    c[v4 + 3] = vmulq_n_f32(d, $n as f32);
+                    c[v4] = a;
+                    c[v4 + 1] = b;
+                    c[v4 + 2] = cc;
+                    c[v4 + 3] = d;
                 }
                 $inv_v(&mut c);
                 for y in 0..$h {
@@ -906,67 +858,102 @@ macro_rules! inv_dct_transposed_neon {
     };
 }
 
-inv_dct_transposed_neon!(inv_dct8x8_neon, 64, 8, 8, inv_dct1d_8_s, inv_dct1d_8_s);
-inv_dct_natural_neon!(inv_dct8x32_neon, 256, 8, 32, inv_dct1d_8_s, inv_dct1d_32_s);
-inv_dct_transposed_neon!(inv_dct32x8_neon, 256, 32, 8, inv_dct1d_32_s, inv_dct1d_8_s);
+inv_dct_transposed_neon!(
+    inv_dct8x8_neon,
+    64,
+    8,
+    8,
+    crate::idct_sr::idct8,
+    crate::idct_sr::idct8
+);
+inv_dct_natural_neon!(
+    inv_dct8x32_neon,
+    256,
+    8,
+    32,
+    crate::idct_sr::idct8,
+    crate::idct_sr::idct32
+);
+inv_dct_transposed_neon!(
+    inv_dct32x8_neon,
+    256,
+    32,
+    8,
+    crate::idct_sr::idct32,
+    crate::idct_sr::idct8
+);
 
 inv_dct_transposed_neon!(
     inv_dct16x16_neon,
     256,
     16,
     16,
-    inv_dct1d_16_s,
-    inv_dct1d_16_s
+    crate::idct_sr::idct16,
+    crate::idct_sr::idct16
 );
 inv_dct_transposed_neon!(
     inv_dct32x32_neon,
     1024,
     32,
     32,
-    inv_dct1d_32_s,
-    inv_dct1d_32_s
+    crate::idct_sr::idct32,
+    crate::idct_sr::idct32
 );
-inv_dct_natural_neon!(inv_dct8x16_neon, 128, 8, 16, inv_dct1d_8_s, inv_dct1d_16_s);
-inv_dct_transposed_neon!(inv_dct16x8_neon, 128, 16, 8, inv_dct1d_16_s, inv_dct1d_8_s);
+inv_dct_natural_neon!(
+    inv_dct8x16_neon,
+    128,
+    8,
+    16,
+    crate::idct_sr::idct8,
+    crate::idct_sr::idct16
+);
+inv_dct_transposed_neon!(
+    inv_dct16x8_neon,
+    128,
+    16,
+    8,
+    crate::idct_sr::idct16,
+    crate::idct_sr::idct8
+);
 inv_dct_natural_neon!(
     inv_dct16x32_neon,
     512,
     16,
     32,
-    inv_dct1d_16_s,
-    inv_dct1d_32_s
+    crate::idct_sr::idct16,
+    crate::idct_sr::idct32
 );
 inv_dct_transposed_neon!(
     inv_dct32x16_neon,
     512,
     32,
     16,
-    inv_dct1d_32_s,
-    inv_dct1d_16_s
+    crate::idct_sr::idct32,
+    crate::idct_sr::idct16
 );
 inv_dct_transposed_neon!(
     inv_dct64x64_neon,
     4096,
     64,
     64,
-    inv_dct1d_64_s,
-    inv_dct1d_64_s
+    crate::idct_sr::idct64,
+    crate::idct_sr::idct64
 );
 inv_dct_transposed_neon!(
     inv_dct64x32_neon,
     2048,
     64,
     32,
-    inv_dct1d_64_s,
-    inv_dct1d_32_s
+    crate::idct_sr::idct64,
+    crate::idct_sr::idct32
 );
 inv_dct_natural_neon!(
     inv_dct32x64_neon,
     2048,
     32,
     64,
-    inv_dct1d_32_s,
-    inv_dct1d_64_s
+    crate::idct_sr::idct32,
+    crate::idct_sr::idct64
 );
 
 #[target_feature(enable = "neon")]
@@ -1797,32 +1784,14 @@ dct128_neon!(dct128x64_neon, 8192, 64, 128, dct1d_128, dct1d_64_natural);
 #[cfg(feature = "extraslow")]
 dct128_neon!(dct64x128_neon, 8192, 128, 64, dct1d_64_natural, dct1d_128);
 
-#[target_feature(enable = "neon")]
-#[cfg(feature = "extraslow")]
-fn inv_dct1d_128(c: &mut [float32x4_t; 128]) {
-    let mut even: [float32x4_t; 64] = std::array::from_fn(|i| c[2 * i]);
-    let mut odd: [float32x4_t; 64] = std::array::from_fn(|i| c[2 * i + 1]);
-    for i in (1..63).rev() {
-        odd[i] = vsubq_f32(odd[i], odd[i + 1]);
-    }
-    odd[0] = vmulq_n_f32(vsubq_f32(odd[0], odd[1]), std::f32::consts::FRAC_1_SQRT_2);
-    inv_dct1d_64_s(&mut odd);
-    inv_dct1d_64_s(&mut even);
-    for i in 0..64 {
-        let o = vmulq_n_f32(odd[i], INV_WC128[i]);
-        c[i] = vmulq_n_f32(vaddq_f32(even[i], o), 0.5);
-        c[127 - i] = vmulq_n_f32(vsubq_f32(even[i], o), 0.5);
-    }
-}
-
 #[cfg(feature = "extraslow")]
 inv_dct_transposed_neon!(
     inv_dct128x128_neon,
     16384,
     128,
     128,
-    inv_dct1d_128,
-    inv_dct1d_128,
+    crate::idct_sr::idct128,
+    crate::idct_sr::idct128,
     Box::<[f32; 16384]>::new_uninit()
 );
 #[cfg(feature = "extraslow")]
@@ -1831,8 +1800,8 @@ inv_dct_transposed_neon!(
     8192,
     128,
     64,
-    inv_dct1d_128,
-    inv_dct1d_64_s,
+    crate::idct_sr::idct128,
+    crate::idct_sr::idct64,
     Box::<[f32; 8192]>::new_uninit()
 );
 #[cfg(feature = "extraslow")]
@@ -1841,8 +1810,8 @@ inv_dct_natural_neon!(
     8192,
     64,
     128,
-    inv_dct1d_64_s,
-    inv_dct1d_128,
+    crate::idct_sr::idct64,
+    crate::idct_sr::idct128,
     Box::<[f32; 8192]>::new_uninit()
 );
 
