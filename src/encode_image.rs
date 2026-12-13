@@ -348,6 +348,9 @@ pub struct EncodeConfig {
     /// If true, encode losslessly via the modular encoder. `distance` is then
     /// ignored. RGB and alpha both round-trip bit-perfectly.
     pub lossless: bool,
+    /// Use a fitted region decision for supported lossless Slow RGB frames.
+    /// Defaults to true. See [`EncodeConfig::with_lossless_slow_region_policy`].
+    pub lossless_slow_region_policy: bool,
     /// Smooth color samples underneath fully transparent pixels before lossy
     /// encoding, using libjxl's neighbor fill, then flatten every fully
     /// transparent 8x8 block to its mean. Alpha and partially transparent
@@ -640,6 +643,7 @@ pub(crate) struct EncodeConfigImpl {
     /// If true, encode losslessly via the modular encoder. `distance` is then
     /// ignored. RGB and alpha both round-trip bit-perfectly.
     pub(crate) lossless: bool,
+    pub(crate) slow_region_policy: bool,
     /// A lossy request coded losslessly (bi-level or few-level content): its
     /// frames count as a lossy encode's (`LosslessSettings::lossy_layer`).
     pub(crate) lossy_fallback: bool,
@@ -693,6 +697,7 @@ impl Default for EncodeConfig {
             brotli_compression: None,
             orientation: Orientation::Normal,
             lossless: false,
+            lossless_slow_region_policy: true,
             fill_invisible: true,
             alpha_distance: None,
             function_fields: true,
@@ -756,6 +761,7 @@ impl Default for EncodeConfigImpl {
             black: false,
             bits_per_sample: BitsPerSample::Eight,
             lossless: false,
+            slow_region_policy: false,
             lossy_fallback: false,
             fill_invisible: true,
             progressive: false,
@@ -852,6 +858,11 @@ impl EncodeConfigImpl {
 
     pub(crate) fn with_lossless(mut self, lossless: bool) -> Self {
         self.lossless = lossless;
+        self
+    }
+
+    fn with_slow_region_policy(mut self, enabled: bool) -> Self {
+        self.slow_region_policy = enabled;
         self
     }
 
@@ -1081,6 +1092,18 @@ impl EncodeConfig {
     }
     pub fn with_lossless(mut self, lossless: bool) -> Self {
         self.lossless = lossless;
+        self
+    }
+
+    /// Let a fitted model select a small region split in a close race at
+    /// [`Speed::Slow`] when the whole frame has a glyph patch plan. Applies
+    /// to regular lossless RGB8 frames through [`encode_image`] with
+    /// [`DecodingSpeed::Slow`], without alpha, progressive encoding or
+    /// upsampling. Defaults to true. Pass `false` to compare both complete
+    /// encodes in close races. The encoded size can change, and the decoded
+    /// pixels remain exact.
+    pub fn with_lossless_slow_region_policy(mut self, enabled: bool) -> Self {
+        self.lossless_slow_region_policy = enabled;
         self
     }
 
@@ -1834,6 +1857,7 @@ fn encode_image_rgb(
             8,
             &EncodeConfigImpl::with_distance(config.distance)
                 .with_lossless(config.lossless)
+                .with_slow_region_policy(config.lossless_slow_region_policy && !config.upsampling)
                 .with_lossy_fallback(config.lossy_fallback)
                 .with_progressive(config.progressive)
                 .with_patches(config.patches_in(config.lossless))
@@ -5515,6 +5539,7 @@ fn encode_lossless_planes(
             upsampling,
             near_lossless: config.near_lossless > 0,
             lossy_layer: config.lossy_fallback,
+            slow_region_policy: config.slow_region_policy,
         },
         config.patches,
         config.num_threads,
@@ -6098,6 +6123,18 @@ fn write_image_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_region_policy_keeps_explicit_override_with_speed() {
+        let default = EncodeConfig::default().with_speed(Speed::Slow);
+        assert!(default.lossless_slow_region_policy);
+        let before = EncodeConfig::default()
+            .with_lossless_slow_region_policy(false)
+            .with_speed(Speed::Slow);
+        let after = default.with_lossless_slow_region_policy(false);
+        assert!(!before.lossless_slow_region_policy);
+        assert!(!after.lossless_slow_region_policy);
+    }
 
     #[test]
     fn crop_base_staging_matches_filled_rgb_linearization() {

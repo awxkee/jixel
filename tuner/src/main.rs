@@ -38,6 +38,7 @@ fn usage() -> ! {
          [--gray] (encode the input as one 8-bit gray channel)"
     );
     eprintln!("         [--alpha-distance <d>] (lossy alpha distance; 0 = lossless)");
+    eprintln!("         [--no-lossless-slow-region-policy] (compare both Slow RGB region encodes)");
     eprintln!("         [--arbiter ssimulacra2|cvvdp]");
     eprintln!("         [--progressive-dc] (code the DC as a progressive DC frame)");
     eprintln!("         [--lossy-modular off|auto|force] (modular arm instead of VarDCT)");
@@ -62,6 +63,7 @@ fn main() -> ExitCode {
     let mut gray = false;
     let mut speed = jixel::Speed::Fast;
     let mut lossless = false;
+    let mut lossless_slow_region_policy = None;
     let mut near_lossless: u16 = 0;
     let mut splines = false;
     let mut edge_splines = false;
@@ -179,6 +181,10 @@ fn main() -> ExitCode {
             }
             "--lossless" => {
                 lossless = true;
+                i += 1;
+            }
+            "--lossless-slow-region-policy" | "--no-lossless-slow-region-policy" => {
+                lossless_slow_region_policy = Some(args[i] == "--lossless-slow-region-policy");
                 i += 1;
             }
             "--near-lossless" => {
@@ -315,6 +321,10 @@ fn main() -> ExitCode {
         .with_lossy_modular(lossy_modular)
         .with_modular_vertical_first(modular_vertical_first)
         .with_coding_transform(coding);
+    let cfg = match lossless_slow_region_policy {
+        Some(enabled) => cfg.with_lossless_slow_region_policy(enabled),
+        None => cfg,
+    };
     let cfg = match ink_layer {
         Some(ink) => cfg.with_ink_layer(ink).with_vector_layers(ink),
         None => cfg,

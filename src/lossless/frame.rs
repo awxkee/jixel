@@ -92,6 +92,10 @@ const REGION_PROXY_MARGIN: f64 = 0.995;
 const REGION_SURE_ESTIMATE: f64 = 0.93;
 const REGION_SURE_PROXY: f64 = 0.96;
 
+/// The accepted leaf of the fitted Slow policy for close first-pass region
+/// decisions. See tools/train_slow_region_policy.py.
+const SLOW_REGION_MAX_COVERAGE: f64 = 0.105_423_349_887_132_64;
+
 /// A glyph plan's regular frame is encoded only when its first-stage
 /// estimate is within this factor of the patched frame's (base estimate plus
 /// the atlas frame and dictionary): the coarse ratio between the two frames
@@ -313,6 +317,20 @@ impl FrameCoder<'_, '_> {
             if let Some(estimate) = estimate.filter(|&ratio| ratio < REGION_SPLIT_MARGIN) {
                 let sure = estimate <= REGION_SURE_ESTIMATE
                     || self.proxy_ratio(&split, linear, alpha) <= REGION_SURE_PROXY;
+                let sure = sure
+                    || (s.slow_region_policy
+                        && s.speed == crate::Speed::Slow
+                        && s.decoding_speed == crate::DecodingSpeed::Slow
+                        && !s.near_lossless
+                        && !s.lossy_layer
+                        && alpha.is_none()
+                        && whole_glyphs.as_ref().is_some_and(Option::is_some)
+                        && {
+                            let covered: usize =
+                                split.regions.iter().map(|r| r.width * r.height).sum();
+                            let share = covered as f64 / (linear.xsize() * linear.ysize()) as f64;
+                            f64::from(share as f32) <= SLOW_REGION_MAX_COVERAGE
+                        });
                 return Some((split, sure));
             }
             rejected = Some(split);

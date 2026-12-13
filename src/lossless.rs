@@ -274,6 +274,8 @@ pub(crate) struct LosslessSettings {
     /// A layer frame of a lossy (XYB) encode, not a lossless image's frame
     /// (see `Effort::layer_full_final_sampling`).
     pub(crate) lossy_layer: bool,
+    /// Use the fitted first-pass region decision in the regular Slow RGB path.
+    pub(crate) slow_region_policy: bool,
 }
 
 impl LosslessSettings {
@@ -288,6 +290,7 @@ impl LosslessSettings {
             upsampling: 1,
             near_lossless: false,
             lossy_layer: false,
+            slow_region_policy: false,
         }
     }
 
