@@ -29,6 +29,8 @@
 
 //! Select and refine the static, learned or MA-learned global DC entropy code.
 
+mod fastest_ma;
+
 use super::dc_tokens::{
     DC_PREDICTOR_GRADIENT, DC_PREDICTOR_WEIGHTED, DcTreeChoice, choose_dc_predictors,
     collect_dc_channel_tokens, collect_dc_tokens_with_gradient, write_context_tree,
@@ -413,6 +415,23 @@ pub(crate) fn prepare_dc_entropy(
         })
         .sum();
     let ma_budget = ma_dc_budget(effort).filter(|budget| dc_samples >= budget.min_samples);
+    let use_fastest_ma = ctx.speed == crate::Speed::Fastest && !use_dc_frame && ma_budget.is_some();
+    let ma_budget = ma_budget.map(|budget| {
+        if use_fastest_ma && fastest_ma::prefer_deeper_tree(dc_datas) {
+            MaDcBudget {
+                max_leaves: 48,
+                max_candidates: 6,
+                ..budget
+            }
+        } else {
+            budget
+        }
+    });
+    let ma_refinement = if use_fastest_ma {
+        crate::entropy::AnsRefinement::Fast { recluster: true }
+    } else {
+        crate::entropy::AnsRefinement::Slow
+    };
 
     let ma_arm = if use_dc_frame {
         None
@@ -468,7 +487,7 @@ pub(crate) fn prepare_dc_entropy(
                     crate::entropy::refine_entropy_bundle(
                         &mut code,
                         streams(),
-                        crate::entropy::AnsRefinement::Slow,
+                        ma_refinement,
                         &ctx.thread_pool,
                         scratch,
                     );

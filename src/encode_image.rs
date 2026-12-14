@@ -259,8 +259,8 @@ pub enum Speed {
     /// with the cheapest entropy coding. Skips everything `Fastest` skips.
     UltraFast,
     /// 16×16 merges on quiet blocks only, prefix-clustered contexts and the
-    /// DC predictor choice; none of `Fast`'s quantizer refinement, learned DC
-    /// tree, or entropy-code refinement. Lossless is coded as at `Fast`.
+    /// DC predictor choice. Large lossy frames use a learned DC tree budget
+    /// and fast ANS refinement. Lossless is coded as at `Fast`.
     Fastest,
     /// Square transforms only; lossless uses no learned context trees.
     #[default]
