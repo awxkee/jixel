@@ -75,6 +75,7 @@ fn learn_params(min_symbol: u32, stride: usize, max_leaves: usize) -> MaLearnPar
         split_cost_bits: MA_SPLIT_COST_BITS / stride as f32,
         min_node: MA_MIN_NODE_SAMPLES,
         allow_wp: false,
+        flat_preds: u16::MAX,
         allowed_preds: SAFE_PREDICTORS,
         side_preds: 1,
         max_candidates: MA_PHOTO_CANDIDATES,

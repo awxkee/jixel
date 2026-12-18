@@ -58,10 +58,10 @@ use crate::lossless::ma_learning::{
     rank_coarse, rank_presets,
 };
 use crate::lossless::ma_source::{
-    CoarseLearn, DENSE_FINAL_MIN_BITS_PER_VALUE, LearnedCandidate, MA_COARSE_TARGET_SAMPLES,
-    MA_DENSE_SAMPLING, MA_FULL_SAMPLING, MA_LITE_SAMPLING, MaSource, PALETTE_LAYOUT_MARGIN,
-    PER_GROUP_MARGIN, RANK_MIN_VALUES, RGB_SINGLE_LAYOUT_MIN_VALUES, mixed_ma_source,
-    source_values_of,
+    CoarseLearn, DENSE_FINAL_MIN_BITS_PER_VALUE, LearnedCandidate, MA_COARSE_MAX_LEAVES,
+    MA_COARSE_TARGET_SAMPLES, MA_DENSE_SAMPLING, MA_FULL_SAMPLING, MA_LITE_SAMPLING, MaSource,
+    PALETTE_LAYOUT_MARGIN, PER_GROUP_MARGIN, RANK_MIN_VALUES, RGB_SINGLE_LAYOUT_MIN_VALUES,
+    mixed_ma_source, source_values_of,
 };
 use crate::lossless::palette::{
     self, GlobalPalette, LARGE_PALETTE_COARSE_MARGIN, LEVELS_ALONE_COARSE_LEAD, OrderRace,
@@ -211,14 +211,32 @@ pub(super) fn learn_tree_candidates(
     // estimates rank right (two pages: the RGB frame written in vain, x2
     // the time).
     sources.keep_both = layouts.far && !palette.as_ref().is_some_and(GlobalPalette::is_bilevel);
-    if effort.tree_rank && matches!(frame.settings.decoding_speed, crate::DecodingSpeed::Slow) {
+    // A single Medium gray plane falls below preset ranking's sample floor.
+    // With no palette to compare, the RGB ranking cannot change its preset,
+    // sampling budget or the final layout.
+    let rank_unneeded = palette.is_none()
+        && frame.settings.speed == crate::Speed::Medium
+        && frame.num_color == 1
+        && frame.alpha.is_none()
+        && frame.grid.single_group()
+        && matches!(frame.kind, ModularFrameKind::Regular);
+    if effort.tree_rank
+        && !rank_unneeded
+        && matches!(frame.settings.decoding_speed, crate::DecodingSpeed::Slow)
+    {
         sources.rank(frame, color, palette.as_ref(), &layouts, pool, scratch);
     } else if matches!(frame.tree_search, TreeSearch::Vector)
         && let Some(palette) = &palette
     {
         sources.rank_vector(frame, color, palette, layouts.rank_layout(), pool, scratch);
     }
-    sources.keep_reusable_stages(&layouts);
+    sources.keep_reusable_stages(
+        &layouts,
+        matches!(
+            frame.settings.speed,
+            crate::Speed::Medium | crate::Speed::MediumSlow
+        ),
+    );
 
     // 5c-5e: learn and write each source.
     let mut tournament = Tournament::new(layouts.all[0]);
@@ -978,15 +996,21 @@ impl SourcePlan {
 
     /// Drops the ranking stages the final learns cannot start from. A stage
     /// stands in for a final learn's first stage when both sampled the same
-    /// source under the same layout and budget, and the ranking did not stop
-    /// at its direct small-set learn.
-    fn keep_reusable_stages(&mut self, layouts: &LayoutPlan) {
+    /// source under the same layout and budget. A direct full-sample
+    /// best-first learn can stand in for the complete tree when it exhausted
+    /// its splits before the ranking cap.
+    fn keep_reusable_stages(&mut self, layouts: &LayoutPlan, reuse_complete: bool) {
         let rank_sampling = self.rank_sampling;
         let reusable = |stage: Option<CoarseLearn>, final_layout: GroupLayout, budget| {
             stage.filter(|stage| {
                 final_layout == layouts.rank_layout()
                     && budget == rank_sampling
-                    && stage.samples.len() > MA_COARSE_TARGET_SAMPLES
+                    && (stage.samples.len() > MA_COARSE_TARGET_SAMPLES
+                        // Sources with post-learn offsets use unpruned best-first growth.
+                        || (reuse_complete
+                            && stage.leaf_offsets
+                            && stage.stride == 1
+                            && stage.candidate.tree.nodes.len().div_ceil(2) < MA_COARSE_MAX_LEAVES))
             })
         };
         self.rgb_stage = reusable(

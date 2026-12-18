@@ -69,6 +69,27 @@ impl Default for DcPredictorScratch {
     }
 }
 
+impl DcPredictorScratch {
+    pub(crate) fn clear(&mut self) {
+        self.counts.as_flattened_mut().fill(0);
+        self.extra.fill(0);
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for (count, &add) in self
+            .counts
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(other.counts.as_flattened())
+        {
+            *count += add;
+        }
+        for (raw, &add) in self.extra.iter_mut().zip(other.extra.iter()) {
+            *raw += add;
+        }
+    }
+}
+
 pub(crate) struct LzEntropyScratch {
     // Grow to the largest context set this worker actually encounters.
     pub(crate) histograms: Vec<Histogram>,

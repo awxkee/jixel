@@ -249,6 +249,7 @@ pub(super) fn ma_learn_params(
         min_node: MA_MIN_NODE_SAMPLES,
         allow_wp: use_wp,
         allowed_preds: u16::MAX,
+        flat_preds: crate::lossless::predictor::FLAT_PREDICTOR_MASK,
         side_preds: MA_SIDE_PREDS,
         max_candidates,
         modal_offsets,

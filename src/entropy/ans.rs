@@ -473,12 +473,14 @@ fn init_alias_table<const N: usize>(distribution_in: &[u16]) -> [AliasEntry; N] 
     a
 }
 
+#[cfg(test)]
 struct AliasSymbol {
     value: usize,
     offset: usize,
 }
 
 #[inline]
+#[cfg(test)]
 fn alias_lookup<const N: usize>(a: &[AliasEntry; N], value: u32) -> AliasSymbol {
     let entry_size = ANS_TAB_SIZE / N as u32;
     let i = (value / entry_size) as usize;
@@ -547,8 +549,6 @@ fn build_symbol_info_of<const N: usize>(
 ) -> Vec<AnsEncSymbolInfo> {
     assert_eq!(reverse_map.len(), ANS_TAB_SIZE as usize);
     debug_assert!(freqs.len() <= N);
-    reverse_map.fill(0);
-    let alias = init_alias_table::<N>(freqs);
     let mut reverse_offset = 0u16;
     let symbols: Vec<AnsEncSymbolInfo> = freqs
         .iter()
@@ -569,12 +569,34 @@ fn build_symbol_info_of<const N: usize>(
         "frequencies sum to {reverse_offset}, expected {ANS_TAB_SIZE}"
     );
 
-    for slot in 0..ANS_TAB_SIZE {
-        let s = alias_lookup(&alias, slot);
-        if s.value < symbols.len() && s.offset < symbols[s.value].freq as usize {
-            let offset = symbols[s.value].reverse_offset as usize + s.offset;
-            reverse_map[offset] = slot as u16;
+    if reverse_offset == 0 {
+        reverse_map.fill(0);
+        return symbols;
+    }
+
+    // Each alias bucket maps at most two consecutive slot ranges to
+    // consecutive offsets. Invert those ranges directly.
+    let alias = init_alias_table::<N>(freqs);
+    let entry_size = ANS_TAB_SIZE as usize / N;
+    let fill = |dest: &mut [u16], first: usize| {
+        for (i, slot) in dest.iter_mut().enumerate() {
+            *slot = (first + i) as u16;
         }
+    };
+    for (i, entry) in alias.iter().enumerate() {
+        let cutoff = entry.cutoff as usize;
+        let first = i * entry_size;
+        if cutoff != 0 {
+            let start = usize::from(symbols[i].reverse_offset);
+            fill(&mut reverse_map[start..start + cutoff], first);
+        }
+        let start = usize::from(symbols[entry.right_value as usize].reverse_offset)
+            + entry.offsets1 as usize
+            + cutoff;
+        fill(
+            &mut reverse_map[start..start + entry_size - cutoff],
+            first + cutoff,
+        );
     }
     symbols
 }
@@ -1775,6 +1797,16 @@ mod tests {
         let mut normalized = Vec::new();
         normalize_counts(&counts, &mut normalized);
         assert_flat_reverse_map(&normalized);
+
+        assert_flat_reverse_map(&[1, 0, 32, ANS_TAB_SIZE as u16 - 33]);
+    }
+
+    #[test]
+    fn empty_ans_table_clears_reused_reverse_map() {
+        let mut reverse_map = vec![u16::MAX; ANS_TAB_SIZE as usize];
+        let info = build_symbol_info(&[0, 0], &mut reverse_map);
+        assert_eq!(info.len(), 2);
+        assert!(reverse_map.iter().all(|&slot| slot == 0));
     }
 
     #[test]

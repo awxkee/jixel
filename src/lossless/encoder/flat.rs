@@ -40,7 +40,7 @@
 use super::CoreFrame;
 use crate::bit_writer::BitWriter;
 use crate::coder_scratch::CoderScratch;
-use crate::entropy::Token;
+use crate::entropy::{EntropyCode, HuffmanNode, Token};
 use crate::image::Image3Si;
 use crate::lossless::context::{WpContextTree, wp_context_tree, write_flat_tree};
 use crate::lossless::groups::{DeepLzScratchPool, group_lz_threads, write_lz_groups};
@@ -48,8 +48,10 @@ use crate::lossless::header::{
     write_frame_header_modular_kind, write_patch_dictionary, write_toc_entry,
 };
 use crate::lossless::lz77::{
-    ConstantTail, LzToken, build_lz_pixel_code_tails, lz77_compress_channels_for_speed,
-    lz77_compress_channels_for_speed_with_depth, write_lz_section, write_lz_section_tail,
+    ConstantTail, FastPrefix, LzToken, build_lz_pixel_code_ans, build_lz_pixel_code_tails_with,
+    lz77_compress_channels_for_speed, lz77_compress_channels_for_speed_with_depth,
+    run_tokens_in_channels, write_literal_ans_chunks, write_lz_section, write_lz_section_tail,
+    write_lz_token,
 };
 use crate::lossless::predictor::{
     PREDICTOR_GRADIENT, PREDICTOR_WEIGHTED, WpChannelContexts, channel_to_context,
@@ -59,6 +61,16 @@ use crate::lossless::{GroupGrid, GroupLayout};
 use crate::patches::ModularFrameKind;
 use crate::thread_pool::ThreadPool;
 use crate::weighted_predictor::{WpParams, write_wp_header};
+
+/// Whether a single-group Fast RGB frame tries rANS over its literals alone:
+/// the run parser must remove this share of its tokens (fitted on the gains
+/// of literal rANS in emitted bytes). Other frames code their run-parsed
+/// stream with rANS.
+fn try_rgb_literal_ans(raw_tokens: usize, run_tokens: usize) -> bool {
+    const MIN_RUN_REDUCTION: f64 = 0.020_861_308_090_388_775;
+    let reduction = (raw_tokens - run_tokens) as f32 / raw_tokens as f32;
+    f64::from(reduction) > MIN_RUN_REDUCTION
+}
 
 /// The flat coder's model of one frame, ready to write.
 pub(super) struct FlatCoder<'f, 'a> {
@@ -308,6 +320,84 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
         }
     }
 
+    fn write_local_code(
+        &self,
+        code: &EntropyCode<'_>,
+        huffman_pool: &mut Vec<HuffmanNode>,
+        section: &mut BitWriter,
+    ) {
+        write_flat_tree(
+            self.wp_tree.as_ref(),
+            &self.predictors,
+            &self.offsets,
+            code,
+            self.frame.min_symbol,
+            huffman_pool,
+            section,
+        );
+    }
+
+    fn trial_rgb_literal_ans(
+        &self,
+        channels: &[Vec<Token>],
+        scratch: &mut CoderScratch,
+        mut section: BitWriter,
+    ) -> BitWriter {
+        let chunks: Vec<_> = channels.iter().map(Vec::as_slice).collect();
+        let code = build_lz_pixel_code_ans(
+            false,
+            chunks.iter().copied(),
+            self.num_contexts(),
+            self.frame.min_symbol,
+            false,
+            true,
+            &mut scratch.lz_entropy,
+            &mut scratch.huffman_pool,
+        );
+        self.write_local_code(&code, &mut scratch.huffman_pool, &mut section);
+        write_literal_ans_chunks(&chunks, &code, &mut section);
+        section
+    }
+
+    fn write_rgb_policy_section(
+        &self,
+        channels: &[Vec<Token>],
+        scratch: &mut CoderScratch,
+        mut section: BitWriter,
+    ) -> Result<BitWriter, BitWriter> {
+        let distance_context = self.distance_context();
+        let min_symbol = self.frame.min_symbol;
+        let prefix = FastPrefix::count(
+            run_tokens_in_channels(channels),
+            distance_context,
+            min_symbol,
+        );
+        let raw = channels.iter().map(Vec::len).sum();
+        // Outside the gate the run-parsed stream codes with rANS instead.
+        if !try_rgb_literal_ans(raw, prefix.token_count) {
+            return Err(section);
+        }
+        let candidate = self.trial_rgb_literal_ans(channels, scratch, section.clone());
+        if candidate.bits_written().div_ceil(8)
+            < (section.bits_written() + prefix.payload_lower_bound()).div_ceil(8)
+        {
+            return Ok(candidate);
+        }
+
+        let (code, payload_bits) = prefix.build(&mut scratch.lz_entropy, &mut scratch.huffman_pool);
+        self.write_local_code(&code, &mut scratch.huffman_pool, &mut section);
+        let prefix_bits = section.bits_written() + payload_bits;
+        if candidate.bits_written().div_ceil(8) < prefix_bits.div_ceil(8) {
+            return Ok(candidate);
+        }
+        // Replay the run parser only when the prefix payload will be written.
+        for token in run_tokens_in_channels(channels) {
+            write_lz_token(token, distance_context, &code, min_symbol, &mut section);
+        }
+        debug_assert_eq!(prefix_bits, section.bits_written());
+        Ok(section)
+    }
+
     /// One section: GroupHeader, local tree, pixel histograms and pixels.
     fn write_single_group(
         &self,
@@ -336,41 +426,50 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
         channel_tokens.extend(self.tokenize(0, 0, xsize, ysize, pool, scratch));
         let tail = self.tail(xsize, ysize);
         let distance_ctx = self.distance_context();
-        let lz_tokens =
-            lz77_compress_channels_for_speed(channel_tokens, distance_ctx, speed, scratch);
-
-        // Per-cluster prefix codes, balanced N-leaf tree.
-        let code = build_lz_pixel_code_tails(
-            speed.effort().lz_exhaustive_entropy(),
-            &[lz_tokens.as_slice()],
-            &[tail],
-            self.num_contexts(),
-            frame.min_symbol,
-            speed.effort().lz_refined_entropy,
-            false,
-            None,
-            &mut scratch.lz_entropy,
-            &mut scratch.huffman_pool,
-        );
-        write_flat_tree(
-            self.wp_tree.as_ref(),
-            &self.predictors,
-            &self.offsets,
-            &code,
-            frame.min_symbol,
-            &mut scratch.huffman_pool,
-            &mut section,
-        );
-
-        // Emit the LZ77'd token stream.
-        write_lz_section_tail(
-            &lz_tokens,
-            tail,
-            distance_ctx,
-            &code,
-            frame.min_symbol,
-            &mut section,
-        );
+        // A Fast RGB frame codes with rANS: its literals alone where the
+        // run parser removes enough tokens (raced against the prefix code),
+        // else its run-parsed stream.
+        let ans = frame.fast_rgb_ans();
+        let written = if ans {
+            match self.write_rgb_policy_section(&channel_tokens, scratch, section) {
+                Ok(done) => {
+                    section = done;
+                    true
+                }
+                Err(unwritten) => {
+                    section = unwritten;
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if !written {
+            let lz_tokens =
+                lz77_compress_channels_for_speed(channel_tokens, distance_ctx, speed, scratch);
+            let code = build_lz_pixel_code_tails_with(
+                speed.effort().lz_exhaustive_entropy(),
+                &[lz_tokens.as_slice()],
+                &[tail],
+                self.num_contexts(),
+                frame.min_symbol,
+                speed.effort().lz_refined_entropy,
+                ans,
+                ans,
+                None,
+                &mut scratch.lz_entropy,
+                &mut scratch.huffman_pool,
+            );
+            self.write_local_code(&code, &mut scratch.huffman_pool, &mut section);
+            write_lz_section_tail(
+                &lz_tokens,
+                tail,
+                distance_ctx,
+                &code,
+                frame.min_symbol,
+                &mut section,
+            );
+        }
         section.zero_pad_to_byte();
 
         // TOC.
@@ -468,14 +567,15 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
             stream_slices.push(&global_tokens);
             stream_tails.push(ConstantTail::NONE);
         }
-        let code = build_lz_pixel_code_tails(
+        let code = build_lz_pixel_code_tails_with(
             speed.effort().lz_exhaustive_entropy(),
             &stream_slices,
             &stream_tails,
             self.num_contexts(),
             frame.min_symbol,
             speed.effort().lz_refined_entropy,
-            false,
+            frame.fast_rgb_ans(),
+            frame.fast_rgb_ans(),
             None,
             &mut scratch.lz_entropy,
             &mut scratch.huffman_pool,

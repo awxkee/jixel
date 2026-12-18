@@ -36,7 +36,7 @@ use crate::entropy::{Token, f_log2, pack_signed};
 use crate::static_entropy_codes::{
     K_CONTEXT_TREE_TOKENS, K_GRADIENT_CONTEXT_LUT, K_NUM_DC_CONTEXTS,
 };
-use crate::weighted_predictor::WpParams;
+use crate::weighted_predictor::{WpNeighbors, WpParams, WpRowOffsets, WpState};
 
 const K_NUM_TREE_CONTEXTS: usize = 6;
 
@@ -53,50 +53,28 @@ pub(super) fn clamped_gradient(n: i32, w: i32, l: i32) -> i32 {
 }
 
 #[inline(always)]
-fn push_dc_wp_token(
-    tokens: &mut Vec<Token>,
-    gradient_tokens: &mut Vec<Token>,
-    collect_gradient: bool,
-    wp: &mut crate::weighted_predictor::WpState,
+fn visit_dc_prediction(
+    wp: &mut WpState,
+    visit: &mut impl FnMut(usize, i64, i64, WpNeighbors),
     x: usize,
-    y: usize,
+    row: WpRowOffsets,
     value: i64,
-    n: i64,
-    w: i64,
-    ne: i64,
-    nw: i64,
-    nn: i64,
-    dc_gradient: &DcPredictorChoice,
-    mchan: usize,
-    props: &mut Vec<crate::dc_tree::DcProp>,
-    collect_props: bool,
+    neighbors: WpNeighbors,
 ) {
-    let wp_prediction = wp.predict(x, y, n, w, ne, nw, nn);
+    let weighted = wp.predict_and_update_flat_inlined(value, x, row, neighbors);
     let prop = (K_GRAD_RANGE_MID + wp.wp_prop).clamp(K_GRAD_RANGE_MIN, K_GRAD_RANGE_MAX) as usize;
-    if collect_props {
-        props.push(crate::dc_tree::dc_prop(mchan, prop));
-    }
-    wp.update(value, x, y);
-    // The context comes from the weighted predictor's error whichever predictor
-    // the leaf ends up using, so the tree is navigated identically either way
-    // and the per-leaf choice below costs nothing to signal.
-    let context = K_GRADIENT_CONTEXT_LUT[prop] as usize;
-    let prediction = if dc_gradient[context] {
-        (n + w - nw).clamp(n.min(w), n.max(w))
-    } else {
-        wp_prediction
-    };
-    tokens.push(Token::new(
-        context as u32,
-        pack_signed((value - prediction) as i32),
-    ));
-    if collect_gradient {
-        let gradient = (n + w - nw).clamp(n.min(w), n.max(w));
-        gradient_tokens.push(Token::new(
-            context as u32,
-            pack_signed((value - gradient) as i32),
-        ));
-    }
+    visit(prop, value, weighted, neighbors);
+}
+
+#[inline]
+fn dc_gradient(neighbors: WpNeighbors) -> i64 {
+    let WpNeighbors {
+        north,
+        west,
+        north_west,
+        ..
+    } = neighbors;
+    (north + west - north_west).clamp(north.min(west), north.max(west))
 }
 
 /// Per-leaf predictor selection for the DC plane, indexed by DC context.
@@ -115,11 +93,9 @@ pub(super) fn choose_dc_predictors(
     scratch: &mut DcPredictorScratch,
 ) -> DcPredictorChoice {
     // [candidate][context][symbol] counts, plus the raw extra bits per context.
+    scratch.clear();
     let counts = &mut scratch.counts;
     let extra = &mut scratch.extra;
-    // A flat integer fill avoids expanding the reset into row-sized stores.
-    counts.as_flattened_mut().fill(0);
-    extra.fill(0);
     for (cand, groups) in [wp, grad].into_iter().enumerate() {
         for token in groups.iter().flatten() {
             let (sym, nbits, _) = crate::entropy::uint_encode(token.value);
@@ -134,12 +110,7 @@ pub(super) fn choose_dc_predictors(
 pub(super) fn choose_dc_predictors_from_counts(scratch: &DcPredictorScratch) -> DcPredictorChoice {
     let counts = &scratch.counts;
     let extra = &scratch.extra;
-    let cost = |slot: usize| -> f64 {
-        let total: u32 = counts[slot].iter().sum();
-        if total == 0 {
-            return 0.0;
-        }
-        let total = f64::from(total);
+    let cost = |slot: usize, total: f64| -> f64 {
         let entropy: f64 = counts[slot]
             .iter()
             .filter(|&&n| n != 0)
@@ -153,9 +124,12 @@ pub(super) fn choose_dc_predictors_from_counts(scratch: &DcPredictorScratch) -> 
         // applies afterward, and leaves with few tokens are exactly the ones
         // clustering folds into a neighbor. Require a population and a margin
         // so a leaf only flips when the saving survives that noise.
-        let (wp_cost, grad_cost) = (cost(ctx), cost(K_NUM_DC_CONTEXTS + ctx));
-        let populated = counts[ctx].iter().sum::<u32>() >= MIN_TOKENS_PER_DC_LEAF;
-        *out = populated && grad_cost < wp_cost * DC_PREDICTOR_MARGIN;
+        // The predictors count the same samples in each context.
+        let total = counts[ctx].iter().sum::<u32>();
+        if total >= MIN_TOKENS_PER_DC_LEAF {
+            let total = f64::from(total);
+            *out = cost(K_NUM_DC_CONTEXTS + ctx, total) < cost(ctx, total) * DC_PREDICTOR_MARGIN;
+        }
     }
     choice
 }
@@ -198,19 +172,25 @@ pub(crate) fn collect_dc_tokens_with_gradient(
         .sum();
     let mut tokens = Vec::with_capacity(token_count);
     let mut gradient_tokens = Vec::with_capacity(if collect_gradient { token_count } else { 0 });
+    if collect_props {
+        props.reserve(token_count);
+    }
     for (mchan, c) in [1usize, 0, 2].into_iter().enumerate() {
-        let (channel_tokens, channel_gradient) = collect_dc_channel_tokens(
-            dc_data,
+        let plane = dc_data.quant_dc.plane(c);
+        walk_dc_channel(
+            plane.as_slice(),
+            plane.xsize(),
+            plane.ysize(),
+            plane.xsize(),
             mchan,
-            c,
             dc_gradient,
             props,
             collect_props,
             collect_gradient,
             wp_params,
+            &mut tokens,
+            &mut gradient_tokens,
         );
-        tokens.extend(channel_tokens);
-        gradient_tokens.extend(channel_gradient);
     }
     (tokens, gradient_tokens)
 }
@@ -274,7 +254,7 @@ pub(super) fn walk_dc_channel<T: Copy + Into<i64>>(
     ysize: usize,
     stride: usize,
     mchan: usize,
-    dc_gradient: &DcPredictorChoice,
+    use_gradient: &DcPredictorChoice,
     props: &mut Vec<crate::dc_tree::DcProp>,
     collect_props: bool,
     collect_gradient: bool,
@@ -282,35 +262,73 @@ pub(super) fn walk_dc_channel<T: Copy + Into<i64>>(
     tokens: &mut Vec<Token>,
     gradient_tokens: &mut Vec<Token>,
 ) {
+    let mut wp = WpState::with_params(xsize, wp_params);
+    walk_dc_predictions(
+        data,
+        xsize,
+        ysize,
+        stride,
+        &mut wp,
+        |prop, value, weighted, neighbors| {
+            if collect_props {
+                props.push(crate::dc_tree::dc_prop(mchan, prop));
+            }
+            // Both predictors route through the same WP-error context.
+            let context = K_GRADIENT_CONTEXT_LUT[prop] as usize;
+            let prediction = if use_gradient[context] {
+                dc_gradient(neighbors)
+            } else {
+                weighted
+            };
+            tokens.push(Token::new(
+                context as u32,
+                pack_signed((value - prediction) as i32),
+            ));
+            if collect_gradient {
+                gradient_tokens.push(Token::new(
+                    context as u32,
+                    pack_signed((value - dc_gradient(neighbors)) as i32),
+                ));
+            }
+        },
+    );
+}
+
+/// Visit the DC predictions in raster order. The caller starts with a fresh
+/// WP state for this plane, even when pricing several planes together.
+fn walk_dc_predictions<T: Copy + Into<i64>>(
+    data: &[T],
+    xsize: usize,
+    ysize: usize,
+    stride: usize,
+    wp: &mut WpState,
+    mut visit: impl FnMut(usize, i64, i64, WpNeighbors),
+) {
     if xsize == 0 || ysize == 0 {
         return;
     }
     let row = |y: usize| &data[y * stride..y * stride + xsize];
-    let mut wp = crate::weighted_predictor::WpState::with_params(xsize, wp_params);
 
     // On the top row every unavailable north-side neighbor collapses to
     // the value on the left.
     let first_row = row(0);
+    let wp_row = wp.row_offsets(0);
     let mut left = 0i64;
     for (x, &value) in first_row.iter().enumerate() {
-        let value: i64 = value.into();
-        push_dc_wp_token(
-            tokens,
-            gradient_tokens,
-            collect_gradient,
-            &mut wp,
+        let value = value.into();
+        visit_dc_prediction(
+            wp,
+            &mut visit,
             x,
-            0,
+            wp_row,
             value,
-            left,
-            left,
-            left,
-            left,
-            left,
-            dc_gradient,
-            mchan,
-            props,
-            collect_props,
+            WpNeighbors {
+                north: left,
+                west: left,
+                north_east: left,
+                north_west: left,
+                north_north: left,
+            },
         );
         left = value;
     }
@@ -319,27 +337,23 @@ pub(super) fn walk_dc_channel<T: Copy + Into<i64>>(
     let mut row_above2 = first_row;
     for y in 1..ysize {
         let current_row = row(y);
+        let wp_row = wp.row_offsets(y);
 
         // First column: W and NW replicate N.
-        let n: i64 = row_above[0].into();
-        let ne: i64 = row_above.get(1).copied().unwrap_or(row_above[0]).into();
-        push_dc_wp_token(
-            tokens,
-            gradient_tokens,
-            collect_gradient,
-            &mut wp,
+        let n = row_above[0].into();
+        visit_dc_prediction(
+            wp,
+            &mut visit,
             0,
-            y,
+            wp_row,
             current_row[0].into(),
-            n,
-            n,
-            ne,
-            n,
-            row_above2[0].into(),
-            dc_gradient,
-            mchan,
-            props,
-            collect_props,
+            WpNeighbors {
+                north: n,
+                west: n,
+                north_east: row_above.get(1).copied().unwrap_or(row_above[0]).into(),
+                north_west: n,
+                north_north: row_above2[0].into(),
+            },
         );
 
         // Interior columns have every neighbor available.
@@ -350,53 +364,85 @@ pub(super) fn walk_dc_channel<T: Copy + Into<i64>>(
             .zip(row_above2.iter().skip(1))
             .enumerate()
         {
-            push_dc_wp_token(
-                tokens,
-                gradient_tokens,
-                collect_gradient,
-                &mut wp,
+            visit_dc_prediction(
+                wp,
+                &mut visit,
                 offset + 1,
-                y,
+                wp_row,
                 current[1].into(),
-                north[1].into(),
-                current[0].into(),
-                north[2].into(),
-                north[0].into(),
-                nn.into(),
-                dc_gradient,
-                mchan,
-                props,
-                collect_props,
+                WpNeighbors {
+                    north: north[1].into(),
+                    west: current[0].into(),
+                    north_east: north[2].into(),
+                    north_west: north[0].into(),
+                    north_north: nn.into(),
+                },
             );
         }
 
         // Last column: NE replicates N. Width one was handled above.
         if xsize > 1 {
             let x = xsize - 1;
-            let n: i64 = row_above[x].into();
-            push_dc_wp_token(
-                tokens,
-                gradient_tokens,
-                collect_gradient,
-                &mut wp,
+            let n = row_above[x].into();
+            visit_dc_prediction(
+                wp,
+                &mut visit,
                 x,
-                y,
+                wp_row,
                 current_row[x].into(),
-                n,
-                current_row[x - 1].into(),
-                n,
-                row_above[x - 1].into(),
-                row_above2[x].into(),
-                dc_gradient,
-                mchan,
-                props,
-                collect_props,
+                WpNeighbors {
+                    north: n,
+                    west: current_row[x - 1].into(),
+                    north_east: n,
+                    north_west: row_above[x - 1].into(),
+                    north_north: row_above2[x].into(),
+                },
             );
         }
 
         row_above2 = row_above;
         row_above = current_row;
     }
+}
+
+/// Count the same residuals as the token writer for both DC predictors.
+pub(super) fn count_dc_channel(
+    plane: &crate::image::Plane<i16>,
+    params: WpParams,
+    wp: &mut WpState,
+    hist: &mut DcPredictorScratch,
+    all_zero: bool,
+) {
+    // Zero-valued planes leave every WP state error at zero, so both
+    // predictors emit symbol zero in the same fixed context.
+    if all_zero {
+        let context = K_GRADIENT_CONTEXT_LUT[K_GRAD_RANGE_MID as usize] as usize;
+        let count = u32::try_from(plane.as_slice().len()).expect("DC group sample count");
+        hist.counts[context][0] += count;
+        hist.counts[K_NUM_DC_CONTEXTS + context][0] += count;
+        return;
+    }
+    let width = plane.xsize();
+    wp.reset(width, params);
+    walk_dc_predictions(
+        plane.as_slice(),
+        width,
+        plane.ysize(),
+        width,
+        wp,
+        |prop, value, weighted, neighbors| {
+            let context = K_GRADIENT_CONTEXT_LUT[prop] as usize;
+            let (symbol, raw, _) =
+                crate::entropy::uint_encode(pack_signed((value - weighted) as i32));
+            hist.counts[context][symbol as usize] += 1;
+            hist.extra[context] += u64::from(raw);
+            let slot = K_NUM_DC_CONTEXTS + context;
+            let (symbol, raw, _) =
+                crate::entropy::uint_encode(pack_signed((value - dc_gradient(neighbors)) as i32));
+            hist.counts[slot][symbol as usize] += 1;
+            hist.extra[slot] += u64::from(raw);
+        },
+    );
 }
 
 /// Bits to code `levels` — a `width`×`height` window of a DC plane whose rows
@@ -416,7 +462,6 @@ pub(crate) fn price_dc_plane(levels: &[i32], width: usize, height: usize, stride
 /// predictor restarts for every group, while all groups share the histograms,
 /// just as they share the final frame's entropy code.
 pub(crate) struct DcPlanePrice {
-    pub(super) tokens: Vec<Token>,
     pub(super) counts: Vec<[u32; crate::entropy::ALPHABET_SIZE]>,
     pub(super) raw_bits: u64,
 }
@@ -424,7 +469,6 @@ pub(crate) struct DcPlanePrice {
 impl Default for DcPlanePrice {
     fn default() -> Self {
         Self {
-            tokens: Vec::new(),
             counts: vec![[0; crate::entropy::ALPHABET_SIZE]; K_NUM_DC_CONTEXTS],
             raw_bits: 0,
         }
@@ -444,26 +488,18 @@ impl DcPlanePrice {
         height: usize,
         stride: usize,
     ) {
-        self.tokens.clear();
-        walk_dc_channel(
+        let mut wp = WpState::new(width);
+        walk_dc_predictions(
             levels,
             width,
             height,
             stride,
-            0,
-            &DC_PREDICTOR_WEIGHTED,
-            &mut Vec::new(),
-            false,
-            false,
-            WpParams::DEFAULT,
-            &mut self.tokens,
-            &mut Vec::new(),
+            &mut wp,
+            |prop, value, weighted, _| {
+                let context = u32::from(K_GRADIENT_CONTEXT_LUT[prop]);
+                self.add_token(Token::new(context, pack_signed((value - weighted) as i32)));
+            },
         );
-        for token in &self.tokens {
-            let (sym, nbits, _) = crate::entropy::uint_encode(token.value);
-            self.counts[token.context as usize][sym as usize] += 1;
-            self.raw_bits += u64::from(nbits);
-        }
     }
 
     /// Count a token from an existing weighted-predictor walk.

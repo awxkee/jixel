@@ -169,7 +169,6 @@ impl Prices {
         let base_prices = std::array::from_fn(|i| {
             let mchan = i + 1;
             DcPlanePrice {
-                tokens: Vec::new(),
                 counts: counts[mchan * K_NUM_DC_CONTEXTS..(mchan + 1) * K_NUM_DC_CONTEXTS].to_vec(),
                 raw_bits: raw_bits[mchan],
             }
