@@ -236,7 +236,7 @@ impl PrefixHistograms {
     }
 
     fn make_prefix_sums(&mut self) {
-        for context in self.bins.chunks_exact_mut(NUM_ERR_BINS) {
+        for context in self.bins.as_chunks_mut::<NUM_ERR_BINS>().0 {
             let mut prev = 0;
             for index in context {
                 if *index == 0 {
@@ -644,7 +644,12 @@ fn learned_from_root(root: Node) -> LearnedDcTree {
     let dc_leaves = bfs_dc_leaves(dc_root);
     debug_assert_eq!(dc_leaves.len(), dc_leaf_ctx.len());
     let mut dc_context = vec![0u16; NUM_CHANNELS * NUM_ERR_BINS];
-    for (ch, lookup) in dc_context.chunks_exact_mut(NUM_ERR_BINS).enumerate() {
+    for (ch, lookup) in dc_context
+        .as_chunks_mut::<NUM_ERR_BINS>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         fill_context_range(dc_root, ch, 0, lookup, &|node| {
             let idx = dc_leaves
                 .iter()
@@ -707,7 +712,12 @@ fn meta_context_lookup(meta_root: &Node, leaves: &[(LeafTag, u16)]) -> Vec<u16> 
     }
     let mut meta_context = vec![0u16; NUM_META_CONTEXTS * NUM_ERR_BINS];
     let refinements = collect_refinements(meta_root);
-    for (sc, lookup) in meta_context.chunks_exact_mut(NUM_ERR_BINS).enumerate() {
+    for (sc, lookup) in meta_context
+        .as_chunks_mut::<NUM_ERR_BINS>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         if let Some(sub) = refinements.get(&(sc as u8)) {
             fill_context_range(sub, 0, 0, lookup, &|node| match node {
                 Node::Leaf {
