@@ -323,6 +323,7 @@ pub(crate) fn encode_gain_map(base: &EncodeConfig) -> Result<Option<EncodedGainM
         orientation: base.orientation,
         lossless: gm.lossless,
         lossless_slow_region_policy: false,
+        lossless_extraslow_region_policy: false,
         fill_invisible: base.fill_invisible,
         alpha_distance: None,
         function_fields: false,

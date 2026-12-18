@@ -149,6 +149,7 @@ pub(crate) fn learn_global_plane_tree(
         split_cost_bits: GLOBAL_PLANE_SPLIT_COST_BITS / step as f32,
         min_node: MA_MIN_NODE_SAMPLES,
         allow_wp: false,
+        flat_preds: u16::MAX,
         allowed_preds: if budget.gradient_only {
             1 << PREDICTOR_GRADIENT
         } else if q > 1 {

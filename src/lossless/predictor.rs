@@ -87,6 +87,18 @@ static SLOW_PREDICTORS: [u32; 6] = [
     PREDICTOR_TOP,
 ];
 
+/// The predictors of `SLOW_PREDICTORS` as a bitmask: what the frames coded
+/// without a learned tree can use.
+pub(crate) const FLAT_PREDICTOR_MASK: u16 = {
+    let mut mask = 0u16;
+    let mut i = 0;
+    while i < SLOW_PREDICTORS.len() {
+        mask |= 1 << SLOW_PREDICTORS[i];
+        i += 1;
+    }
+    mask
+};
+
 /// Fixed-predictor fallback used wherever Fast mode hardcodes Weighted;
 /// Gradient when the decoding-speed setting excludes the Weighted Predictor.
 #[inline]

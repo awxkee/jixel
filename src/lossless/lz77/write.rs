@@ -67,10 +67,53 @@ pub(in crate::lossless) fn write_lz_section_tail<T: LzTokenSource>(
     min_symbol: u32,
     w: &mut BitWriter,
 ) {
+    write_lz_section_streams::<T, false>(
+        std::iter::once(tokens),
+        tail,
+        distance_context,
+        code,
+        min_symbol,
+        w,
+    );
+}
+
+/// Write RGB's fixed-HybridUint literal section from the original channel
+/// buffers. All chunks belong to one rANS state, in channel order.
+pub(in crate::lossless) fn write_literal_ans_chunks(
+    chunks: &[&[Token]],
+    code: &EntropyCode<'_>,
+    w: &mut BitWriter,
+) {
+    debug_assert!(!code.use_prefix_code);
+    debug_assert!(
+        code.hybrid_uint_configs
+            .iter()
+            .all(|&config| config == crate::entropy::HybridUintConfig::DEFAULT)
+    );
+    write_lz_section_streams::<Token, true>(
+        chunks.iter().copied(),
+        ConstantTail::NONE,
+        0,
+        code,
+        code.lz_min_symbol,
+        w,
+    );
+}
+
+fn write_lz_section_streams<'a, T: LzTokenSource + 'a, const FIXED_LITERALS: bool>(
+    chunks: impl DoubleEndedIterator<Item = &'a [T]> + Clone,
+    tail: ConstantTail,
+    distance_context: u32,
+    code: &EntropyCode<'_>,
+    min_symbol: u32,
+    w: &mut BitWriter,
+) {
     let min_symbol = code.lz_min_symbol.max(min_symbol);
     if code.use_prefix_code {
-        for t in lz_tokens(tokens) {
-            write_lz_token(t, distance_context, code, min_symbol, w);
+        for tokens in chunks {
+            for t in lz_tokens(tokens) {
+                write_lz_token(t, distance_context, code, min_symbol, w);
+            }
         }
         if tail.count > 0 {
             let hist = code.context_map[tail.context as usize] as usize;
@@ -107,8 +150,25 @@ pub(in crate::lossless) fn write_lz_section_tail<T: LzTokenSource>(
         0
     };
 
-    let expanded_len =
-        tokens.len() + lz_tokens(tokens).filter(|token| token.is_lz77()).count() + tail_count;
+    let expanded_len = chunks
+        .clone()
+        .map(|tokens| {
+            tokens.len()
+                + if FIXED_LITERALS {
+                    0
+                } else {
+                    lz_tokens(tokens).filter(|token| token.is_lz77()).count()
+                }
+        })
+        .sum::<usize>()
+        + tail_count;
+    let pack_literal = |value, hist: usize| {
+        if FIXED_LITERALS {
+            crate::entropy::uint_encode(value)
+        } else {
+            crate::entropy::uint_encode_with_config(value, code.hybrid_uint_configs[hist])
+        }
+    };
     // Most symbols in a nearly deterministic context emit no ANS word.
     // Keep one presence bit per symbol and only the actual 16-bit words.
     let mut present = vec![0u64; expanded_len.div_ceil(64)];
@@ -132,21 +192,19 @@ pub(in crate::lossless) fn write_lz_section_tail<T: LzTokenSource>(
     for _ in 0..tail_count {
         put(&mut coder, tail_hist, tail_sym);
     }
-    for t in lz_tokens(tokens).rev() {
-        let hist = code.context_map[t.context as usize] as usize;
-        if t.is_lz77() {
-            let dhist = code.context_map[distance_context as usize] as usize;
-            let (sym, _, _) = crate::entropy::uint_encode_with_config(
-                t.distance,
-                code.hybrid_uint_configs[dhist],
-            );
-            put(&mut coder, dhist, sym);
-            let (sym, _, _) = lz77_length_encode(t.value);
-            put(&mut coder, hist, min_symbol + sym);
-        } else {
-            let (sym, _, _) =
-                crate::entropy::uint_encode_with_config(t.value, code.hybrid_uint_configs[hist]);
-            put(&mut coder, hist, sym);
+    for tokens in chunks.clone().rev() {
+        for t in lz_tokens(tokens).rev() {
+            let hist = code.context_map[t.context as usize] as usize;
+            if !FIXED_LITERALS && t.is_lz77() {
+                let dhist = code.context_map[distance_context as usize] as usize;
+                let (sym, _, _) = pack_literal(t.distance, dhist);
+                put(&mut coder, dhist, sym);
+                let (sym, _, _) = lz77_length_encode(t.value);
+                put(&mut coder, hist, min_symbol + sym);
+            } else {
+                let (sym, _, _) = pack_literal(t.value, hist);
+                put(&mut coder, hist, sym);
+            }
         }
     }
     w.write(32, coder.state() as u64);
@@ -155,25 +213,27 @@ pub(in crate::lossless) fn write_lz_section_tail<T: LzTokenSource>(
         ordinal -= 1;
         if present[ordinal / 64] & (1u64 << (ordinal % 64)) != 0 {
             let word = emitted.next().expect("one word per presence bit");
-            w.write(16, word as u64);
-        }
-        w.write(nbits as usize, bits as u64);
-    };
-    for t in lz_tokens(tokens) {
-        if t.is_lz77() {
-            let (_, nbits, bits) = lz77_length_encode(t.value);
-            write(nbits, bits);
-            let dhist = code.context_map[distance_context as usize] as usize;
-            let (_, nbits, bits) = crate::entropy::uint_encode_with_config(
-                t.distance,
-                code.hybrid_uint_configs[dhist],
+            w.write(
+                16 + nbits as usize,
+                u64::from(word) | (u64::from(bits) << 16),
             );
-            write(nbits, bits);
         } else {
-            let hist = code.context_map[t.context as usize] as usize;
-            let (_, nbits, bits) =
-                crate::entropy::uint_encode_with_config(t.value, code.hybrid_uint_configs[hist]);
-            write(nbits, bits);
+            w.write(nbits as usize, bits as u64);
+        }
+    };
+    for tokens in chunks {
+        for t in lz_tokens(tokens) {
+            if !FIXED_LITERALS && t.is_lz77() {
+                let (_, nbits, bits) = lz77_length_encode(t.value);
+                write(nbits, bits);
+                let dhist = code.context_map[distance_context as usize] as usize;
+                let (_, nbits, bits) = pack_literal(t.distance, dhist);
+                write(nbits, bits);
+            } else {
+                let hist = code.context_map[t.context as usize] as usize;
+                let (_, nbits, bits) = pack_literal(t.value, hist);
+                write(nbits, bits);
+            }
         }
     }
     for _ in 0..tail_count {

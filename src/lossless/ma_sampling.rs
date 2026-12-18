@@ -674,6 +674,7 @@ pub(crate) fn tokenize_dc_channel(
     c: usize,
     tree: &LearnedTree,
     leaf_ctx: &[u32],
+    context_offsets: &[i32],
     wp_params: WpParams,
     out: &mut Vec<Token>,
 ) {
@@ -683,6 +684,36 @@ pub(crate) fn tokenize_dc_channel(
     }
     let refs = g.refs(c);
     let pixels = &g.planes[c];
+    let offsets = if context_offsets.is_empty() {
+        &[0; crate::coder_scratch::LZ77_MAX_CONTEXTS]
+    } else {
+        context_offsets
+    };
+    // Batching pays for its lookup and row scratch on larger DC channels.
+    const MIN_BATCH_VALUES: usize = 4096;
+    if w * h >= MIN_BATCH_VALUES {
+        let lookup = MaLookup::new(tree, leaf_ctx, c as u32, g.stream);
+        let refs = &refs[..refs.len().min(lookup.reference_planes())];
+        let mut tokens = RawTokens::Wide(std::mem::take(out));
+        tokenize_channel_ma(
+            |y| &pixels[y * w..(y + 1) * w],
+            w,
+            h,
+            c as u32,
+            g.stream,
+            refs,
+            wp_params,
+            true,
+            &lookup,
+            offsets,
+            &mut tokens,
+        );
+        let RawTokens::Wide(wide) = tokens else {
+            unreachable!()
+        };
+        *out = wide;
+        return;
+    }
     walk_channel_ma(
         |y| &pixels[y * w..(y + 1) * w],
         w,
@@ -695,9 +726,10 @@ pub(crate) fn tokenize_dc_channel(
         |_x, _y, v, p, n, wp_pred| {
             let (node, pred) = tree.lookup(p);
             let pv = predictor_value(pred, n, wp_pred);
+            let context = leaf_ctx[node as usize];
             out.push(Token::new(
-                leaf_ctx[node as usize],
-                pack_signed((v - pv) as i32),
+                context,
+                pack_signed((v - pv) as i32 - offsets[context as usize]),
             ));
         },
     );

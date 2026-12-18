@@ -57,6 +57,7 @@ pub(super) struct MaLookup {
     split_count: usize,
     root: u32,
     needs_wp: bool,
+    reference_planes: usize,
 }
 
 impl MaLookup {
@@ -66,6 +67,7 @@ impl MaLookup {
             split_count: 0,
             root: 0,
             needs_wp: false,
+            reference_planes: 0,
         };
         lookup.root = lookup.add_node(tree, contexts, [channel as i32, stream], 0);
         lookup
@@ -98,6 +100,10 @@ impl MaLookup {
                 assert!(slot < SPLIT_CAPACITY);
                 self.split_count += 1;
                 self.needs_wp |= prop == 15;
+                if prop >= 16 {
+                    self.reference_planes =
+                        self.reference_planes.max((usize::from(prop) - 16) / 4 + 1);
+                }
                 let le = self.add_node(tree, contexts, fixed, le);
                 let gt = self.add_node(tree, contexts, fixed, gt);
                 self.splits[slot] = Split {
@@ -112,6 +118,11 @@ impl MaLookup {
 
     pub(super) fn needs_wp(&self) -> bool {
         self.needs_wp
+    }
+
+    /// Number of leading reference planes the folded tree can read.
+    pub(super) fn reference_planes(&self) -> usize {
+        self.reference_planes
     }
 
     /// Return the unchanged leaf context and predictor for this channel.

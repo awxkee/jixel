@@ -37,8 +37,9 @@ use super::super::header::{
     write_frame_header_modular_kind, write_modular_transforms, write_toc_entry,
 };
 use super::super::lz77::{
-    LzToken, RunLzWriter, build_lz_pixel_code, lz77_compress_channels_for_speed_with_depth,
-    lz77_compress_for_speed_with_depth, write_local_tree_lz77, write_lz_section,
+    LzToken, RunLzWriter, build_lz_pixel_code, build_lz_pixel_code_ans,
+    lz77_compress_channels_for_speed_with_depth, lz77_compress_for_speed_with_depth,
+    write_local_tree_lz77, write_lz_section,
 };
 use super::super::predictor::{
     GradPackInteriorFn, GradientScratch, SqueezePredictorCost, TokenSink, channel_to_context,
@@ -149,14 +150,15 @@ fn add_alpha_predictor_cost(
     }
 }
 
-fn estimated_local_lz_stream_bits(
+pub(crate) fn write_local_lz_stream(
     lz: &[LzToken],
     predictors: &[u32],
     num_contexts: usize,
     min_symbol: u32,
     speed: crate::Speed,
     scratch: &mut CoderScratch,
-) -> usize {
+    writer: &mut BitWriter,
+) {
     let code = build_lz_pixel_code(
         speed.effort().lz_exhaustive_entropy(),
         std::iter::once(lz),
@@ -166,31 +168,37 @@ fn estimated_local_lz_stream_bits(
         &mut scratch.lz_entropy,
         &mut scratch.huffman_pool,
     );
-    let mut writer = BitWriter::new();
     write_local_tree_lz77(
         predictors,
         &code,
         min_symbol,
         &mut scratch.huffman_pool,
-        &mut writer,
+        writer,
     );
-    write_lz_section(lz, num_contexts as u32, &code, min_symbol, &mut writer);
-    writer.bits_written()
+    write_lz_section(lz, num_contexts as u32, &code, min_symbol, writer);
+}
+
+pub(super) struct LocalPalettePrice {
+    bits: usize,
+    index_cost: SqueezePredictorCost,
+    pub(super) predictors: [u32; 2],
+    pub(super) stream: Option<BitWriter>,
 }
 
 /// Bits of one order of a group palette under the flat coder: its chosen
 /// predictors, the run/literal stream estimate and the transform header,
 /// with the index channel's predictor costs.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn local_palette_flat_bits(
+fn price_local_palette(
     palette: &LocalPaletteGroup,
     nb_chans: usize,
     min_symbol: u32,
     grad_pack_fn: GradPackInteriorFn,
     speed: crate::Speed,
     use_wp: bool,
+    keep_stream: bool,
     scratch: &mut CoderScratch,
-) -> (usize, SqueezePredictorCost) {
+) -> LocalPalettePrice {
     // Below Slow the price keeps the fixed predictor: the frame pools one
     // index predictor over every palette group, so a per-group best
     // predictor prices orders the frame never codes that way (opendoodles
@@ -234,61 +242,71 @@ pub(super) fn local_palette_flat_bits(
         &mut palette_transform,
     );
     let palette_lz = palette_tokens.finish();
-    let bits = estimated_local_lz_stream_bits(
+    let mut stream = BitWriter::new();
+    write_local_lz_stream(
         &palette_lz,
         &palette_predictors,
         2,
         min_symbol,
         speed,
         scratch,
-    ) + palette_transform.bits_written();
-    (bits, index_cost)
+        &mut stream,
+    );
+    LocalPalettePrice {
+        bits: stream.bits_written() + palette_transform.bits_written(),
+        index_cost,
+        predictors: palette_predictors,
+        stream: keep_stream.then_some(stream),
+    }
 }
 
 /// The cheapest index order of a group palette under the flat coder: the
 /// color sort it was built with against the co-occurrence chain and its
-/// tour, each priced by `local_palette_flat_bits`. The index-plane
+/// tour, each priced by `price_local_palette`. The index-plane
 /// estimator misranks them by a few percent on illustrations; the coder's
 /// own price does not. Returns the winner with its bits and index costs.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn race_local_palette_orders(
     palette: LocalPaletteGroup,
+    orders: Vec<Vec<i32>>,
     nb_chans: usize,
     min_symbol: u32,
     grad_pack_fn: GradPackInteriorFn,
     speed: crate::Speed,
     use_wp: bool,
+    keep_stream: bool,
     scratch: &mut CoderScratch,
-) -> (LocalPaletteGroup, usize, SqueezePredictorCost) {
-    let (mut best_bits, mut best_cost) = local_palette_flat_bits(
+) -> (LocalPaletteGroup, LocalPalettePrice) {
+    let mut price = price_local_palette(
         &palette,
         nb_chans,
         min_symbol,
         grad_pack_fn,
         speed,
         use_wp,
+        keep_stream,
         scratch,
     );
     let mut best = None;
-    for order in local_palette_order_candidates(&palette) {
+    for order in orders {
         let mut candidate = palette.clone();
         apply_palette_order(&mut candidate, &order);
-        let (bits, cost) = local_palette_flat_bits(
+        let candidate_price = price_local_palette(
             &candidate,
             nb_chans,
             min_symbol,
             grad_pack_fn,
             speed,
             use_wp,
+            keep_stream,
             scratch,
         );
-        if bits < best_bits {
-            best_bits = bits;
-            best_cost = cost;
+        if candidate_price.bits < price.bits {
+            price = candidate_price;
             best = Some(candidate);
         }
     }
-    (best.unwrap_or(palette), best_bits, best_cost)
+    (best.unwrap_or(palette), price)
 }
 
 /// The group's palette frame (in its cheapest index order) against its
@@ -310,13 +328,16 @@ fn local_palette_is_better(
     scratch: &mut CoderScratch,
 ) -> Option<(LocalPaletteGroup, SqueezePredictorCost)> {
     let nb_chans = num_color + usize::from(alpha.is_some());
-    let (palette, palette_bits, index_cost) = race_local_palette_orders(
+    let orders = local_palette_order_candidates(&palette);
+    let (palette, price) = race_local_palette_orders(
         palette,
+        orders,
         nb_chans,
         min_symbol,
         grad_pack_fn,
         speed,
         use_wp,
+        false,
         scratch,
     );
 
@@ -360,16 +381,19 @@ fn local_palette_is_better(
         None,
         None,
     );
-    let plain_bits = estimated_local_lz_stream_bits(
+    let mut plain_stream = BitWriter::new();
+    write_local_lz_stream(
         &plain_lz,
         &plain_predictors,
         nb_chans,
         min_symbol,
         speed,
         scratch,
-    ) + 2; // zero-transform count
+        &mut plain_stream,
+    );
+    let plain_bits = plain_stream.bits_written() + 2; // zero-transform count
 
-    (palette_bits < plain_bits).then_some((palette, index_cost))
+    (price.bits < plain_bits).then_some((palette, price.index_cost))
 }
 
 /// The flat path's builder: the original 256-color cap.
@@ -615,6 +639,7 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
     grad_pack_fn: GradPackInteriorFn,
     speed: crate::Speed,
     use_wp: bool,
+    ans: bool,
     frame_kind: ModularFrameKind<'_>,
     layout: GroupLayout,
     pool: &ThreadPool,
@@ -916,15 +941,28 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
         .map(|palette| palette.map(|palette| palette.nb_colors))
         .collect();
 
-    let code = build_lz_pixel_code(
-        speed.effort().lz_exhaustive_entropy(),
-        group_lz_tokens.iter().map(Vec::as_slice),
-        tree_chans,
-        min_symbol,
-        speed.effort().lz_refined_entropy,
-        &mut scratch.lz_entropy,
-        &mut scratch.huffman_pool,
-    );
+    let code = if ans {
+        build_lz_pixel_code_ans(
+            speed.effort().lz_exhaustive_entropy(),
+            group_lz_tokens.iter().map(Vec::as_slice),
+            tree_chans,
+            min_symbol,
+            speed.effort().lz_refined_entropy,
+            true,
+            &mut scratch.lz_entropy,
+            &mut scratch.huffman_pool,
+        )
+    } else {
+        build_lz_pixel_code(
+            speed.effort().lz_exhaustive_entropy(),
+            group_lz_tokens.iter().map(Vec::as_slice),
+            tree_chans,
+            min_symbol,
+            speed.effort().lz_refined_entropy,
+            &mut scratch.lz_entropy,
+            &mut scratch.huffman_pool,
+        )
+    };
 
     write_frame_header_modular_kind(alpha.is_some(), frame_kind, layout, writer);
     let num_sections = 1 + num_dc_groups + 1 + num_ac_groups;

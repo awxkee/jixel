@@ -80,10 +80,7 @@ pub(super) use local::{
 
 use super::GroupLayout;
 use super::header::{write_frame_header_modular_kind, write_toc_entry};
-use super::lz77::{
-    RunLzWriter, build_lz_pixel_code, lz77_compress_for_speed, write_local_tree_lz77,
-    write_lz_section,
-};
+use super::lz77::{RunLzWriter, lz77_compress_for_speed};
 use super::predictor::{GradPackInteriorFn, choose_predictor_for_rows, fixed_predictor};
 use super::rct::selected_rct_row_fn;
 use crate::bit_writer::BitWriter;
@@ -312,7 +309,7 @@ pub(super) fn try_encode_palette_single_group(
 
     let nb_chans = 2usize;
     let distance_ctx = nb_chans as u32;
-    let (preds, mut section, lz_tokens) = {
+    let mut section = {
         let palette = if num_color == 1 {
             // A gray frame's palette is its group palette: no RCT to undo.
             let Some(palette) = build_local_palette_group_limited(
@@ -385,23 +382,34 @@ pub(super) fn try_encode_palette_single_group(
             }
         };
         let nb_colors = palette.nb_colors;
-        // The index order: the color sort against the co-occurrence chain
-        // and its tour, priced by the flat coder.
-        let (palette, _, _) = local::race_local_palette_orders(
-            palette,
-            num_c,
-            min_symbol,
-            grad_pack_fn,
-            speed,
-            use_wp,
-            scratch,
-        );
+        let orders = local::local_palette_order_candidates(&palette);
+        let reuse_price = speed != crate::Speed::UltraFast;
+        let (palette, price) = if reuse_price && orders.is_empty() {
+            // The single-group caller only needs a rate comparison when
+            // there is another palette order to try.
+            (palette, None)
+        } else {
+            let (palette, price) = local::race_local_palette_orders(
+                palette,
+                orders,
+                num_c,
+                min_symbol,
+                grad_pack_fn,
+                speed,
+                use_wp,
+                reuse_price && !speed.effort().lz_deep,
+                scratch,
+            );
+            (palette, Some(price))
+        };
         // 4) Channel accessors (channel 0 = palette, channel 1 = index).
         let pget = |y: usize| &palette.palette[y * nb_colors..][..nb_colors];
         let iget = |y: usize| &palette.indices[y * xsize..][..xsize];
 
         // 5) Slow searches predictors per channel; Fast stays fixed Weighted.
-        let preds = if speed.effort().predictor_search {
+        let preds = if let Some(price) = &price {
+            price.predictors
+        } else if speed.effort().predictor_search {
             [
                 choose_predictor_for_rows(pget, nb_colors, num_c, use_wp),
                 choose_predictor_for_rows(iget, xsize, ysize, use_wp),
@@ -420,46 +428,43 @@ pub(super) fn try_encode_palette_single_group(
         section.write(1, 1); // wp_default = 1
         write_palette_transform(num_c as u32, nb_colors as u32, &mut section);
 
-        let lz_tokens = if speed.effort().lz_deep {
-            let mut tokens = Vec::with_capacity(num_c * nb_colors + npx);
-            palette.tokenize(
-                nb_chans,
-                &preds,
-                grad_pack_fn,
-                &mut scratch.gradient,
-                &mut tokens,
-            );
-            lz77_compress_for_speed(&tokens, distance_ctx, speed, scratch)
+        if let Some(stream) = price.and_then(|price| price.stream) {
+            // The pricing pass already wrote these exact predictors and runs.
+            section.append(&stream);
         } else {
-            let mut runs = RunLzWriter::with_capacity((num_c * nb_colors + npx).min(16 * 1024));
-            palette.tokenize(
-                nb_chans,
+            let lz_tokens = if speed.effort().lz_deep {
+                let mut tokens = Vec::with_capacity(num_c * nb_colors + npx);
+                palette.tokenize(
+                    nb_chans,
+                    &preds,
+                    grad_pack_fn,
+                    &mut scratch.gradient,
+                    &mut tokens,
+                );
+                lz77_compress_for_speed(&tokens, distance_ctx, speed, scratch)
+            } else {
+                let mut runs = RunLzWriter::with_capacity((num_c * nb_colors + npx).min(16 * 1024));
+                palette.tokenize(
+                    nb_chans,
+                    &preds,
+                    grad_pack_fn,
+                    &mut scratch.gradient,
+                    &mut runs,
+                );
+                runs.finish()
+            };
+            local::write_local_lz_stream(
+                &lz_tokens,
                 &preds,
-                grad_pack_fn,
-                &mut scratch.gradient,
-                &mut runs,
+                nb_chans,
+                min_symbol,
+                speed,
+                scratch,
+                &mut section,
             );
-            runs.finish()
-        };
-        (preds, section, lz_tokens)
+        }
+        section
     };
-    let code = build_lz_pixel_code(
-        speed.effort().lz_exhaustive_entropy(),
-        std::iter::once(lz_tokens.as_slice()),
-        nb_chans,
-        min_symbol,
-        speed.effort().lz_refined_entropy,
-        &mut scratch.lz_entropy,
-        &mut scratch.huffman_pool,
-    );
-    write_local_tree_lz77(
-        &preds,
-        &code,
-        min_symbol,
-        &mut scratch.huffman_pool,
-        &mut section,
-    );
-    write_lz_section(&lz_tokens, distance_ctx, &code, min_symbol, &mut section);
     section.zero_pad_to_byte();
 
     writer.write(1, 0); // no permutation

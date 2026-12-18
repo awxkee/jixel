@@ -36,7 +36,7 @@ use super::{
 use crate::adaptive_quant::dirty_log2f;
 use crate::coder_scratch::{CoderScratch, LZ77_MAX_CONTEXTS, LzEntropyScratch};
 use crate::entropy::{
-    EntropyCode, Histogram, HybridUintConfig, PrefixCode, Token, WIDE_TABLE_ENTRIES,
+    ALPHABET_SIZE, EntropyCode, Histogram, HybridUintConfig, PrefixCode, Token, WIDE_TABLE_ENTRIES,
     build_huffman_codes_into, cluster_histograms_fixed, f_log2, uint_encode,
     uint_encode_with_config,
 };
@@ -268,7 +268,7 @@ where
 /// prefix code spends at least one bit on every token. `refined` still adds
 /// the hybrid-uint selection.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_lz_pixel_code_ans<'tokens, 'scratch, I>(
+pub(crate) fn build_lz_pixel_code_ans<'tokens, 'scratch, T, I>(
     thorough: bool,
     streams: I,
     nb_chans: usize,
@@ -279,9 +279,10 @@ pub(crate) fn build_lz_pixel_code_ans<'tokens, 'scratch, I>(
     huffman_pool: &mut Vec<crate::entropy::HuffmanNode>,
 ) -> EntropyCode<'scratch>
 where
-    I: Iterator<Item = &'tokens [LzToken]> + Clone,
+    T: LzTokenSource + 'tokens,
+    I: Iterator<Item = &'tokens [T]> + Clone,
 {
-    let streams: Vec<&'tokens [LzToken]> = streams.collect();
+    let streams: Vec<&'tokens [T]> = streams.collect();
     build_lz_pixel_code_slices(
         thorough,
         &streams,
@@ -747,8 +748,7 @@ pub(in crate::lossless) fn build_lz_pixel_code_tails<
     scratch: &'scratch mut LzEntropyScratch,
     huffman_pool: &mut Vec<crate::entropy::HuffmanNode>,
 ) -> EntropyCode<'scratch> {
-    debug_assert_eq!(streams.len(), tails.len());
-    build_lz_pixel_code_slices(
+    build_lz_pixel_code_tails_with(
         thorough,
         streams,
         tails,
@@ -761,6 +761,165 @@ pub(in crate::lossless) fn build_lz_pixel_code_tails<
         scratch,
         huffman_pool,
     )
+}
+
+/// [`build_lz_pixel_code_tails`] that codes with ANS when `ans` is set,
+/// refined or not.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::lossless) fn build_lz_pixel_code_tails_with<
+    'tokens,
+    'scratch,
+    T: LzTokenSource + 'tokens,
+>(
+    thorough: bool,
+    streams: &[&'tokens [T]],
+    tails: &[ConstantTail],
+    nb_chans: usize,
+    min_symbol: u32,
+    refined: bool,
+    ans_cluster: bool,
+    ans: bool,
+    pool: Option<&ThreadPool>,
+    scratch: &'scratch mut LzEntropyScratch,
+    huffman_pool: &mut Vec<crate::entropy::HuffmanNode>,
+) -> EntropyCode<'scratch> {
+    debug_assert_eq!(streams.len(), tails.len());
+    build_lz_pixel_code_slices(
+        thorough,
+        streams,
+        tails,
+        nb_chans,
+        min_symbol,
+        refined,
+        ans_cluster,
+        ans,
+        pool,
+        scratch,
+        huffman_pool,
+    )
+}
+
+/// The Fast run/literal stream's counts before clustering. The RGB policy
+/// retains them while trying rANS, so either decision can reuse the counts.
+pub(in crate::lossless) struct FastPrefix {
+    histograms: Vec<Histogram>,
+    extra_bits: usize,
+    min_symbol: u32,
+    pub(in crate::lossless) token_count: usize,
+}
+
+impl FastPrefix {
+    pub(in crate::lossless) fn count(
+        tokens: impl Iterator<Item = LzToken>,
+        distance_context: u32,
+        min_symbol: u32,
+    ) -> Self {
+        let mut histograms = vec![Histogram::new(); distance_context as usize + 1];
+        let mut token_count = 0;
+        let extra_bits = lz_add_histograms(
+            tokens.inspect(|_| token_count += 1),
+            &mut histograms,
+            min_symbol,
+            distance_context,
+        ) as usize;
+        Self {
+            histograms,
+            extra_bits,
+            min_symbol,
+            token_count,
+        }
+    }
+
+    /// The stock code shares prefix trees among contexts and limits their
+    /// depth. Each context's own unrestricted Huffman tree can only cost
+    /// less. The fixed HybridUint extra bits are the same in either case.
+    pub(in crate::lossless) fn payload_lower_bound(&self) -> usize {
+        self.extra_bits
+            + self
+                .histograms
+                .iter()
+                .map(huffman_merge_bits)
+                .sum::<usize>()
+    }
+
+    pub(in crate::lossless) fn build<'scratch>(
+        mut self,
+        scratch: &'scratch mut LzEntropyScratch,
+        huffman_pool: &mut Vec<crate::entropy::HuffmanNode>,
+    ) -> (EntropyCode<'scratch>, usize) {
+        let num_contexts = self.histograms.len();
+        let context_map = &mut scratch.context_map[..num_contexts];
+        let num_clusters = cluster_histograms_fixed(
+            &mut self.histograms,
+            context_map,
+            false,
+            crate::entropy::CLUSTERS_LIMIT,
+            &mut scratch.clustering,
+            huffman_pool,
+        );
+        let configs = &mut scratch.configs[..num_clusters];
+        configs.fill(HybridUintConfig::DEFAULT);
+        let histograms = &self.histograms[..num_clusters];
+        let code = finish_lz_entropy(
+            histograms,
+            None,
+            &mut scratch.prefix_codes,
+            context_map,
+            configs,
+            &mut scratch.ans,
+            huffman_pool,
+            false,
+            self.min_symbol,
+        );
+        let payload_bits = self.extra_bits
+            + histograms
+                .iter()
+                .zip(code.prefix_codes)
+                .map(|(histogram, prefix)| {
+                    histogram
+                        .counts
+                        .iter()
+                        .zip(&prefix.depths)
+                        .map(|(&count, &depth)| count as usize * usize::from(depth))
+                        .sum::<usize>()
+                })
+                .sum::<usize>();
+        (code, payload_bits)
+    }
+}
+
+/// Sum the weights of the internal nodes without constructing codewords.
+fn huffman_merge_bits(histogram: &Histogram) -> usize {
+    let mut weights = [0u32; 2 * ALPHABET_SIZE];
+    let mut leaves = 0;
+    for count in histogram.counts.iter().copied().filter(|&count| count != 0) {
+        weights[leaves] = count;
+        leaves += 1;
+    }
+    if leaves < 2 {
+        return 0;
+    }
+    weights[..leaves].sort_unstable();
+    let mut leaf = 0;
+    let mut merged = leaves;
+    let mut pop_min = |weights: &[u32], tail| {
+        if leaf < leaves && (merged == tail || weights[leaf] <= weights[merged]) {
+            let weight = weights[leaf];
+            leaf += 1;
+            weight
+        } else {
+            let weight = weights[merged];
+            merged += 1;
+            weight
+        }
+    };
+    let mut bits = 0;
+    for tail in leaves..2 * leaves - 1 {
+        let weight = pop_min(&weights, tail) + pop_min(&weights, tail);
+        weights[tail] = weight;
+        bits += weight as usize;
+    }
+    bits
 }
 
 /// The tails' contexts and symbol-0 counts, one entry per distinct context.
@@ -1689,37 +1848,35 @@ fn finish_lz_entropy<'a>(
     let num_clusters = histograms.len();
     grow_entropy_scratch(prefix_codes, num_clusters, PrefixCode::zero());
     let prefix_codes = &mut prefix_codes[..num_clusters];
-    if wide_counts.is_some() {
-        // A wide code is ANS-only; `histograms` no longer describe it.
-        debug_assert!(use_ans);
+    if use_ans {
         prefix_codes.fill(PrefixCode::zero());
     } else {
         build_huffman_codes_into(histograms, prefix_codes, huffman_pool);
-    }
 
-    // Apply the single-symbol patch (mirrors build_pixel_code) per cluster so
-    // that contexts with one unique symbol still emit a parseable code.
-    for pc in prefix_codes.iter_mut() {
-        let mut nonzero = 0;
-        let mut idx = 0;
-        for (i, &d) in pc.depths.iter().enumerate() {
-            if d != 0 {
-                nonzero += 1;
-                idx = i;
-                if nonzero > 1 {
-                    break;
+        // Apply the single-symbol patch (mirrors build_pixel_code) per cluster so
+        // that contexts with one unique symbol still emit a parseable code.
+        for pc in prefix_codes.iter_mut() {
+            let mut nonzero = 0;
+            let mut idx = 0;
+            for (i, &d) in pc.depths.iter().enumerate() {
+                if d != 0 {
+                    nonzero += 1;
+                    idx = i;
+                    if nonzero > 1 {
+                        break;
+                    }
                 }
             }
-        }
-        if nonzero == 1 {
-            if idx == 0 {
-                pc.depths[idx] = 0;
-                pc.bits[idx] = 0;
-            } else {
-                pc.depths[0] = 1;
-                pc.bits[0] = 0;
-                pc.depths[idx] = 1;
-                pc.bits[idx] = 1;
+            if nonzero == 1 {
+                if idx == 0 {
+                    pc.depths[idx] = 0;
+                    pc.bits[idx] = 0;
+                } else {
+                    pc.depths[0] = 1;
+                    pc.bits[0] = 0;
+                    pc.depths[idx] = 1;
+                    pc.bits[idx] = 1;
+                }
             }
         }
     }

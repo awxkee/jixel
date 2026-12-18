@@ -322,6 +322,10 @@ static ULTRAFAST: Effort = Effort {
 };
 
 static FASTEST: Effort = Effort {
+    // --- modular (lossless) ---
+    rct_search: true,
+    local_palette_predictors: true,
+    // --- VarDCT ---
     square_merges: true,
     merge_32: true,
     merge_busy_quads: true,

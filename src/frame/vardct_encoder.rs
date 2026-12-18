@@ -1688,29 +1688,36 @@ fn encode_frame_core_inner(
                          scratch: &mut CoderScratch| {
             // Under the MA arm the candidate parameters are priced first
             // under the incumbent's tree and code.
-            let candidate = match dc_entropy.dc_tokens_under(ctx, scratch, &dc_datas, params) {
-                Some(dc) => {
-                    let estimate = dc_entropy.bits_with(dim.num_dc_groups, scratch, &dc, params);
-                    if estimate * 10_000 >= best_bits * (10_000 + DC_WP_SKIP_MARGIN_PER_10K) {
-                        return;
-                    }
-                    dc_entropy.warmed(ctx, scratch, dc, params)
+            if let Some(dc) = dc_entropy.dc_tokens_with_wp(ctx, scratch, &dc_datas, params) {
+                let estimate =
+                    dc_entropy.bits_with(dim.num_dc_groups, scratch, &dc, params, &dc_entropy.code);
+                if estimate * 10_000 >= best_bits * (10_000 + DC_WP_SKIP_MARGIN_PER_10K) {
+                    return;
                 }
-                None => None,
+                if let Some(code) = dc_entropy.warmed_code(ctx, scratch, &dc) {
+                    let bits = dc_entropy.bits_with(dim.num_dc_groups, scratch, &dc, params, &code);
+                    if bits < best_bits {
+                        best_bits = bits;
+                        if let std::borrow::Cow::Owned(dc) = dc {
+                            dc_entropy.dc = dc;
+                        }
+                        dc_entropy.code = code;
+                        dc_entropy.wp_params = params;
+                    }
+                    return;
+                }
             }
-            .unwrap_or_else(|| {
-                super::dc_entropy::prepare_dc_entropy(
-                    ctx,
-                    scratch,
-                    &dc_datas,
-                    dim.num_dc_groups,
-                    epf_sharpness,
-                    use_dc_frame,
-                    distance,
-                    params,
-                    dc_entropy.ma_tree.as_ref(),
-                )
-            });
+            let candidate = super::dc_entropy::prepare_dc_entropy(
+                ctx,
+                scratch,
+                &dc_datas,
+                dim.num_dc_groups,
+                epf_sharpness,
+                use_dc_frame,
+                distance,
+                params,
+                dc_entropy.ma_tree.as_ref(),
+            );
             let bits = candidate.bits(dim.num_dc_groups, scratch);
             if bits < best_bits {
                 best_bits = bits;
@@ -1761,31 +1768,20 @@ fn encode_frame_core_inner(
             &rates,
             &ctx.thread_pool,
         )?;
-        if changed {
-            // The DC levels moved by a few steps: re-tokenize through the
-            // same tree and warm-start the code from the pre-refit one
-            // (recount, Slow refinement). On 30 encodes at Medium and
-            // MediumSlow that matched a rebuild from scratch (bytes
-            // −0.0006 % in all, −0.20..+0.03 % per image) at a third of
-            // the call's time.
-            let trees = trees.clone();
-            let warmed = dc_entropy
-                .dc_tokens_under(ctx, scratch, &dc_datas, dc_entropy.wp_params)
-                .and_then(|dc| dc_entropy.warmed(ctx, scratch, dc, dc_entropy.wp_params));
-            dc_entropy = match warmed {
-                Some(entropy) => entropy,
-                None => super::dc_entropy::prepare_dc_entropy(
-                    ctx,
-                    scratch,
-                    &dc_datas,
-                    dim.num_dc_groups,
-                    epf_sharpness,
-                    use_dc_frame,
-                    distp.distance,
-                    dc_entropy.wp_params,
-                    Some(&trees),
-                ),
-            };
+        // Recount with the current tree after rounding. Rebuild only when
+        // a new token no longer fits the incumbent's cluster configuration.
+        if changed && !dc_entropy.retokenize_and_warm(ctx, scratch, &dc_datas) {
+            dc_entropy = super::dc_entropy::prepare_dc_entropy(
+                ctx,
+                scratch,
+                &dc_datas,
+                dim.num_dc_groups,
+                epf_sharpness,
+                use_dc_frame,
+                distp.distance,
+                dc_entropy.wp_params,
+                dc_entropy.ma_tree.as_ref(),
+            );
         }
     }
     // DC polish: unit moves of the finished levels under both metrics,
@@ -1818,25 +1814,18 @@ fn encode_frame_core_inner(
             skip_dc_smoothing,
             &rates,
         )?;
-        if changed {
-            let trees = trees.clone();
-            let warmed = dc_entropy
-                .dc_tokens_under(ctx, scratch, &dc_datas, dc_entropy.wp_params)
-                .and_then(|dc| dc_entropy.warmed(ctx, scratch, dc, dc_entropy.wp_params));
-            dc_entropy = match warmed {
-                Some(entropy) => entropy,
-                None => super::dc_entropy::prepare_dc_entropy(
-                    ctx,
-                    scratch,
-                    &dc_datas,
-                    dim.num_dc_groups,
-                    epf_sharpness,
-                    use_dc_frame,
-                    distp.distance,
-                    dc_entropy.wp_params,
-                    Some(&trees),
-                ),
-            };
+        if changed && !dc_entropy.retokenize_and_warm(ctx, scratch, &dc_datas) {
+            dc_entropy = super::dc_entropy::prepare_dc_entropy(
+                ctx,
+                scratch,
+                &dc_datas,
+                dim.num_dc_groups,
+                epf_sharpness,
+                use_dc_frame,
+                distp.distance,
+                dc_entropy.wp_params,
+                dc_entropy.ma_tree.as_ref(),
+            );
         }
     }
     let super::dc_entropy::DcEntropy {

@@ -1444,6 +1444,14 @@ pub(in crate::lossless) fn build_global_palettes(
             } else {
                 GLOBAL_PALETTE_MAX_COLORS
             };
+            // Once too many pixels have started a run, even a constant
+            // remainder cannot give a large palette enough repeated pixels.
+            let max_run_starts = if npx > LARGE_PALETTE_FREE_PIXELS {
+                let non_repeat_share = 100 - LARGE_PALETTE_MIN_REPEATS;
+                npx / 100 * non_repeat_share + npx % 100 * non_repeat_share / 100
+            } else {
+                npx
+            };
             let mut repeats = 0usize;
             seen.reserve(cap + 1);
             let mut first_seen: Vec<[i32; 4]> = Vec::with_capacity(cap + 1);
@@ -1458,7 +1466,10 @@ pub(in crate::lossless) fn build_global_palettes(
                         first_seen.push(color);
                         next
                     });
-                    if first_seen.len() > cap {
+                    if first_seen.len() > cap
+                        || (first_seen.len() > GLOBAL_PALETTE_MAX_COLORS
+                            && indices.len() - repeats >= max_run_starts)
+                    {
                         return false;
                     }
                     previous = (color, id);
@@ -1507,12 +1518,6 @@ pub(in crate::lossless) fn build_global_palettes(
                 (npx + num_c * nb_colors < num_c * npx).then_some(IndexImage::Narrower)
             };
             let index_image = index_image?;
-            if nb_colors > GLOBAL_PALETTE_MAX_COLORS
-                && npx > LARGE_PALETTE_FREE_PIXELS
-                && repeats * 100 < LARGE_PALETTE_MIN_REPEATS * npx
-            {
-                return None;
-            }
             if !gray {
                 let inverse = selected_rct_row_fn();
                 const BLOCK: usize = 64;
@@ -1558,6 +1563,31 @@ pub(in crate::lossless) fn build_global_palettes(
     let nb_colors = colors.len();
     let tentative = index_image == IndexImage::TentativeLevels;
     let value_order = index_image != IndexImage::Narrower;
+    // The palette under `order` (`order[canonical] = final index`).
+    let make_palette = |order: &[i32], indices| {
+        let mut palette = vec![0i32; num_c * nb_colors];
+        for (canonical, color) in colors.iter().enumerate() {
+            let index = order[canonical] as usize;
+            for c in 0..num_c {
+                // A gray palette holds the value and, after it, the alpha.
+                let component = if gray && c == 1 { 3 } else { c };
+                palette[c * nb_colors + index] = color[component];
+            }
+        }
+        GlobalPalette {
+            palette,
+            indices,
+            nb_colors,
+            num_c,
+            tentative,
+            value_order,
+        }
+    };
+    // A two-color palette has only the canonical order. The estimated
+    // candidates start at three colors, as does the anchor ramp.
+    if nb_colors <= 2 {
+        return Some((make_palette(&[0, 1][..nb_colors], indices), None));
+    }
     let race = race.filter(|race| {
         (!value_order || index_image == IndexImage::CombLevels)
             && (race.small || nb_colors > GLOBAL_PALETTE_MAX_COLORS)
@@ -1597,26 +1627,6 @@ pub(in crate::lossless) fn build_global_palettes(
             best_order = k;
         }
     }
-    // The palette under `order` (`order[canonical] = final index`).
-    let make_palette = |order: &[i32], indices| {
-        let mut palette = vec![0i32; num_c * nb_colors];
-        for (canonical, color) in colors.iter().enumerate() {
-            let index = order[canonical] as usize;
-            for c in 0..num_c {
-                // A gray palette holds the value and, after it, the alpha.
-                let component = if gray && c == 1 { 3 } else { c };
-                palette[c * nb_colors + index] = color[component];
-            }
-        }
-        GlobalPalette {
-            palette,
-            indices,
-            nb_colors,
-            num_c,
-            tentative,
-            value_order,
-        }
-    };
     let Some(race) = race else {
         let order = &orders[best_order];
         for index in &mut indices {

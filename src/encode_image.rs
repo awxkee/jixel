@@ -259,8 +259,8 @@ pub enum Speed {
     /// with the cheapest entropy coding. Skips everything `Fastest` skips.
     UltraFast,
     /// 16×16 merges on quiet blocks only, prefix-clustered contexts and the
-    /// DC predictor choice. Large lossy frames use a learned DC tree budget
-    /// and fast ANS refinement. Lossless is coded as at `Fast`.
+    /// DC predictor choice. Large lossy frames fit a DC tree with a fixed
+    /// 32-leaf limit and use fast ANS refinement. Lossless is coded as at `Fast`.
     Fastest,
     /// Square transforms only; lossless uses no learned context trees.
     #[default]
@@ -351,6 +351,9 @@ pub struct EncodeConfig {
     /// Use a fitted region decision for supported lossless Slow RGB frames.
     /// Defaults to true. See [`EncodeConfig::with_lossless_slow_region_policy`].
     pub lossless_slow_region_policy: bool,
+    /// Use a fitted region decision for supported lossless ExtraSlow RGB frames.
+    /// Defaults to false. See [`EncodeConfig::with_lossless_extraslow_region_policy`].
+    pub lossless_extraslow_region_policy: bool,
     /// Smooth color samples underneath fully transparent pixels before lossy
     /// encoding, using libjxl's neighbor fill, then flatten every fully
     /// transparent 8x8 block to its mean. Alpha and partially transparent
@@ -643,7 +646,7 @@ pub(crate) struct EncodeConfigImpl {
     /// If true, encode losslessly via the modular encoder. `distance` is then
     /// ignored. RGB and alpha both round-trip bit-perfectly.
     pub(crate) lossless: bool,
-    pub(crate) slow_region_policy: bool,
+    pub(crate) region_policy: bool,
     /// A lossy request coded losslessly (bi-level or few-level content): its
     /// frames count as a lossy encode's (`LosslessSettings::lossy_layer`).
     pub(crate) lossy_fallback: bool,
@@ -698,6 +701,7 @@ impl Default for EncodeConfig {
             orientation: Orientation::Normal,
             lossless: false,
             lossless_slow_region_policy: true,
+            lossless_extraslow_region_policy: false,
             fill_invisible: true,
             alpha_distance: None,
             function_fields: true,
@@ -761,7 +765,7 @@ impl Default for EncodeConfigImpl {
             black: false,
             bits_per_sample: BitsPerSample::Eight,
             lossless: false,
-            slow_region_policy: false,
+            region_policy: false,
             lossy_fallback: false,
             fill_invisible: true,
             progressive: false,
@@ -861,8 +865,8 @@ impl EncodeConfigImpl {
         self
     }
 
-    fn with_slow_region_policy(mut self, enabled: bool) -> Self {
-        self.slow_region_policy = enabled;
+    fn with_region_policy(mut self, enabled: bool) -> Self {
+        self.region_policy = enabled;
         self
     }
 
@@ -1104,6 +1108,16 @@ impl EncodeConfig {
     /// pixels remain exact.
     pub fn with_lossless_slow_region_policy(mut self, enabled: bool) -> Self {
         self.lossless_slow_region_policy = enabled;
+        self
+    }
+
+    /// Let a model fitted at [`Speed::ExtraSlow`] select a small region split
+    /// when the whole frame has a glyph patch plan. The eligible inputs match
+    /// [`EncodeConfig::with_lossless_slow_region_policy`]. Requires the
+    /// `extraslow` feature and defaults to false. The encoded size can change,
+    /// and the decoded pixels remain exact.
+    pub fn with_lossless_extraslow_region_policy(mut self, enabled: bool) -> Self {
+        self.lossless_extraslow_region_policy = enabled;
         self
     }
 
@@ -1849,6 +1863,14 @@ fn encode_image_rgb(
         return encode_image_rgb(quantized.as_flattened(), width, height, &exact);
     }
     if config.lossless {
+        let region_policy = !config.upsampling
+            && match config.speed {
+                Speed::Slow => config.lossless_slow_region_policy,
+                Speed::ExtraSlow => {
+                    cfg!(feature = "extraslow") && config.lossless_extraslow_region_policy
+                }
+                _ => false,
+            };
         return encode_with_config_loseless(
             input,
             width,
@@ -1857,7 +1879,7 @@ fn encode_image_rgb(
             8,
             &EncodeConfigImpl::with_distance(config.distance)
                 .with_lossless(config.lossless)
-                .with_slow_region_policy(config.lossless_slow_region_policy && !config.upsampling)
+                .with_region_policy(region_policy)
                 .with_lossy_fallback(config.lossy_fallback)
                 .with_progressive(config.progressive)
                 .with_patches(config.patches_in(config.lossless))
@@ -5539,7 +5561,7 @@ fn encode_lossless_planes(
             upsampling,
             near_lossless: config.near_lossless > 0,
             lossy_layer: config.lossy_fallback,
-            slow_region_policy: config.slow_region_policy,
+            region_policy: config.region_policy,
         },
         config.patches,
         config.num_threads,

@@ -393,6 +393,11 @@ pub(crate) struct MaLearnParams {
     /// The lossy-modular path restricts leaves to scale-equivariant
     /// predictors; everywhere else this is `u16::MAX`.
     pub(crate) allowed_preds: u16,
+    /// Bitmask of the predictors the frame's tree-less coder can use. The
+    /// flat estimate a tree must beat is priced with these alone: a tree of
+    /// one Zero-predictor leaf otherwise ties a baseline no frame can code.
+    /// `u16::MAX` where no such coder competes.
+    pub(crate) flat_preds: u16,
     /// How many of a node's cheapest predictors each side of a candidate
     /// split may choose from independently (libjxl's FindBestSplit scores
     /// every predictor per side). `1` scores both sides with the node's best
@@ -487,6 +492,8 @@ pub(crate) struct MaPropertyScratch {
     multi_hist: Vec<u32>,
     /// One row's four histogram offsets, reused across single-property scans.
     split_slots: Vec<[u8; 4]>,
+    /// One row's seven histogram offsets, reused across single-property scans.
+    wide_slots: Vec<[u16; 7]>,
     /// Value -> bin table of a threshold refinement.
     fine_luts: Vec<u8>,
     /// Residual histogram scratch of `rebase_modal` (modal offsets).
@@ -512,6 +519,7 @@ impl Default for MaPropertyScratch {
             luts: Vec::new(),
             multi_hist: Vec::new(),
             split_slots: Vec::new(),
+            wide_slots: Vec::new(),
             fine_luts: Vec::new(),
             multi_bin_count: Vec::new(),
             left_hist: Vec::new(),
@@ -765,7 +773,12 @@ fn hist_entropy_bits(hist: &[u32], total: u32) -> f32 {
 // calculation, and each histogram retains its original summation order.
 fn count_log2_table() -> &'static [f32; 4096] {
     static LOGS: OnceLock<Box<[f32; 4096]>> = OnceLock::new();
-    LOGS.get_or_init(|| Box::new(core::array::from_fn(|i| dirty_log2f(i as f32))))
+    LOGS.get_or_init(|| {
+        Box::new(core::array::from_fn(|i| {
+            // A finite value below log2(1) makes empty bins contribute +0.
+            if i == 0 { -1.0 } else { dirty_log2f(i as f32) }
+        }))
+    })
 }
 
 #[inline]
@@ -1066,6 +1079,18 @@ fn pick_fine_candidates<T: MaProperty>(
 /// nothing (four images, +0.2 % on three) and their scans are the long ones.
 const FINE_MAX_ROWS: usize = 4096;
 
+/// Histogram offsets for the seven side predictors in a sample row.
+fn wide_split_slots<'a>(
+    tokens: &'a [[u8; NUM_MA_PREDS]],
+    preds: [usize; 7],
+    spans: &'a [PredictorSpan; 7],
+) -> impl Iterator<Item = [usize; 7]> + 'a {
+    assert!(preds.iter().all(|&p| p < NUM_MA_PREDS));
+    tokens
+        .iter()
+        .map(move |toks| std::array::from_fn(|i| spans[i].slot(toks[preds[i]])))
+}
+
 /// One pass over the node's rows, binning every planned property at once.
 /// Every side predictor's token lies in its span, so a bin's row count is
 /// the sum of any predictor's span. Pure integer counting, so chunks of rows
@@ -1080,7 +1105,20 @@ fn scan_split_plans<T: MaProperty>(
     hist: &mut [u32],
 ) {
     debug_assert_eq!(properties.len(), tokens.len());
-    if let &[p0, p1, p2, p3] = preds {
+    if let &[pred] = preds {
+        // Fastest's DC learner scores one side predictor. Count that
+        // predictor directly without building a row of histogram offsets.
+        let span = &window.spans[0];
+        assert!(pred < NUM_MA_PREDS);
+        for (props, toks) in properties.iter().zip(tokens) {
+            let slot = span.slot(toks[pred]);
+            for plan in plans {
+                let bin = plan.bin_for(plan.value(props), luts);
+                let base = plan.hist_start as usize + bin * plan.bin_stride as usize;
+                hist[base + slot] += 1;
+            }
+        }
+    } else if let &[p0, p1, p2, p3] = preds {
         // The encoder normally scores four side predictors: bind their
         // tokens once per row and keep the predictor loop out of the plan
         // loop.
@@ -1099,6 +1137,24 @@ fn scan_split_plans<T: MaProperty>(
                 hist[base + t1] += 1;
                 hist[base + t2] += 1;
                 hist[base + t3] += 1;
+            }
+        }
+    } else if let Ok(&preds) = <&[usize; 7]>::try_from(preds) {
+        let spans: &[PredictorSpan; 7] = window
+            .spans
+            .as_slice()
+            .try_into()
+            .expect("one span per side predictor");
+        for (props, offsets) in properties
+            .iter()
+            .zip(wide_split_slots(tokens, preds, spans))
+        {
+            for plan in plans {
+                let bin = plan.bin_for(plan.value(props), luts);
+                let base = plan.hist_start as usize + bin * plan.bin_stride as usize;
+                for offset in offsets {
+                    hist[base + offset] += 1;
+                }
             }
         }
     } else {
@@ -1134,8 +1190,47 @@ fn scan_split_plan<T: MaProperty>(
     preds: &[usize],
     window: &SymbolWindow,
     packed_slots: Option<&[[u8; 4]]>,
+    packed_wide: Option<&[[u16; 7]]>,
     hist: &mut [u32],
 ) {
+    if let &[pred] = preds {
+        let span = &window.spans[0];
+        assert!(pred < NUM_MA_PREDS);
+        scan_split_plan_fixed(
+            properties,
+            plan,
+            luts,
+            tokens.iter().map(|toks| [span.slot(toks[pred])]),
+            hist,
+        );
+        return;
+    }
+    if let Ok(&preds) = <&[usize; 7]>::try_from(preds) {
+        if let Some(slots) = packed_wide {
+            debug_assert_eq!(properties.len(), slots.len());
+            scan_split_plan_fixed(
+                properties,
+                plan,
+                luts,
+                slots.iter().map(|row| row.map(usize::from)),
+                hist,
+            );
+        } else {
+            let spans: &[PredictorSpan; 7] = window
+                .spans
+                .as_slice()
+                .try_into()
+                .expect("one span per side predictor");
+            scan_split_plan_fixed(
+                properties,
+                plan,
+                luts,
+                wide_split_slots(tokens, preds, spans),
+                hist,
+            );
+        }
+        return;
+    }
     let &[p0, p1, p2, p3] = preds else {
         let mut local = *plan;
         local.hist_start = 0;
@@ -1152,7 +1247,7 @@ fn scan_split_plan<T: MaProperty>(
     };
     if let Some(slots) = packed_slots {
         debug_assert_eq!(properties.len(), slots.len());
-        scan_split_plan_four(
+        scan_split_plan_fixed(
             properties,
             plan,
             luts,
@@ -1160,7 +1255,7 @@ fn scan_split_plan<T: MaProperty>(
             hist,
         );
     } else {
-        scan_split_plan_four(
+        scan_split_plan_fixed(
             properties,
             plan,
             luts,
@@ -1208,11 +1303,11 @@ fn prop_values<T: MaProperty>(
     rows.iter().map(prop_reader(prop))
 }
 
-fn scan_split_plan_four<T: MaProperty>(
+fn scan_split_plan_fixed<T: MaProperty, const N: usize>(
     properties: &[[T; NUM_STORED_PROPS]],
     plan: &SplitPlan,
     luts: &[u8],
-    slots: impl Iterator<Item = [usize; 4]>,
+    slots: impl Iterator<Item = [usize; N]>,
     hist: &mut [u32],
 ) {
     let prop = plan.prop as usize;
@@ -1242,18 +1337,17 @@ fn scan_split_plan_four<T: MaProperty>(
 }
 
 #[inline]
-fn scan_split_plan_bins(
+fn scan_split_plan_bins<const N: usize>(
     bins: impl Iterator<Item = usize>,
-    slots: impl Iterator<Item = [usize; 4]>,
+    slots: impl Iterator<Item = [usize; N]>,
     stride: usize,
     hist: &mut [u32],
 ) {
-    for (bin, [t0, t1, t2, t3]) in bins.zip(slots) {
+    for (bin, offsets) in bins.zip(slots) {
         let base = bin * stride;
-        hist[base + t0] += 1;
-        hist[base + t1] += 1;
-        hist[base + t2] += 1;
-        hist[base + t3] += 1;
+        for offset in offsets {
+            hist[base + offset] += 1;
+        }
     }
 }
 
@@ -1282,13 +1376,11 @@ fn split_entropy_step(
 ) {
     let l = *left + b;
     *left = l;
-    if l != 0 {
-        e.0 += l as f32 * (log_left - count_log2(l, logs));
-    }
+    // Both sides contain samples. An empty symbol bin adds +0 in the same
+    // accumulation order as occupied bins.
+    e.0 += l as f32 * (log_left - count_log2(l, logs));
     let c = n - l;
-    if c != 0 {
-        e.1 += c as f32 * (log_right - count_log2(c, logs));
-    }
+    e.1 += c as f32 * (log_right - count_log2(c, logs));
 }
 
 /// `split_entropy_step` over two predictors' windows, interleaved.
@@ -1914,7 +2006,27 @@ impl Learner<'_> {
                                 .map(|row| row.map(|slot| slot as u8)),
                         );
                     }
+                    let wide_slots = if plans.len() >= 4
+                        && let Ok(&preds) = <&[usize; 7]>::try_from(preds.as_slice())
+                    {
+                        let spans: &[PredictorSpan; 7] = window
+                            .spans
+                            .as_slice()
+                            .try_into()
+                            .expect("one span per side predictor");
+                        // A token is a byte, so seven packed symbol spans fit in u16.
+                        let mut offsets = std::mem::take(&mut scratch.ma_property.wide_slots);
+                        offsets.clear();
+                        offsets.extend(
+                            wide_split_slots(tokens, preds, spans)
+                                .map(|row| row.map(|offset| offset as u16)),
+                        );
+                        Some(offsets)
+                    } else {
+                        None
+                    };
                     let packed_slots = (!slots.is_empty()).then_some(slots.as_slice());
+                    let packed_wide = wide_slots.as_deref();
                     let one_plan = |plan: &SplitPlan, sc: &mut MaPropertyScratch| {
                         sc.prepare(alphabet);
                         let mut hist = std::mem::take(&mut sc.multi_hist);
@@ -1928,6 +2040,7 @@ impl Learner<'_> {
                             &preds,
                             &window,
                             packed_slots,
+                            packed_wide,
                             &mut hist,
                         );
                         let score = score_split_plan(
@@ -1963,6 +2076,9 @@ impl Learner<'_> {
                         }
                     }
                     scratch.ma_property.split_slots = slots;
+                    if let Some(offsets) = wide_slots {
+                        scratch.ma_property.wide_slots = offsets;
+                    }
                 }
                 if !index_pass || best.is_some_and(|b| base_bits - b.2 > self.p.split_cost_bits) {
                     break;
@@ -2028,6 +2144,7 @@ impl Learner<'_> {
                         &fine_luts,
                         &preds,
                         &window,
+                        None,
                         None,
                         &mut fine_hist,
                     );
@@ -2163,6 +2280,11 @@ fn flat_cost(learner: &Learner<'_>, scratch: &mut CoderScratch) -> f64 {
     } = &mut scratch.ma_property;
     flat_hist.clear();
     flat_hist.resize(4 * channel_stride, 0);
+    // A learner held to predictors the flat coder lacks keeps its own set.
+    let mut flat_params = learner.p;
+    if learner.p.allowed_preds & learner.p.flat_preds != 0 {
+        flat_params.allowed_preds &= learner.p.flat_preds;
+    }
     let mut counts = [0u32; 4];
     with_ma_properties!(&samples.props, |rows| {
         for (props, tokens) in rows.iter().zip(&samples.tok) {
@@ -2175,7 +2297,8 @@ fn flat_cost(learner: &Learner<'_>, scratch: &mut CoderScratch) -> f64 {
     let mut flat_bits = 0.0;
     for (hist, count) in flat_hist.chunks_exact(channel_stride).zip(counts) {
         if count != 0 {
-            let (bits, _) = predictor_costs(hist, count, &learner.p, None, node_nbits, node_costs);
+            let (bits, _) =
+                predictor_costs(hist, count, &flat_params, None, node_nbits, node_costs);
             flat_bits += bits as f64;
         }
     }
@@ -3010,6 +3133,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn seven_predictor_scans_match_reference_histograms() {
+        let preds = [0, 2, 4, 6, 8, 10, 12];
+        let properties: Vec<[i32; NUM_STORED_PROPS]> = (0..512)
+            .map(|row| std::array::from_fn(|c| (row * (c as i32 + 1)) % 521 - 260))
+            .collect();
+        let tokens: Vec<[u8; NUM_MA_PREDS]> = (0..512)
+            .map(|row| std::array::from_fn(|p| (row * 13 + p * 19) as u8))
+            .collect();
+        let mut node_hist = vec![0; NUM_MA_PREDS * 256];
+        for row in &tokens {
+            for &pred in &preds {
+                node_hist[pred * 256 + row[pred] as usize] += 1;
+            }
+        }
+        let window = SymbolWindow::new(&preds, 256, &node_hist);
+        assert!(window.bin_stride > 256);
+        let mut luts = Vec::new();
+        let first = plan_from_candidates(
+            &[-40, 0, 40],
+            properties.len(),
+            2,
+            window.bin_stride,
+            0,
+            &mut luts,
+        );
+        let second = plan_from_candidates(
+            &[-100_000, 0, 100_000],
+            properties.len(),
+            4,
+            window.bin_stride,
+            first.hist_len() as u32,
+            &mut luts,
+        );
+        let plans = [first, second];
+        let mut actual = vec![0; first.hist_len() + second.hist_len()];
+        scan_split_plans(
+            &properties,
+            &tokens,
+            &plans,
+            &luts,
+            &preds,
+            &window,
+            &mut actual,
+        );
+        for plan in plans {
+            let mut expected = vec![0; plan.hist_len()];
+            for (properties, tokens) in properties.iter().zip(&tokens) {
+                let bin = plan.bin_for(plan.value(properties), &luts);
+                for (&pred, span) in preds.iter().zip(&window.spans) {
+                    expected[bin * window.bin_stride + span.slot(tokens[pred])] += 1;
+                }
+            }
+            let start = plan.hist_start as usize;
+            assert_eq!(&actual[start..start + plan.hist_len()], expected);
+
+            let spans = window.spans.as_slice().try_into().unwrap();
+            let cached: Vec<_> = wide_split_slots(&tokens, preds, spans)
+                .map(|row| row.map(|offset| offset as u16))
+                .collect();
+            for cached in [None, Some(cached.as_slice())] {
+                let mut single = vec![0; plan.hist_len()];
+                scan_split_plan(
+                    &properties,
+                    &tokens,
+                    &plan,
+                    &luts,
+                    &preds,
+                    &window,
+                    None,
+                    cached,
+                    &mut single,
+                );
+                assert_eq!(single, expected);
+            }
+        }
+    }
+
+    #[test]
     fn in_place_grouping_matches_a_stable_sort() {
         let mut state = 0x739feb12u32;
         let pool = ThreadPool::new(3);
@@ -3155,6 +3356,7 @@ mod tests {
                 min_node: 64,
                 allow_wp: true,
                 allowed_preds: u16::MAX,
+                flat_preds: u16::MAX,
                 side_preds: NUM_MA_PREDS,
                 max_candidates: MAX_CANDIDATES,
                 modal_offsets: false,
@@ -3179,6 +3381,7 @@ mod tests {
                 min_node: 64,
                 allow_wp: true,
                 allowed_preds: u16::MAX,
+                flat_preds: u16::MAX,
                 side_preds: NUM_MA_PREDS,
                 max_candidates: MAX_CANDIDATES,
                 modal_offsets: false,
@@ -3249,6 +3452,7 @@ mod tests {
             min_node: 64,
             allow_wp: false,
             allowed_preds: 1 << PRED_ZERO,
+            flat_preds: u16::MAX,
             side_preds: 1,
             max_candidates: MAX_CANDIDATES,
             modal_offsets: true,

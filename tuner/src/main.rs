@@ -16,6 +16,7 @@
 //! jixel-tuner <input-image> <output.jxl> --distance <d> [--threads <n>]
 //! ```
 
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -37,8 +38,12 @@ fn usage() -> ! {
         "         [--alpha] (encode the RGBA input with its alpha channel)
          [--gray] (encode the input as one 8-bit gray channel)"
     );
-    eprintln!("         [--alpha-distance <d>] (lossy alpha distance; 0 = lossless)");
     eprintln!("         [--no-lossless-slow-region-policy] (compare both Slow RGB region encodes)");
+    eprintln!(
+        "         [--lossless-extraslow-region-policy] (enable fitted ExtraSlow RGB region selection)"
+    );
+    eprintln!("         [--encode-repeats <n>] (report the median encode time after a warmup)");
+    eprintln!("         [--alpha-distance <d>] (lossy alpha distance; 0 = lossless)");
     eprintln!("         [--arbiter ssimulacra2|cvvdp]");
     eprintln!("         [--progressive-dc] (code the DC as a progressive DC frame)");
     eprintln!("         [--lossy-modular off|auto|force] (modular arm instead of VarDCT)");
@@ -64,6 +69,7 @@ fn main() -> ExitCode {
     let mut speed = jixel::Speed::Fast;
     let mut lossless = false;
     let mut lossless_slow_region_policy = None;
+    let mut lossless_extraslow_region_policy = false;
     let mut near_lossless: u16 = 0;
     let mut splines = false;
     let mut edge_splines = false;
@@ -82,6 +88,7 @@ fn main() -> ExitCode {
     let mut group_order = jixel::GroupOrder::Scanline;
     let mut decoding_speed = jixel::DecodingSpeed::Slow;
     let mut arbiter = jixel::Arbiter::Ssimulacra2;
+    let mut encode_repeats = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -100,6 +107,14 @@ fn main() -> ExitCode {
                     eprintln!("invalid --threads: {v}");
                     std::process::exit(2);
                 });
+                i += 2;
+            }
+            "--encode-repeats" => {
+                encode_repeats = Some(
+                    args.get(i + 1)
+                        .and_then(|value| value.parse::<NonZeroUsize>().ok())
+                        .unwrap_or_else(|| usage()),
+                );
                 i += 2;
             }
             "--speed" => {
@@ -185,6 +200,10 @@ fn main() -> ExitCode {
             }
             "--lossless-slow-region-policy" | "--no-lossless-slow-region-policy" => {
                 lossless_slow_region_policy = Some(args[i] == "--lossless-slow-region-policy");
+                i += 1;
+            }
+            "--lossless-extraslow-region-policy" => {
+                lossless_extraslow_region_policy = true;
                 i += 1;
             }
             "--near-lossless" => {
@@ -307,6 +326,7 @@ fn main() -> ExitCode {
 
     let cfg = jixel::EncodeConfig::default()
         .with_lossless(lossless)
+        .with_lossless_extraslow_region_policy(lossless_extraslow_region_policy)
         .with_distance(distance)
         .with_num_threads(threads.max(1))
         .with_speed(speed)
@@ -351,20 +371,32 @@ fn main() -> ExitCode {
     } else {
         cfg
     };
-    let start = Instant::now();
-    let encoded = match &rgba {
+    let encode = || match &rgba {
         _ if gray => jixel::encode_image_gray(image.to_luma8().as_raw(), width, height, &cfg),
         Some(rgba) => jixel::encode_image_with_alpha(rgba.as_raw(), width, height, &cfg),
         None => jixel::encode_image(rgb.as_raw(), width, height, &cfg),
     };
-    let data = match encoded {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("jixel encode failed: {e:?}");
-            return ExitCode::FAILURE;
+    let mut times = Vec::new();
+    let mut data = Vec::new();
+    let warmup = usize::from(encode_repeats.is_some());
+    for repetition in 0..encode_repeats
+        .map_or(1, NonZeroUsize::get)
+        .saturating_add(warmup)
+    {
+        let start = Instant::now();
+        match encode() {
+            Ok(encoded) => data = encoded,
+            Err(e) => {
+                eprintln!("jixel encode failed: {e:?}");
+                return ExitCode::FAILURE;
+            }
         }
-    };
-    let encode_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if repetition >= warmup {
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    times.sort_unstable_by(f64::total_cmp);
+    let encode_ms = (times[(times.len() - 1) / 2] + times[times.len() / 2]) / 2.0;
 
     if let Err(e) = std::fs::write(output, &data) {
         eprintln!("failed to write {output}: {e}");

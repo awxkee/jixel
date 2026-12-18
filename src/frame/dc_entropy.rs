@@ -29,21 +29,20 @@
 
 //! Select and refine the static, learned or MA-learned global DC entropy code.
 
-mod fastest_ma;
-
 use super::dc_tokens::{
     DC_PREDICTOR_GRADIENT, DC_PREDICTOR_WEIGHTED, DcTreeChoice, choose_dc_predictors,
-    collect_dc_channel_tokens, collect_dc_tokens_with_gradient, write_context_tree,
-    write_tree_tokens,
+    choose_dc_predictors_from_counts, collect_dc_channel_tokens, collect_dc_tokens_with_gradient,
+    count_dc_channel, write_context_tree, write_tree_tokens,
 };
 use super::metadata::collect_ac_metadata_tokens;
 use crate::bit_writer::BitWriter;
-use crate::coder_scratch::CoderScratch;
+use crate::coder_scratch::{CoderScratch, DcPredictorScratch};
 use crate::dc_group_data::DcGroupData;
 use crate::encoding_context::EncodingContext;
 use crate::entropy::{EntropyCode, OwnedEntropyCode, Token, f_log2, write_entropy_code};
 use crate::static_entropy_codes::K_NUM_DC_CONTEXTS;
-use crate::weighted_predictor::WpParams;
+use crate::thread_pool::ThreadPool;
+use crate::weighted_predictor::{WpParams, WpState};
 
 pub(crate) struct DcEntropy {
     pub(crate) tree: DcTreeChoice,
@@ -65,20 +64,24 @@ impl DcEntropy {
     /// Bits of the DC-global tree and code headers plus the DC and metadata
     /// payload estimate: what one choice of predictor parameters costs.
     pub(crate) fn bits(&self, num_dc_groups: usize, scratch: &mut CoderScratch) -> u64 {
-        self.bits_with(num_dc_groups, scratch, &self.dc, self.wp_params)
+        self.bits_with(num_dc_groups, scratch, &self.dc, self.wp_params, &self.code)
     }
 
     /// `bits` with other DC tokens and predictor parameters under this
-    /// entropy's tree, code and metadata tokens.
+    /// entropy's tree and metadata tokens.
     pub(crate) fn bits_with(
         &self,
         num_dc_groups: usize,
         scratch: &mut CoderScratch,
         dc: &[Vec<Token>],
         wp_params: WpParams,
+        code: &OwnedEntropyCode,
     ) -> u64 {
+        // Every DC group writes its own WP header. The tree and the entropy
+        // code headers are shared by the groups.
+        let mut wp_header = BitWriter::new();
+        crate::weighted_predictor::write_wp_header(wp_params, &mut wp_header);
         let mut w = BitWriter::new();
-        crate::weighted_predictor::write_wp_header(wp_params, &mut w);
         match &self.tree {
             DcTreeChoice::Static(grad) => {
                 write_context_tree(num_dc_groups, grad, &mut scratch.huffman_pool, &mut w);
@@ -87,13 +90,14 @@ impl DcEntropy {
                 write_tree_tokens(tokens, &mut scratch.huffman_pool, &mut w);
             }
         }
-        write_entropy_code(&self.code.as_ref(), &mut scratch.huffman_pool, &mut w);
-        w.bits_written() as u64
+        write_entropy_code(&code.as_ref(), &mut scratch.huffman_pool, &mut w);
+        (wp_header.bits_written() as u64) * (num_dc_groups as u64)
+            + w.bits_written() as u64
             + crate::entropy::estimate_ac_plain_bits(
                 dc.iter()
                     .map(Vec::as_slice)
                     .chain(self.meta.iter().map(Vec::as_slice)),
-                &self.code,
+                code,
             )
     }
 
@@ -124,31 +128,61 @@ impl DcEntropy {
                 wp_params,
             ));
         }
-        // Offsets apply per node before the contexts are mapped.
-        let identity: Vec<u32> = (0..trees.dc.nodes.len() as u32).collect();
-        let mut tokens = tokenize_streams(pool, scratch, &groups, &trees.dc, &identity, wp_params);
-        crate::dc_tree::apply_leaf_offsets(&mut tokens, &self.ma_offsets);
-        let leaf_ctx = &self.ma_leaf_ctx;
-        Some(pool.map(tokens.len(), |g| {
-            tokens[g]
-                .iter()
-                .map(|t| Token::new(leaf_ctx[t.context as usize], t.value))
-                .collect()
-        }))
+        // Each written context belongs to one leaf. Move its offset to
+        // context order so we can emit the final residual and context together.
+        let mut context_offsets = vec![0; self.code.context_map.len()];
+        for (&ctx, &offset) in self.ma_leaf_ctx.iter().zip(&self.ma_offsets) {
+            if ctx != u32::MAX {
+                context_offsets[ctx as usize] = offset;
+            }
+        }
+        Some(tokenize_streams_with_offsets(
+            pool,
+            scratch,
+            &groups,
+            &trees.dc,
+            &self.ma_leaf_ctx,
+            &context_offsets,
+            wp_params,
+        ))
     }
 
-    /// This entropy with its DC tokens replaced by `dc` (through the same
-    /// tree) and its code warm-started from the finished one: the context
-    /// map, hybrid-uint configs and coding mode stay, the histograms are
-    /// recounted, the tables rebuilt, then the Slow refinement runs from
-    /// there. `None` when a token no longer fits its cluster's config.
-    pub(crate) fn warmed(
+    /// Reuse the current tokens when only the WP header changes and the
+    /// selected MA tree uses neither the weighted predictor nor its error.
+    pub(super) fn dc_tokens_with_wp(
         &self,
         ctx: &EncodingContext,
         scratch: &mut CoderScratch,
-        dc: Vec<Vec<Token>>,
-        wp_params: WpParams,
-    ) -> Option<DcEntropy> {
+        dc_datas: &[DcGroupData],
+        params: WpParams,
+    ) -> Option<std::borrow::Cow<'_, [Vec<Token>]>> {
+        use crate::ma_tree::{MaNode, PRED_WEIGHTED};
+
+        let trees = self.ma_tree.as_ref()?;
+        if self.ma_leaf_ctx.is_empty() {
+            return None;
+        }
+        let uses_wp = trees.dc.nodes.iter().any(|node| match *node {
+            MaNode::Split { prop, .. } => prop == 15,
+            MaNode::Leaf { pred, .. } => pred as usize == PRED_WEIGHTED,
+        });
+        if uses_wp {
+            self.dc_tokens_under(ctx, scratch, dc_datas, params)
+                .map(std::borrow::Cow::Owned)
+        } else {
+            Some(std::borrow::Cow::Borrowed(&self.dc))
+        }
+    }
+
+    /// Recount the finished code with replacement DC tokens and refine it
+    /// from the current context map and configurations. The tree and
+    /// metadata tokens are shared with the incumbent.
+    pub(super) fn warmed_code(
+        &self,
+        ctx: &EncodingContext,
+        scratch: &mut CoderScratch,
+        dc: &[Vec<Token>],
+    ) -> Option<OwnedEntropyCode> {
         let streams = || {
             dc.iter()
                 .map(Vec::as_slice)
@@ -163,17 +197,24 @@ impl DcEntropy {
             &ctx.thread_pool,
             scratch,
         );
-        Some(DcEntropy {
-            tree: self.tree.clone(),
-            dc,
-            meta: self.meta.clone(),
-            code,
-            refinement: self.refinement,
-            wp_params,
-            ma_tree: self.ma_tree.clone(),
-            ma_leaf_ctx: self.ma_leaf_ctx.clone(),
-            ma_offsets: self.ma_offsets.clone(),
-        })
+        Some(code)
+    }
+
+    pub(super) fn retokenize_and_warm(
+        &mut self,
+        ctx: &EncodingContext,
+        scratch: &mut CoderScratch,
+        dc_datas: &[DcGroupData],
+    ) -> bool {
+        let Some(dc) = self.dc_tokens_under(ctx, scratch, dc_datas, self.wp_params) else {
+            return false;
+        };
+        let Some(code) = self.warmed_code(ctx, scratch, &dc) else {
+            return false;
+        };
+        self.dc = dc;
+        self.code = code;
+        true
     }
 }
 
@@ -185,49 +226,127 @@ impl DcEntropy {
 /// tree instead was tried: the tree learned under the default parameters
 /// favors them and the fit stalls.)
 pub(crate) fn dc_wp_proxy_bits(
-    pool: &crate::thread_pool::ThreadPool,
+    pool: &ThreadPool,
     scratch: &mut CoderScratch,
     dc_datas: &[DcGroupData],
     params: WpParams,
 ) -> f64 {
-    let groups: Vec<(Vec<Token>, Vec<Token>)> =
-        pool.steal_map(scratch, dc_datas.len(), |i, _scratch| {
-            collect_dc_tokens_with_gradient(
-                &dc_datas[i],
-                &DC_PREDICTOR_WEIGHTED,
-                &mut Vec::new(),
-                false,
-                true,
-                params,
-            )
-        });
-    let (wp, grad): (Vec<_>, Vec<_>) = groups.into_iter().unzip();
-    let flips = choose_dc_predictors(&wp, &grad, &mut scratch.dc_predictor);
-    const SYMBOLS: usize = 64;
-    let mut counts = vec![0u64; K_NUM_DC_CONTEXTS * SYMBOLS];
-    let mut raw_bits = 0u64;
-    for (wp, grad) in wp.iter().zip(&grad) {
-        for (w, g) in wp.iter().zip(grad) {
-            let t = if flips[w.context as usize] { g } else { w };
-            let (sym, nbits, _) = crate::entropy::uint_encode(t.value);
-            counts[t.context as usize * SYMBOLS + (sym as usize).min(SYMBOLS - 1)] += 1;
-            raw_bits += u64::from(nbits);
+    DcWpProxy::new(pool, dc_datas).bits(scratch, params)
+}
+
+struct DcWpProxy<'a> {
+    pool: &'a ThreadPool,
+    dc_datas: &'a [DcGroupData],
+    parts: Vec<(DcPredictorScratch, WpState)>,
+    zero_channels: Vec<bool>,
+}
+
+impl<'a> DcWpProxy<'a> {
+    fn new(pool: &'a ThreadPool, dc_datas: &'a [DcGroupData]) -> Self {
+        let samples: usize = dc_datas
+            .iter()
+            .map(|d| {
+                (0..3)
+                    .map(|c| d.quant_dc.plane(c).as_slice().len())
+                    .sum::<usize>()
+            })
+            .sum();
+        // Each part has two histogram banks to clear and merge. On small DC
+        // planes, one part costs less than splitting that work among workers.
+        const MIN_SAMPLES_PER_PART: usize = 4096;
+        let num_parts = (samples / MIN_SAMPLES_PER_PART)
+            .max(1)
+            .min(pool.num_threads())
+            .min((dc_datas.len() * 3).max(1));
+        let parts = (0..num_parts)
+            .map(|_| (DcPredictorScratch::default(), WpState::new(0)))
+            .collect();
+        let zero_channels = dc_datas
+            .iter()
+            .flat_map(|group| {
+                (0..3).map(|c| group.quant_dc.plane(c).as_slice().iter().all(|&v| v == 0))
+            })
+            .collect();
+        Self {
+            pool,
+            dc_datas,
+            parts,
+            zero_channels,
         }
     }
+
+    fn bits(&mut self, scratch: &mut CoderScratch, params: WpParams) -> f64 {
+        let num_parts = self.parts.len();
+        self.pool
+            .steal_for_each_mut(scratch, &mut self.parts, |i, (hist, wp), _| {
+                hist.clear();
+                for channel in (i..self.dc_datas.len() * 3).step_by(num_parts) {
+                    let plane = self.dc_datas[channel / 3].quant_dc.plane(channel % 3);
+                    count_dc_channel(plane, params, wp, hist, self.zero_channels[channel]);
+                }
+            });
+        let ((hist, _), others) = self.parts.split_first_mut().expect("at least one WP part");
+        for (part, _) in others {
+            hist.merge(part);
+        }
+        dc_wp_histogram_bits(hist)
+    }
+}
+
+fn dc_wp_histogram_bits(hist: &DcPredictorScratch) -> f64 {
+    let flips = choose_dc_predictors_from_counts(hist);
+    // The predictor choice has already counted both streams. Take the
+    // selected row for each context and keep the proxy's overflow bin.
+    const OVERFLOW_SYMBOL: usize = 63;
+    let slots: [usize; K_NUM_DC_CONTEXTS] =
+        std::array::from_fn(|ctx| ctx + usize::from(flips[ctx]) * K_NUM_DC_CONTEXTS);
+    let raw_bits: u64 = slots.iter().map(|&i| hist.extra[i]).sum();
     let mut bits = raw_bits as f64;
-    for hist in counts.chunks(SYMBOLS) {
-        let total: u64 = hist.iter().sum();
+    for slot in slots {
+        let (head, tail) = hist.counts[slot].split_at(OVERFLOW_SYMBOL);
+        let overflow: u64 = tail.iter().map(|&n| u64::from(n)).sum();
+        let counts = || head.iter().map(|&n| u64::from(n)).chain([overflow]);
+        let total: u64 = counts().sum();
         if total == 0 {
             continue;
         }
         let total = total as f64;
-        bits += hist
-            .iter()
-            .filter(|&&c| c != 0)
-            .map(|&c| c as f64 * f_log2(total / c as f64))
+        bits += counts()
+            .filter(|&c| c != 0)
+            .map(|c| c as f64 * f_log2(total / c as f64))
             .sum::<f64>();
     }
     bits
+}
+
+#[cfg(test)]
+#[test]
+fn zero_dc_channels_match_tokenized_predictor_histograms() {
+    let mut group = DcGroupData::new(31, 19).unwrap();
+    for y in 0..19 {
+        for (x, value) in group.quant_dc.plane_row_mut(1, y).iter_mut().enumerate() {
+            *value = (y * 1567 + x * 3131) as i16;
+        }
+    }
+    let groups = [group];
+    let pool = ThreadPool::new(1);
+    let mut scratch = CoderScratch::default();
+    let mut proxy = DcWpProxy::new(&pool, &groups);
+    assert_eq!(proxy.zero_channels, [true, false, true]);
+    for params in WpParams::PRESETS {
+        let (weighted, gradient) = collect_dc_tokens_with_gradient(
+            &groups[0],
+            &DC_PREDICTOR_WEIGHTED,
+            &mut Vec::new(),
+            false,
+            true,
+            params,
+        );
+        choose_dc_predictors(&[weighted], &[gradient], &mut scratch.dc_predictor);
+        proxy.bits(&mut scratch, params);
+        assert_eq!(proxy.parts[0].0.counts, scratch.dc_predictor.counts);
+        assert_eq!(proxy.parts[0].0.extra, scratch.dc_predictor.extra);
+    }
 }
 
 /// Coordinate descent over the eleven weighted-predictor parameters from
@@ -241,13 +360,19 @@ pub(crate) fn fit_dc_wp_params(
     start: WpParams,
 ) -> WpParams {
     const ROUNDS: usize = 3;
+    const COORDINATES: usize = 11;
     const P_MAX: i64 = 31;
     const W_MAX: u32 = 15;
     let mut best = start;
-    let mut best_bits = dc_wp_proxy_bits(&ctx.thread_pool, scratch, dc_datas, best);
+    let mut proxy = DcWpProxy::new(&ctx.thread_pool, dc_datas);
+    let mut best_bits = proxy.bits(scratch, best);
+    // A step can revisit the incumbent it just left or a candidate from
+    // an earlier round. Prices depend only on the parameters and DC levels.
+    let mut prices = Vec::with_capacity(1 + 2 * COORDINATES * ROUNDS);
+    prices.push((best, best_bits));
     for _ in 0..ROUNDS {
         let mut improved = false;
-        for coord in 0..11 {
+        for coord in 0..COORDINATES {
             for delta in [-1i64, 1] {
                 let mut candidate = best;
                 if coord < 7 {
@@ -263,7 +388,13 @@ pub(crate) fn fit_dc_wp_params(
                     }
                     candidate.w[coord - 7] = v as u32;
                 }
-                let bits = dc_wp_proxy_bits(&ctx.thread_pool, scratch, dc_datas, candidate);
+                let bits = if let Some((_, bits)) = prices.iter().find(|(p, _)| *p == candidate) {
+                    *bits
+                } else {
+                    let bits = proxy.bits(scratch, candidate);
+                    prices.push((candidate, bits));
+                    bits
+                };
                 if bits < best_bits {
                     best = candidate;
                     best_bits = bits;
@@ -298,67 +429,124 @@ pub(crate) fn prepare_dc_entropy(
     let effort = ctx.speed.effort();
     // The learned tree splits on weighted-predictor errors.
     let dc_predictor_search = effort.dc_predictor_search || effort.dc_learned_tree;
-    // One task per DC channel of each group (the channels carry no state
-    // across each other) plus one for the group's metadata streams: a 4K
-    // image has four DC groups, two of them large.
-    const PARTS: usize = 4;
-    let parts = ctx
-        .thread_pool
-        .steal_map(scratch, dc_datas.len() * PARTS, |i, _scratch| {
-            let (group, part) = (i / PARTS, i % PARTS);
-            let predictor = if dc_predictor_search {
-                &DC_PREDICTOR_WEIGHTED
-            } else {
-                &DC_PREDICTOR_GRADIENT
-            };
-            let mut props = Vec::new();
-            if part < 3 {
-                // Both residual candidates use the same WP state and context.
-                let (wp, grad) = if use_dc_frame {
-                    (Vec::new(), Vec::new())
-                } else {
-                    collect_dc_channel_tokens(
-                        &dc_datas[group],
-                        part,
-                        [1usize, 0, 2][part],
-                        predictor,
-                        &mut props,
-                        effort.dc_learned_tree,
-                        dc_predictor_search,
-                        wp_params,
-                    )
-                };
-                (wp, props, grad)
-            } else {
-                let meta = collect_ac_metadata_tokens(
-                    &dc_datas[group],
-                    &mut props,
-                    epf_sharpness,
-                    effort.dc_learned_tree,
-                );
-                (meta, props, Vec::new())
-            }
-        });
-    let mut wp_tokens_per_group = Vec::with_capacity(dc_datas.len());
-    let mut props_per_group = Vec::with_capacity(dc_datas.len());
-    let mut grad_tokens_per_group = Vec::with_capacity(dc_datas.len());
+    let dc_samples: usize = dc_datas
+        .iter()
+        .map(|d| {
+            (0..3)
+                .map(|c| d.quant_dc.plane(c).xsize() * d.quant_dc.plane(c).ysize())
+                .sum::<usize>()
+        })
+        .sum();
+    let ma_budget = ma_dc_budget(effort).filter(|budget| dc_samples >= budget.min_samples);
+    let ma_refinement = if ctx.speed == crate::Speed::Fastest {
+        crate::entropy::AnsRefinement::Fast { recluster: true }
+    } else {
+        crate::entropy::AnsRefinement::Slow
+    };
+    // A successful large MA arm needs the metadata, but never the legacy DC
+    // streams. Build those on demand if the MA arm fails.
+    let defer_legacy_dc =
+        !use_dc_frame && dc_samples >= MA_ARM_ALONE_SAMPLES && ma_budget.is_some();
+    let legacy_predictor = if dc_predictor_search {
+        &DC_PREDICTOR_WEIGHTED
+    } else {
+        &DC_PREDICTOR_GRADIENT
+    };
+    let collect_dc_part = |group, part| {
+        let mut props = Vec::new();
+        // Both residual candidates use the same WP state and context.
+        let (wp, grad) = collect_dc_channel_tokens(
+            &dc_datas[group],
+            part,
+            [1usize, 0, 2][part],
+            legacy_predictor,
+            &mut props,
+            effort.dc_learned_tree,
+            dc_predictor_search,
+            wp_params,
+        );
+        (wp, props, grad)
+    };
+    let collect_legacy_group = |group: &DcGroupData| {
+        let mut props = Vec::new();
+        let (wp, grad) = if use_dc_frame {
+            (Vec::new(), Vec::new())
+        } else {
+            collect_dc_tokens_with_gradient(
+                group,
+                legacy_predictor,
+                &mut props,
+                effort.dc_learned_tree,
+                dc_predictor_search,
+                wp_params,
+            )
+        };
+        (wp, props, grad)
+    };
+    let collect_metadata = |group: &DcGroupData| {
+        let mut props = Vec::new();
+        let meta = collect_ac_metadata_tokens(
+            group,
+            &mut props,
+            epf_sharpness,
+            effort.dc_learned_tree && !use_dc_frame,
+        );
+        (meta, props)
+    };
+
+    const DC_CHANNELS: usize = 3;
+    let legacy_capacity = if defer_legacy_dc { 0 } else { dc_datas.len() };
+    let mut wp_tokens_per_group = Vec::with_capacity(legacy_capacity);
+    let mut props_per_group = Vec::with_capacity(legacy_capacity);
+    let mut grad_tokens_per_group = Vec::with_capacity(legacy_capacity);
     let mut meta_tokens_per_group = Vec::with_capacity(dc_datas.len());
     let mut meta_props_per_group = Vec::with_capacity(dc_datas.len());
-    let mut parts = parts.into_iter();
-    for _ in 0..dc_datas.len() {
-        let (mut wp, mut props, mut grad) = (Vec::new(), Vec::new(), Vec::new());
-        for _ in 0..3 {
-            let (channel_wp, channel_props, channel_grad) = parts.next().expect("channel part");
-            wp.extend(channel_wp);
-            props.extend(channel_props);
-            grad.extend(channel_grad);
-        }
-        let (meta, meta_props, _) = parts.next().expect("metadata part");
+    let mut store_group = |(wp, props, grad)| {
         wp_tokens_per_group.push(wp);
         props_per_group.push(props);
         grad_tokens_per_group.push(grad);
-        meta_tokens_per_group.push(meta);
-        meta_props_per_group.push(meta_props);
+    };
+    if ctx.thread_pool.num_threads() > 1 && !defer_legacy_dc && !use_dc_frame {
+        // Split the three independent channels and the metadata across workers.
+        const PARTS_PER_GROUP: usize = DC_CHANNELS + 1;
+        let parts = ctx
+            .thread_pool
+            .steal_map(scratch, dc_datas.len() * PARTS_PER_GROUP, |i, _| {
+                let (group, part) = (i / PARTS_PER_GROUP, i % PARTS_PER_GROUP);
+                if part < DC_CHANNELS {
+                    collect_dc_part(group, part)
+                } else {
+                    let (meta, props) = collect_metadata(&dc_datas[group]);
+                    (meta, props, Vec::new())
+                }
+            });
+        let mut parts = parts.into_iter();
+        for _ in dc_datas {
+            let (mut wp, mut props, mut grad) = parts.next().expect("first DC channel");
+            for _ in 1..DC_CHANNELS {
+                let (channel_wp, channel_props, channel_grad) = parts.next().expect("DC channel");
+                wp.extend(channel_wp);
+                props.extend(channel_props);
+                grad.extend(channel_grad);
+            }
+            store_group((wp, props, grad));
+            let (meta, props, _) = parts.next().expect("metadata part");
+            meta_tokens_per_group.push(meta);
+            meta_props_per_group.push(props);
+        }
+    } else {
+        // A serial encode can fill each group's final token buffers directly.
+        for (dc, (meta, props)) in ctx.thread_pool.steal_map(scratch, dc_datas.len(), |i, _| {
+            let group = &dc_datas[i];
+            let dc = (!defer_legacy_dc).then(|| collect_legacy_group(group));
+            (dc, collect_metadata(group))
+        }) {
+            if let Some(dc) = dc {
+                store_group(dc);
+            }
+            meta_tokens_per_group.push(meta);
+            meta_props_per_group.push(props);
+        }
     }
 
     // Price an arm end to end: serialized tree + entropy-code header
@@ -406,33 +594,6 @@ pub(crate) fn prepare_dc_entropy(
     // not built at all; small images still race all three.
     let mut learned_ma_tree: Option<MaDcTrees> = None;
     let mut ma_leaf_map: (Vec<u32>, Vec<i32>) = (Vec::new(), Vec::new());
-    let dc_samples: usize = dc_datas
-        .iter()
-        .map(|d| {
-            (0..3)
-                .map(|c| d.quant_dc.plane(c).xsize() * d.quant_dc.plane(c).ysize())
-                .sum::<usize>()
-        })
-        .sum();
-    let ma_budget = ma_dc_budget(effort).filter(|budget| dc_samples >= budget.min_samples);
-    let use_fastest_ma = ctx.speed == crate::Speed::Fastest && !use_dc_frame && ma_budget.is_some();
-    let ma_budget = ma_budget.map(|budget| {
-        if use_fastest_ma && fastest_ma::prefer_deeper_tree(dc_datas) {
-            MaDcBudget {
-                max_leaves: 48,
-                max_candidates: 6,
-                ..budget
-            }
-        } else {
-            budget
-        }
-    });
-    let ma_refinement = if use_fastest_ma {
-        crate::entropy::AnsRefinement::Fast { recluster: true }
-    } else {
-        crate::entropy::AnsRefinement::Slow
-    };
-
     let ma_arm = if use_dc_frame {
         None
     } else {
@@ -452,24 +613,15 @@ pub(crate) fn prepare_dc_entropy(
             })
             .and_then(|(arms, trees)| {
                 let price = |arm: MaDcArm, scratch: &mut CoderScratch| {
-                    let MaDcArm {
-                        dc: dc_tokens,
-                        meta: meta_tokens,
-                        tree: tree_tokens,
-                        num_contexts,
-                        dc_leaf_ctx,
-                        offsets,
-                        meta_learned,
-                    } = arm;
                     let streams = || {
-                        dc_tokens
+                        arm.dc
                             .iter()
                             .map(Vec::as_slice)
-                            .chain(meta_tokens.iter().map(Vec::as_slice))
+                            .chain(arm.meta.iter().map(Vec::as_slice))
                     };
                     let mut code = crate::entropy::optimize_entropy_code_ac_streams(
                         streams(),
-                        num_contexts,
+                        arm.num_contexts,
                         &mut scratch.huffman_pool,
                         true,
                         ctx.speed,
@@ -491,19 +643,11 @@ pub(crate) fn prepare_dc_entropy(
                         &ctx.thread_pool,
                         scratch,
                     );
-                    let tree = DcTreeChoice::Learned(tree_tokens);
-                    let cost = header(&tree, &code.as_ref(), scratch)
-                        + payload(&dc_tokens, &meta_tokens, &code);
-                    (
-                        cost,
-                        dc_tokens,
-                        meta_tokens,
-                        code,
-                        tree,
-                        dc_leaf_ctx,
-                        offsets,
-                        meta_learned,
-                    )
+                    let mut w = BitWriter::new();
+                    write_tree_tokens(&arm.tree, &mut scratch.huffman_pool, &mut w);
+                    write_entropy_code(&code.as_ref(), &mut scratch.huffman_pool, &mut w);
+                    let cost = w.bits_written() as u64 + payload(&arm.dc, &arm.meta, &code);
+                    (cost, arm, code)
                 };
                 // Arms price independently, one worker each, kept in arm
                 // order so ties resolve as in a serial pass.
@@ -523,40 +667,40 @@ pub(crate) fn prepare_dc_entropy(
                 // One EM step: leaves re-pick their predictor under the
                 // clustered histograms, and the winning arm's configuration
                 // (offsets, metadata side) is assembled and priced again.
-                if effort.ma_dc_repick()
-                    && let Some(repicked) = repick_leaf_predictors(
-                        dc_datas, &trees, &best.5, &best.6, &best.3, wp_params,
-                    )
-                {
-                    let with_offsets = best.6.iter().any(|&o| o != 0);
-                    let arms = assemble_ma_arms(
+                if effort.ma_dc_repick() && !best.2.use_prefix_code {
+                    let groups = dc_planes(dc_datas);
+                    if let Some(repicked) = repick_leaf_predictors(
+                        &groups,
+                        &trees,
+                        &best.1.dc_leaf_ctx,
+                        &best.1.offsets,
+                        &best.2,
+                        wp_params,
+                    ) && let Some(arm) = assemble_repicked_arm(
                         &ctx.thread_pool,
                         scratch,
-                        dc_datas,
-                        &meta_tokens_per_group,
-                        &meta_props_per_group,
-                        epf_sharpness,
+                        &groups,
+                        &repicked.dc,
+                        &best.1,
                         wp_params,
-                        &repicked,
-                        with_offsets,
-                    );
-                    let arms = arms
-                        .into_iter()
-                        .filter(|arm| {
-                            arm.meta_learned == best.7
-                                && arm.offsets.iter().any(|&o| o != 0) == with_offsets
-                        })
-                        .collect();
-                    if let Some(better) = price_arms(arms, scratch).into_iter().min_by_key(|v| v.0)
-                        && better.0 < best.0
-                    {
-                        best = better;
-                        trees = repicked;
+                    ) {
+                        let better = price(arm, scratch);
+                        if better.0 < best.0 {
+                            best = better;
+                            trees = repicked;
+                        }
                     }
                 }
                 learned_ma_tree = Some(trees);
-                ma_leaf_map = (best.5, best.6);
-                Some((best.0, best.1, best.2, best.3, best.4))
+                let (cost, arm, code) = best;
+                ma_leaf_map = (arm.dc_leaf_ctx, arm.offsets);
+                Some((
+                    cost,
+                    arm.dc,
+                    arm.meta,
+                    code,
+                    DcTreeChoice::Learned(arm.tree),
+                ))
             })
     };
 
@@ -568,11 +712,20 @@ pub(crate) fn prepare_dc_entropy(
                 (dc_tokens, meta_tokens, code, tree, true)
             }
             ma_arm => {
+                if defer_legacy_dc {
+                    for dc in ctx.thread_pool.steal_map(scratch, dc_datas.len(), |i, _| {
+                        collect_legacy_group(&dc_datas[i])
+                    }) {
+                        store_group(dc);
+                    }
+                }
                 if ma_arm.is_none() {
                     ma_leaf_map = (Vec::new(), Vec::new());
                 }
                 let dc_gradient = if !dc_predictor_search {
                     DC_PREDICTOR_GRADIENT
+                } else if use_dc_frame {
+                    DC_PREDICTOR_WEIGHTED
                 } else {
                     choose_dc_predictors(
                         &wp_tokens_per_group,
@@ -581,9 +734,9 @@ pub(crate) fn prepare_dc_entropy(
                     )
                 };
                 // Arm A: the static tree with per-leaf predictor flips.
-                let dc_tokens_static: Vec<Vec<Token>> = if !dc_predictor_search {
-                    std::mem::take(&mut wp_tokens_per_group)
-                } else {
+                let flipped_tokens: Option<Vec<Vec<Token>>> = (dc_predictor_search
+                    && dc_gradient.iter().any(|&gradient| gradient))
+                .then(|| {
                     wp_tokens_per_group
                         .iter()
                         .zip(&grad_tokens_per_group)
@@ -600,7 +753,8 @@ pub(crate) fn prepare_dc_entropy(
                                 .collect()
                         })
                         .collect()
-                };
+                });
+                let dc_tokens_static = flipped_tokens.as_ref().unwrap_or(&wp_tokens_per_group);
                 let code_static = crate::entropy::optimize_entropy_code_ac_streams(
                     dc_tokens_static
                         .iter()
@@ -615,7 +769,7 @@ pub(crate) fn prepare_dc_entropy(
                 let tree_static = DcTreeChoice::Static(dc_gradient);
                 let best = if !effort.dc_learned_tree || use_dc_frame {
                     (
-                        dc_tokens_static,
+                        flipped_tokens.unwrap_or_else(|| std::mem::take(&mut wp_tokens_per_group)),
                         meta_tokens_per_group,
                         code_static,
                         tree_static,
@@ -679,7 +833,7 @@ pub(crate) fn prepare_dc_entropy(
                     );
                     let tree_learned = DcTreeChoice::Learned(learned.tokens);
                     let cost_static = header(&tree_static, &code_static.as_ref(), scratch)
-                        + payload(&dc_tokens_static, &meta_tokens_per_group, &code_static);
+                        + payload(dc_tokens_static, &meta_tokens_per_group, &code_static);
                     let cost_learned = header(&tree_learned, &code_learned.as_ref(), scratch)
                         + payload(&dc_tokens_learned, &meta_tokens_learned, &code_learned);
                     if cost_learned + LEARNED_TREE_MARGIN_BITS < cost_static {
@@ -691,7 +845,8 @@ pub(crate) fn prepare_dc_entropy(
                         )
                     } else {
                         (
-                            dc_tokens_static,
+                            flipped_tokens
+                                .unwrap_or_else(|| std::mem::take(&mut wp_tokens_per_group)),
                             meta_tokens_per_group,
                             code_static,
                             tree_static,
@@ -980,8 +1135,6 @@ pub(crate) struct MaDcArm {
     pub(crate) dc_leaf_ctx: Vec<u32>,
     /// Predictor offset per node of the DC tree.
     pub(crate) offsets: Vec<i32>,
-    /// Whether the metadata side is the learned one.
-    pub(crate) meta_learned: bool,
 }
 
 const MA_META_MAX_LEAVES: usize = 64;
@@ -1045,6 +1198,7 @@ fn ma_dc_params(
         min_node: MA_DC_MIN_NODE_SAMPLES,
         allow_wp: true,
         allowed_preds: u16::MAX,
+        flat_preds: u16::MAX,
         side_preds: budget.side_preds,
         max_candidates: budget.max_candidates,
         modal_offsets: false,
@@ -1093,6 +1247,7 @@ fn learn_meta_parts(
         (cap * 2 / 5).max(4),
         2,
     ];
+    let params = ma_dc_params(&samples, budget, 0, stride);
     // The parts learn independently of each other, one pool task each
     // (each learner uses the pool for its own scans as well).
     let learned: Vec<Option<LearnedTree>> = {
@@ -1102,7 +1257,10 @@ fn learn_meta_parts(
             if part_idx.len() < MA_DC_MIN_NODE_SAMPLES {
                 return None;
             }
-            let params = ma_dc_params(samples, budget, caps[part], stride);
+            let params = crate::ma_tree::MaLearnParams {
+                max_leaves: caps[part],
+                ..params
+            };
             Some(crate::ma_tree::learn_ma_tree_indexed(
                 samples,
                 part_idx.clone(),
@@ -1205,6 +1363,7 @@ pub(crate) fn learn_ma_dc_arm(
     budget: MaDcBudget,
 ) -> Option<(Vec<MaDcArm>, MaDcTrees)> {
     let groups = dc_planes(dc_datas);
+    let mut metadata = None;
     let trees = match reuse {
         Some(trees) => trees.clone(),
         None => {
@@ -1218,7 +1377,7 @@ pub(crate) fn learn_ma_dc_arm(
                 .then_some(MA_META_MAX_LEAVES);
             let (dc, meta) = match meta_cap_from_budget {
                 Some(cap) => {
-                    let planes = meta_planes(dc_datas, epf_sharpness);
+                    let planes = metadata.insert(meta_planes(dc_datas, epf_sharpness));
                     let mut meta_scratch = CoderScratch::lossless();
                     pool.join(
                         || {
@@ -1231,7 +1390,7 @@ pub(crate) fn learn_ma_dc_arm(
                                 wp_params,
                             )
                         },
-                        || learn_meta_parts(pool, &mut meta_scratch, &planes, budget, cap),
+                        || learn_meta_parts(pool, &mut meta_scratch, planes, budget, cap),
                     )
                 }
                 None => {
@@ -1247,8 +1406,8 @@ pub(crate) fn learn_ma_dc_arm(
                             let cap = MA_META_MAX_LEAVES
                                 .min(MA_MAX_TREE_CONTEXTS.saturating_sub(dc_leaves));
                             if cap >= 8 {
-                                let planes = meta_planes(dc_datas, epf_sharpness);
-                                learn_meta_parts(pool, scratch, &planes, budget, cap)
+                                let planes = metadata.insert(meta_planes(dc_datas, epf_sharpness));
+                                learn_meta_parts(pool, scratch, planes, budget, cap)
                             } else {
                                 None
                             }
@@ -1262,13 +1421,16 @@ pub(crate) fn learn_ma_dc_arm(
             MaDcTrees { dc, meta }
         }
     };
+    if trees.meta.is_some() && metadata.is_none() {
+        metadata = Some(meta_planes(dc_datas, epf_sharpness));
+    }
     let arms = assemble_ma_arms(
         pool,
         scratch,
-        dc_datas,
+        &groups,
+        metadata.as_deref(),
         meta_tokens,
         meta_props,
-        epf_sharpness,
         wp_params,
         &trees,
         budget.offsets_variant,
@@ -1286,12 +1448,52 @@ fn tokenize_streams(
     leaf_ctx: &[u32],
     wp_params: WpParams,
 ) -> Vec<Vec<Token>> {
+    tokenize_streams_with_offsets(pool, scratch, streams, tree, leaf_ctx, &[], wp_params)
+}
+
+fn tokenize_streams_with_offsets(
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+    streams: &[crate::lossless::DcPlanes],
+    tree: &crate::ma_tree::LearnedTree,
+    leaf_ctx: &[u32],
+    offsets: &[i32],
+    wp_params: WpParams,
+) -> Vec<Vec<Token>> {
+    if pool.num_threads() == 1 {
+        return streams
+            .iter()
+            .map(|stream| {
+                let mut tokens = Vec::with_capacity(stream.len());
+                for c in 0..stream.dims.len() {
+                    crate::lossless::tokenize_dc_channel(
+                        stream,
+                        c,
+                        tree,
+                        leaf_ctx,
+                        offsets,
+                        wp_params,
+                        &mut tokens,
+                    );
+                }
+                tokens
+            })
+            .collect();
+    }
     let channels = crate::lossless::dc_channels(streams);
     let parts = pool.steal_map(scratch, channels.len(), |i, _scratch| {
         let (g, c) = channels[i];
         let (w, h) = streams[g].dims[c];
         let mut out = Vec::with_capacity(w * h);
-        crate::lossless::tokenize_dc_channel(&streams[g], c, tree, leaf_ctx, wp_params, &mut out);
+        crate::lossless::tokenize_dc_channel(
+            &streams[g],
+            c,
+            tree,
+            leaf_ctx,
+            offsets,
+            wp_params,
+            &mut out,
+        );
         out
     });
     let mut tokens: Vec<Vec<Token>> = streams
@@ -1310,43 +1512,18 @@ fn tokenize_streams(
 /// the learned one.
 #[allow(clippy::too_many_arguments)]
 fn assemble_ma_arms(
-    pool: &crate::thread_pool::ThreadPool,
+    pool: &ThreadPool,
     scratch: &mut CoderScratch,
-    dc_datas: &[DcGroupData],
+    groups: &[crate::lossless::DcPlanes],
+    metadata: Option<&[crate::lossless::DcPlanes]>,
     meta_tokens: &[Vec<Token>],
     meta_props: &[Vec<crate::dc_tree::DcProp>],
-    epf_sharpness: i32,
     wp_params: WpParams,
     trees: &MaDcTrees,
     offsets_variant: bool,
 ) -> Vec<MaDcArm> {
-    let groups = dc_planes(dc_datas);
-    let num_dc_groups = dc_datas.len();
-    // Tokens carry their leaf's node index as context; each graft maps them
-    // to its BFS context numbering.
-    let dc_identity: Vec<u32> = (0..trees.dc.nodes.len() as u32).collect();
-    let dc_nodes = tokenize_streams(pool, scratch, &groups, &trees.dc, &dc_identity, wp_params);
-    let meta_nodes: Option<Vec<Vec<Token>>> = trees.meta.as_ref().map(|meta_tree| {
-        let planes = meta_planes(dc_datas, epf_sharpness);
-        let identity: Vec<u32> = (0..meta_tree.nodes.len() as u32).collect();
-        tokenize_streams(
-            pool,
-            scratch,
-            &planes,
-            meta_tree,
-            &identity,
-            WpParams::DEFAULT,
-        )
-    });
-    // Per-group renumbering of the tokens, one pool task per group.
-    let map_ctx = |tokens: &[Vec<Token>], leaf_ctx: &[u32]| -> Vec<Vec<Token>> {
-        pool.map(tokens.len(), |g| {
-            tokens[g]
-                .iter()
-                .map(|t| Token::new(leaf_ctx[t.context as usize], t.value))
-                .collect()
-        })
-    };
+    let num_dc_groups = groups.len();
+    let zero_offsets = vec![0i32; trees.dc.nodes.len()];
     let static_meta = |meta_context: &[u16]| -> Vec<Vec<Token>> {
         pool.map(meta_tokens.len(), |g| {
             meta_tokens[g]
@@ -1359,56 +1536,174 @@ fn assemble_ma_arms(
                 .collect()
         })
     };
-    // Residuals do not depend on the offset: center each DC leaf on its
-    // median. Offsets only pay through clustering, so both are priced.
-    let node_offsets = crate::dc_tree::median_leaf_offsets(&dc_nodes, trees.dc.nodes.len());
-    let with_offsets = offsets_variant && node_offsets.iter().any(|&o| o != 0);
-    let zero_offsets = vec![0i32; trees.dc.nodes.len()];
-    let mut arms = Vec::new();
-    for offsets in [false, true] {
-        if offsets && !with_offsets {
-            continue;
-        }
-        let offs = if offsets {
-            &node_offsets
-        } else {
-            &zero_offsets
-        };
-        let mut dc_tokens = dc_nodes.clone();
-        if offsets {
-            crate::dc_tree::apply_leaf_offsets(&mut dc_tokens, offs);
-        }
+    // Fastest has one MA candidate. Its final contexts are already known,
+    // so write them during tokenization and avoid a full remap.
+    if !offsets_variant && trees.meta.is_none() {
         let grafted = crate::dc_tree::graft_ma_dc_tree(
             num_dc_groups,
             &trees.dc,
-            offs,
+            &zero_offsets,
             meta_tokens,
             meta_props,
         );
-        arms.push(MaDcArm {
-            dc: map_ctx(&dc_tokens, &grafted.leaf_ctx),
+        return vec![MaDcArm {
+            dc: tokenize_streams(
+                pool,
+                scratch,
+                groups,
+                &trees.dc,
+                &grafted.leaf_ctx,
+                wp_params,
+            ),
             meta: static_meta(&grafted.meta_context),
             tree: grafted.tokens,
             num_contexts: grafted.num_contexts,
             dc_leaf_ctx: grafted.leaf_ctx,
-            offsets: offs.clone(),
-            meta_learned: false,
+            offsets: zero_offsets,
+        }];
+    }
+    // Tokens carry their leaf's node index as context; each graft maps them
+    // to its BFS context numbering.
+    let dc_identity: Vec<u32> = (0..trees.dc.nodes.len() as u32).collect();
+    let dc_nodes = tokenize_streams(pool, scratch, groups, &trees.dc, &dc_identity, wp_params);
+    let meta_nodes: Option<Vec<Vec<Token>>> = trees.meta.as_ref().map(|meta_tree| {
+        let planes = metadata.expect("learned metadata tree has planes");
+        let identity: Vec<u32> = (0..meta_tree.nodes.len() as u32).collect();
+        tokenize_streams(
+            pool,
+            scratch,
+            planes,
+            meta_tree,
+            &identity,
+            WpParams::DEFAULT,
+        )
+    });
+    let grafted = crate::dc_tree::graft_ma_dc_tree(
+        num_dc_groups,
+        &trees.dc,
+        &zero_offsets,
+        meta_tokens,
+        meta_props,
+    );
+    let mut arms = vec![MaDcArm {
+        dc: map_ma_tokens(pool, &dc_nodes, &grafted.leaf_ctx, None),
+        meta: static_meta(&grafted.meta_context),
+        tree: grafted.tokens,
+        num_contexts: grafted.num_contexts,
+        dc_leaf_ctx: grafted.leaf_ctx,
+        offsets: zero_offsets.clone(),
+    }];
+    if let (Some(meta_tree), Some(meta_nodes)) = (&trees.meta, &meta_nodes) {
+        let joint = crate::dc_tree::graft_ma_dc_meta_tree(
+            num_dc_groups,
+            &trees.dc,
+            &zero_offsets,
+            meta_tree,
+        );
+        arms.push(MaDcArm {
+            dc: map_ma_tokens(pool, &dc_nodes, &joint.dc_leaf_ctx, None),
+            meta: map_ma_tokens(pool, meta_nodes, &joint.meta_leaf_ctx, None),
+            tree: joint.tokens,
+            num_contexts: joint.num_contexts,
+            dc_leaf_ctx: joint.dc_leaf_ctx,
+            offsets: zero_offsets,
         });
-        if let (Some(meta_tree), Some(meta_nodes)) = (&trees.meta, &meta_nodes) {
-            let joint =
-                crate::dc_tree::graft_ma_dc_meta_tree(num_dc_groups, &trees.dc, offs, meta_tree);
-            arms.push(MaDcArm {
-                dc: map_ctx(&dc_tokens, &joint.dc_leaf_ctx),
-                meta: map_ctx(meta_nodes, &joint.meta_leaf_ctx),
-                tree: joint.tokens,
-                num_contexts: joint.num_contexts,
-                dc_leaf_ctx: joint.dc_leaf_ctx,
-                offsets: offs.clone(),
-                meta_learned: true,
-            });
+    }
+    if offsets_variant {
+        let offsets = crate::dc_tree::median_leaf_offsets(&dc_nodes, trees.dc.nodes.len());
+        if offsets.iter().any(|&offset| offset != 0) {
+            // Leaf offsets preserve both graft topology and metadata contexts.
+            // Keep the original arm order and only change the DC leaves.
+            for i in 0..arms.len() {
+                let arm = &arms[i];
+                let dc = map_ma_tokens(pool, &dc_nodes, &arm.dc_leaf_ctx, Some(&offsets));
+                let mut tree = arm.tree.clone();
+                crate::dc_tree::rewrite_ma_dc_leaves(
+                    &mut tree,
+                    &trees.dc,
+                    &arm.dc_leaf_ctx,
+                    &offsets,
+                );
+                arms.push(MaDcArm {
+                    dc,
+                    meta: arm.meta.clone(),
+                    tree,
+                    num_contexts: arm.num_contexts,
+                    dc_leaf_ctx: arm.dc_leaf_ctx.clone(),
+                    offsets: offsets.clone(),
+                });
+            }
         }
     }
     arms
+}
+
+fn map_ma_tokens(
+    pool: &ThreadPool,
+    tokens: &[Vec<Token>],
+    leaf_ctx: &[u32],
+    offsets: Option<&[i32]>,
+) -> Vec<Vec<Token>> {
+    pool.map(tokens.len(), |g| {
+        let group = &tokens[g];
+        if let Some(offsets) = offsets {
+            group
+                .iter()
+                .map(|token| {
+                    let node = token.context as usize;
+                    let value = crate::dc_tree::offset_dc_residual(token.value, offsets[node]);
+                    Token::new(leaf_ctx[node], value)
+                })
+                .collect()
+        } else {
+            group
+                .iter()
+                .map(|token| Token::new(leaf_ctx[token.context as usize], token.value))
+                .collect()
+        }
+    })
+}
+
+/// Reprice the incumbent's offset and metadata choice with re-picked DC
+/// predictors. Neither the tree's topology nor the metadata values changed.
+fn assemble_repicked_arm(
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+    groups: &[crate::lossless::DcPlanes],
+    tree: &crate::ma_tree::LearnedTree,
+    incumbent: &MaDcArm,
+    wp_params: WpParams,
+) -> Option<MaDcArm> {
+    let (dc, offsets) = if incumbent.offsets.iter().any(|&o| o != 0) {
+        let identity: Vec<u32> = (0..tree.nodes.len() as u32).collect();
+        let tokens = tokenize_streams(pool, scratch, groups, tree, &identity, wp_params);
+        let offsets = crate::dc_tree::median_leaf_offsets(&tokens, tree.nodes.len());
+        if offsets.iter().all(|&o| o == 0) {
+            return None;
+        }
+        let dc = map_ma_tokens(pool, &tokens, &incumbent.dc_leaf_ctx, Some(&offsets));
+        (dc, offsets)
+    } else {
+        let dc = tokenize_streams(
+            pool,
+            scratch,
+            groups,
+            tree,
+            &incumbent.dc_leaf_ctx,
+            wp_params,
+        );
+        (dc, incumbent.offsets.clone())
+    };
+    let mut tokens = incumbent.tree.clone();
+    crate::dc_tree::rewrite_ma_dc_leaves(&mut tokens, tree, &incumbent.dc_leaf_ctx, &offsets);
+    Some(MaDcArm {
+        dc,
+        meta: incumbent.meta.clone(),
+        tree: tokens,
+        num_contexts: incumbent.num_contexts,
+        dc_leaf_ctx: incumbent.dc_leaf_ctx.clone(),
+        offsets,
+    })
 }
 
 /// Re-pick every DC leaf's predictor by the cost of its residuals under the
@@ -1416,7 +1711,7 @@ fn assemble_ma_arms(
 /// own order-0 entropy, before clustering merged it with others). Returns
 /// the trees with the new leaves when any changed.
 fn repick_leaf_predictors(
-    dc_datas: &[DcGroupData],
+    groups: &[crate::lossless::DcPlanes],
     trees: &MaDcTrees,
     arm_leaf_ctx: &[u32],
     arm_offsets: &[i32],
@@ -1424,9 +1719,6 @@ fn repick_leaf_predictors(
     wp_params: WpParams,
 ) -> Option<MaDcTrees> {
     use crate::ma_tree::{MaNode, NUM_MA_PREDS};
-    if code.use_prefix_code {
-        return None;
-    }
     let cost_tables: Vec<Vec<f32>> = code
         .ans_histograms
         .iter()
@@ -1445,8 +1737,8 @@ fn repick_leaf_predictors(
         .collect();
     let nodes = trees.dc.nodes.len();
     let mut cost = vec![0f32; nodes * NUM_MA_PREDS];
-    for g in dc_planes(dc_datas) {
-        crate::lossless::walk_dc_planes_predictors(&g, &trees.dc, wp_params, |node, residuals| {
+    for g in groups {
+        crate::lossless::walk_dc_planes_predictors(g, &trees.dc, wp_params, |node, residuals| {
             let ctx = arm_leaf_ctx[node as usize] as usize;
             let cl = code.context_map[ctx] as usize;
             let config = code.hybrid_uint_configs[cl];

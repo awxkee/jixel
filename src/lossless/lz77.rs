@@ -39,16 +39,18 @@ mod tests;
 mod window_tests;
 mod write;
 
-pub(crate) use entropy::{build_lz_pixel_code, build_lz_pixel_code_ans, lz77_literals};
 pub(super) use entropy::{
-    build_lz_pixel_code_tails, estimate_coded_bits, estimate_literal_and_run_bits,
-    estimate_literal_and_run_bits_single, estimate_parsed_streams_bits, estimate_streams_bits,
+    FastPrefix, build_lz_pixel_code_tails, build_lz_pixel_code_tails_with, estimate_coded_bits,
+    estimate_literal_and_run_bits, estimate_literal_and_run_bits_single,
+    estimate_parsed_streams_bits, estimate_streams_bits,
 };
+pub(crate) use entropy::{build_lz_pixel_code, build_lz_pixel_code_ans, lz77_literals};
 pub(super) use priced::{
     LiteralPrices, MatchPrices, PRICED_MAX_PROBES, lz77_compress_optimal, lz77_compress_priced,
 };
 pub(super) use write::{
-    write_local_tree_lz77, write_local_tree_lz77_offsets, write_lz_section_tail,
+    write_literal_ans_chunks, write_local_tree_lz77, write_local_tree_lz77_offsets,
+    write_lz_section_tail, write_lz_token,
 };
 pub(crate) use write::{write_lz_section, write_tree_lz77};
 
@@ -685,6 +687,14 @@ pub(super) fn lz77_extend_runs<T: LiteralToken>(tokens: &[T], out: &mut Vec<LzTo
         }
         out.push(token);
     }
+}
+
+pub(super) fn run_tokens_in_channels(
+    channels: &[Vec<Token>],
+) -> impl Iterator<Item = LzToken> + '_ {
+    channels
+        .iter()
+        .flat_map(|channel| RunLzTokens::new(channel))
 }
 
 pub(super) fn lz77_compress_runs_channels(channels: Vec<Vec<Token>>) -> Vec<LzToken> {

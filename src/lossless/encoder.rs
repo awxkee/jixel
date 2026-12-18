@@ -363,6 +363,17 @@ fn left_repeat_share(plane: &[i32], xsize: usize) -> f64 {
     }
 }
 
+/// Whether the tier codes lossless frames on the fixed predictors alone. The
+/// weighted predictor was over half of a Fastest encode, and over 64 images
+/// the frames came out smaller in total without it (photos slightly larger).
+fn codes_without_wp(settings: &LosslessSettings, kind: ModularFrameKind<'_>) -> bool {
+    matches!(
+        settings.speed,
+        crate::Speed::UltraFast | crate::Speed::Fastest
+    ) && !settings.lossy_layer
+        && kind.is_regular()
+}
+
 impl<'a> CoreFrame<'a> {
     fn new(
         ycocg: &'a Image3Si,
@@ -405,6 +416,7 @@ impl<'a> CoreFrame<'a> {
             alpha_constant,
             coded_chans: num_color + usize::from(alpha.is_some() && alpha_constant.is_none()),
             use_wp: settings.decoding_speed.use_weighted_predictor()
+                && !codes_without_wp(&settings, kind)
                 && (effort.learned_tree || !settings.near_lossless),
             min_symbol: lossless_min_symbol(settings.max_bits),
             grid: GroupGrid::new(xsize, ysize, GroupLayout::DEFAULT),
@@ -473,6 +485,26 @@ impl<'a> CoreFrame<'a> {
         );
         frame.compaction = Some(compaction);
         frame
+    }
+
+    /// Whether the frame's pooled residual code is rANS in place of prefix
+    /// codes: a regular 8-bit RGB frame at Fastest or Fast. Over 64 images it
+    /// coded 1.5-2 % smaller for 4-9 % of the encode and no file grew, so the
+    /// two are not raced.
+    fn fast_rgb_ans(&self) -> bool {
+        let tier = match self.settings.speed {
+            crate::Speed::Fastest => true,
+            crate::Speed::Fast => self.use_wp,
+            _ => false,
+        };
+        tier && self.settings.max_bits == 8
+            && self.num_color == 3
+            && self.alpha.is_none()
+            && !self.settings.near_lossless
+            && !self.settings.progressive
+            && !self.settings.lossy_layer
+            && self.settings.upsampling == 1
+            && matches!(self.kind, ModularFrameKind::Regular)
     }
 
     /// The codestream-default layout at the frame's upsampling.
@@ -561,6 +593,7 @@ impl<'a> CoreFrame<'a> {
                 self.grad_pack_fn,
                 self.settings.speed,
                 self.use_wp,
+                self.fast_rgb_ans(),
                 self.kind,
                 self.default_layout(),
                 pool,

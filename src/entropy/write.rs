@@ -664,6 +664,42 @@ fn select_free_config_counted_of<const N: usize>(
     max_value: u32,
     limit: u32,
 ) -> (HybridUintConfig, f64) {
+    let log_alpha = N.trailing_zeros() as u8;
+    let configs = (0..=log_alpha).flat_map(|split| {
+        (0..=split).flat_map(move |msb| {
+            (0..=split - msb).map(move |lsb| HybridUintConfig {
+                split_exponent: split,
+                msb_in_token: msb,
+                lsb_in_token: lsb,
+            })
+        })
+    });
+    let (config, cost, _) = select_counted_config::<N>(
+        distinct,
+        stride,
+        incumbent,
+        max_value,
+        limit,
+        configs,
+        FREE_CONFIG_FINALISTS,
+    );
+    (config, cost)
+}
+
+fn counted_ans_table(counts: &[u32]) -> AnsHistogram {
+    let base = optimize_ans_histogram(counts);
+    refine_ans_histogram_precision(counts, &base).unwrap_or(base)
+}
+
+fn select_counted_config<const N: usize>(
+    distinct: &[(u32, u32)],
+    stride: usize,
+    incumbent: HybridUintConfig,
+    max_value: u32,
+    limit: u32,
+    configs: impl Iterator<Item = HybridUintConfig>,
+    finalists: usize,
+) -> (HybridUintConfig, f64, AnsHistogram) {
     let log_alpha = N.trailing_zeros();
     let split_width = uint_config_split_width(log_alpha);
     let limit = limit.min(N as u32);
@@ -678,51 +714,43 @@ fn select_free_config_counted_of<const N: usize>(
         (counts, extra)
     };
     let mut candidates: Vec<(f64, HybridUintConfig)> = Vec::new();
-    for split in 0..=log_alpha as u8 {
-        for msb in 0..=split {
-            for lsb in 0..=split - msb {
-                let config = HybridUintConfig {
-                    split_exponent: split,
-                    msb_in_token: msb,
-                    lsb_in_token: lsb,
-                };
-                if config == incumbent {
-                    continue;
-                }
-                let bound = uint_encode_with_config(max_value, config).0 | ((1u32 << lsb) - 1);
-                if bound >= limit {
-                    continue;
-                }
-                let (counts, extra) = histogram_of(config);
-                // A ranking proxy over every candidate: the exact cost below
-                // judges the finalists, so it skips the coarse table's pass.
-                let proxy = hybrid_ans_candidate_cost(&counts, extra, stride, config, false);
-                candidates.push((proxy, config));
-            }
+    for config in configs {
+        if config == incumbent {
+            continue;
         }
+        let bound =
+            uint_encode_with_config(max_value, config).0 | ((1u32 << config.lsb_in_token) - 1);
+        if bound >= limit {
+            continue;
+        }
+        let (counts, extra) = histogram_of(config);
+        // The exact comparison below runs only for the finalists.
+        let proxy = hybrid_ans_candidate_cost(&counts, extra, stride, config, false);
+        candidates.push((proxy, config));
     }
     // Stable proxy ties follow the split/msb/lsb enumeration order.
     candidates.shared_sort_by(|a, b| a.0.total_cmp(&b.0));
     let cost = |config: HybridUintConfig| {
         let (counts, extra) = histogram_of(config);
         let counts = counts.map(|c| c.saturating_mul(stride as u32));
-        let base = optimize_ans_histogram(&counts);
-        let table = refine_ans_histogram_precision(&counts, &base).unwrap_or(base);
-        super::ans::ans_data_bits(&counts, &table.freqs)
+        let table = counted_ans_table(&counts);
+        let bits = super::ans::ans_data_bits(&counts, &table.freqs)
             + super::ans::ans_table_bits(&table)
             + extra as f64 * stride as f64
-            + hybrid_uint_config_bits(config, split_width) as f64
+            + hybrid_uint_config_bits(config, split_width) as f64;
+        (bits, table)
     };
     let mut best = incumbent;
-    let mut best_cost = cost(incumbent);
-    for &(_, config) in candidates.iter().take(FREE_CONFIG_FINALISTS) {
-        let bits = cost(config);
+    let (mut best_cost, mut best_table) = cost(incumbent);
+    for &(_, config) in candidates.iter().take(finalists) {
+        let (bits, table) = cost(config);
         if bits < best_cost {
             best = config;
             best_cost = bits;
+            best_table = table;
         }
     }
-    (best, best_cost)
+    (best, best_cost, best_table)
 }
 
 fn select_expanded_config(
@@ -1682,7 +1710,7 @@ pub(crate) fn build_ans_code_parts(
     histograms: &[Histogram],
     refine_precision: bool,
 ) -> (Vec<AnsHistogram>, Vec<Vec<AnsEncSymbolInfo>>, Vec<u16>) {
-    let selected_histograms = histograms
+    let selected_histograms: Vec<_> = histograms
         .iter()
         .map(|histogram| {
             let base = optimize_ans_histogram(&histogram.counts);
@@ -1693,8 +1721,22 @@ pub(crate) fn build_ans_code_parts(
             }
         })
         .collect();
-    let storage = build_ans_storage_from_selected(histograms, selected_histograms, None);
-    (storage.histograms, storage.symbols, storage.reverse_maps)
+    // The lossless caller uses the selected encoding tables directly.
+    let (symbols, reverse_maps) = build_ans_symbol_tables(&selected_histograms);
+    (selected_histograms, symbols, reverse_maps)
+}
+
+/// Build encoder lookups from tables already normalized and priced.
+pub(crate) fn build_ans_symbol_tables(
+    histograms: &[AnsHistogram],
+) -> (Vec<Vec<AnsEncSymbolInfo>>, Vec<u16>) {
+    let mut reverse_maps = vec![0; histograms.len() * ANS_TAB_SIZE as usize];
+    let symbols = histograms
+        .iter()
+        .zip(reverse_maps.chunks_mut(ANS_TAB_SIZE as usize))
+        .map(|(histogram, reverse)| build_symbol_info(&histogram.freqs, reverse))
+        .collect();
+    (symbols, reverse_maps)
 }
 
 /// `build_ans_code_parts` for a wide code: tables of `WIDE_TABLE_ENTRIES`
