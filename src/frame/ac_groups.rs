@@ -53,15 +53,40 @@ pub(super) fn paste_group(target: &mut Image3F, dim: &ImageDim, group_idx: usize
     }
 }
 
-/// `process_ac_group` output: tokens, the group's quantized DC, the unrounded
-/// source DC and order statistics when collected, and the reconstruction
-/// capture with per-block token starts in loop mode.
+const GROUP_TILES: usize = K_GROUP_DIM_IN_BLOCKS / K_TILE_DIM_IN_BLOCKS;
+
+/// Slopes fitted alongside the AC coefficients. The caller merges them
+/// into the DC group with the corresponding local quantized DC plane.
+#[derive(Default)]
+pub(super) struct GroupCmap([[(i8, i8); GROUP_TILES]; GROUP_TILES]);
+
+impl GroupCmap {
+    pub(super) fn merge(&self, dc: &mut DcGroupData, gx: usize, gy: usize) {
+        let ox = gx * GROUP_TILES;
+        let oy = gy * GROUP_TILES;
+        let width = GROUP_TILES.min(dc.ytox_map.xsize() - ox);
+        let height = GROUP_TILES.min(dc.ytox_map.ysize() - oy);
+        for (y, row) in self.0[..height].iter().enumerate() {
+            let xs = &mut dc.ytox_map.row_mut(oy + y)[ox..];
+            let bs = &mut dc.ytob_map.row_mut(oy + y)[ox..];
+            for (x, &(ytox, ytob)) in row[..width].iter().enumerate() {
+                xs[x] = ytox;
+                bs[x] = ytob;
+            }
+        }
+    }
+}
+
+/// Return the tokens and local quantized DC, optional unrounded source DC
+/// and order statistics, the reconstruction capture (with per-block token
+/// starts in loop mode), and any deferred CfL slopes.
 type ProcessedAcGroup = (
     PendingAcGroup,
     Image3S,
     Option<crate::group::SourceDc>,
     Option<crate::coeff_order::OrderStats>,
     Option<(crate::image::Image3F, Vec<(u16, u16, u32)>)>,
+    Option<GroupCmap>,
 );
 
 /// One coded AC group of the refined pass: DC-group index, group position,
@@ -159,7 +184,13 @@ pub(super) fn process_ac_group(
         b: crate::image::Plane::new(gwb, ghb),
         x: crate::image::Plane::new(gwb, ghb),
     });
-    let mut num_nzeros: Vec<Image3B> = (0..num_passes)
+    // A single-pass memo carries the complete nonzero context map.
+    let maps = if block_memo.is_some() && num_passes == 1 {
+        0
+    } else {
+        num_passes
+    };
+    let mut num_nzeros: Vec<Image3B> = (0..maps)
         .map(|_| Image3B::new(K_GROUP_DIM_IN_BLOCKS, K_GROUP_DIM_IN_BLOCKS))
         .collect();
     // Alternative streams walk the final coefficients without quantizing again.
@@ -195,6 +226,7 @@ pub(super) fn process_ac_group(
     let fixed = (final_pass && !effort.ac_ctx_plan)
         .then(|| crate::ac_context::AcCtxPlan::fixed(effort.square_merges));
 
+    let mut cmap = crate::color_correlation::defer_cmap(ctx).then(GroupCmap::default);
     for ty in 0..group_ysize_tiles {
         let stripe_x0 = group_x0;
         let stripe_y0 = group_y0 + ty * K_TILE_DIM;
@@ -207,8 +239,8 @@ pub(super) fn process_ac_group(
             stripe_ysize.div_ceil(K_BLOCK_DIM),
         );
 
-        // `write_ac_group` reads whole blocks straight from `opsin` and gathers
-        // only footprints that cross the image edge.
+        // Each stripe owns complete CfL tiles, including the partial ones
+        // at the frame edges. Non-DCT8 layouts already have their slopes.
         write_ac_group(
             ctx,
             &mut scratch.ac_group,
@@ -239,6 +271,7 @@ pub(super) fn process_ac_group(
                 .map(|(plane, starts)| (plane, ty * K_TILE_DIM, capture_loop.then_some(starts))),
             memo.as_deref_mut(),
             fixed.as_ref(),
+            cmap.as_mut().map(|tiles| &mut tiles.0[ty][..]),
             &mut tokens,
         );
     }
@@ -255,5 +288,33 @@ pub(super) fn process_ac_group(
         source_dc,
         order_stats,
         recon,
+        cmap,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_slopes_merge_only_tiles_inside_the_ac_group() {
+        let mut dc = DcGroupData::new(41, 57).unwrap();
+        let mut cmap = GroupCmap::default();
+        for (y, row) in cmap.0.iter_mut().enumerate() {
+            for (x, slope) in row.iter_mut().enumerate() {
+                *slope = ((x + 1) as i8, -(y as i8 + 1));
+            }
+        }
+        cmap.merge(&mut dc, 1, 1);
+        for y in 0..dc.ytox_map.ysize() {
+            for x in 0..dc.ytox_map.xsize() {
+                let expected = if x >= GROUP_TILES && y >= GROUP_TILES {
+                    cmap.0[y - GROUP_TILES][x - GROUP_TILES]
+                } else {
+                    (0, 0)
+                };
+                assert_eq!((dc.ytox_map.row(y)[x], dc.ytob_map.row(y)[x]), expected);
+            }
+        }
+    }
 }

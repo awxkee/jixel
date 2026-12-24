@@ -112,7 +112,7 @@ impl Token {
 ///                              nbits = n - 2,
 ///                              bits  = low (n - 2) bits of value.
 #[inline]
-pub(crate) fn uint_encode(value: u32) -> (u32, u32, u32) {
+pub(crate) const fn uint_encode(value: u32) -> (u32, u32, u32) {
     if value < 16 {
         (value, 0, 0)
     } else {

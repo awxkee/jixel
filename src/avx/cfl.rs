@@ -402,9 +402,19 @@ fn cost_term(
 
     // All lanes round to zero only strictly inside (-0.5, 0.5).
     // Test before rounding so these vectors skip the whole coded path.
-    let small = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_andnot_ps(sign, residual), half);
+    let abs = _mm256_andnot_ps(sign, residual);
+    let small = _mm256_cmp_ps::<_CMP_LT_OQ>(abs, half);
     if _mm256_movemask_ps(small) == 0xff {
         return zero_cost;
+    }
+
+    // Below 1.5 all coded lanes are ±1. Their magnitude log is zero,
+    // and the sign cancels in the squared error.
+    let unit = _mm256_cmp_ps::<_CMP_LT_OQ>(abs, _mm256_set1_ps(1.5));
+    if _mm256_movemask_ps(unit) == 0xff {
+        let e = _mm256_sub_ps(abs, _mm256_set1_ps(bias.one));
+        let coded = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(weight_v, e), e), nonzero_bits);
+        return _mm256_min_ps(zero_cost, _mm256_blendv_ps(coded, zero_cost, small));
     }
 
     // Match f32::round (ties away from zero), including values just below

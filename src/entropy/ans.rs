@@ -738,13 +738,91 @@ impl AnsCoder {
     }
 }
 
-/// Borrowed ANS tables for writing token streams.
-#[derive(Clone, Copy)]
-pub(crate) struct AnsWriteCode<'a> {
-    pub(crate) context_map: &'a [u8],
-    pub(crate) symbol_info: &'a [Vec<AnsEncSymbolInfo>],
-    pub(crate) reverse_maps: &'a [u16],
-    pub(crate) hybrid_uint_configs: &'a [super::token::HybridUintConfig],
+/// The symbol slice and reverse map are always indexed by the same
+/// histogram. Pair them once and share the rows across all stream groups.
+struct AnsRow<'a> {
+    symbols: &'a [AnsEncSymbolInfo],
+    reverse: &'a [u16; ANS_TAB_SIZE as usize],
+}
+
+pub(crate) struct PreparedAnsCode<'a> {
+    context_map: &'a [u8],
+    rows: Vec<AnsRow<'a>>,
+    hybrid_uint_configs: &'a [super::token::HybridUintConfig],
+    all_default: bool,
+    // Exact counting only needs the symbol and raw bit length. DC trials
+    // repeatedly visit small values with mixed integer configurations.
+    small_counts: Vec<[u16; SMALL_COUNT_VALUES]>,
+}
+
+const SMALL_COUNT_VALUES: usize = 32;
+
+impl<'a> PreparedAnsCode<'a> {
+    pub(crate) fn new(
+        context_map: &'a [u8],
+        symbols: &'a [Vec<AnsEncSymbolInfo>],
+        reverse_maps: &'a [u16],
+        hybrid_uint_configs: &'a [super::token::HybridUintConfig],
+    ) -> Self {
+        debug_assert_eq!(reverse_maps.len(), symbols.len() * ANS_TAB_SIZE as usize);
+        let rows = symbols
+            .iter()
+            .zip(reverse_maps.as_chunks::<{ ANS_TAB_SIZE as usize }>().0)
+            .map(|(symbols, reverse)| AnsRow { symbols, reverse })
+            .collect();
+        let all_default = hybrid_uint_configs
+            .iter()
+            .all(|&c| c == super::token::HybridUintConfig::DEFAULT);
+        Self {
+            context_map,
+            rows,
+            hybrid_uint_configs,
+            all_default,
+            small_counts: Vec::new(),
+        }
+    }
+
+    pub(crate) fn prepare_counts(&mut self, tokens: usize) {
+        if self.all_default || tokens / SMALL_COUNT_VALUES < self.rows.len() {
+            return;
+        }
+        self.small_counts = self
+            .hybrid_uint_configs
+            .iter()
+            .map(|&config| {
+                std::array::from_fn(|v| {
+                    let (symbol, nbits, _) =
+                        super::token::uint_encode_with_config(v as u32, config);
+                    // A hybrid integer symbol never exceeds its input, and
+                    // the extra length cannot exceed the input bit width.
+                    debug_assert!(symbol <= u8::MAX as u32 && nbits <= u8::MAX as u32);
+                    u16::from_le_bytes([symbol as u8, nbits as u8])
+                })
+            })
+            .collect();
+    }
+
+    #[inline(always)]
+    fn encode_uint<const DEFAULT: bool>(&self, hist: usize, value: u32) -> (u32, u32, u32) {
+        if DEFAULT {
+            super::token::uint_encode(value)
+        } else {
+            super::token::uint_encode_with_config(value, self.hybrid_uint_configs[hist])
+        }
+    }
+
+    #[inline(always)]
+    fn encode<const DEFAULT: bool>(
+        &self,
+        t: Token,
+        coder: &mut AnsCoder,
+    ) -> (Option<u16>, u32, u32) {
+        let hist = self.context_map[t.context as usize] as usize;
+        let (sym, nbits, bits) = self.encode_uint::<DEFAULT>(hist, t.value);
+        let row = &self.rows[hist];
+        let word = coder.put_symbol(&row.symbols[sym as usize], row.reverse);
+        (word, nbits, bits)
+    }
 }
 
 /// A token emits at most one 16-bit renormalization word and 31 raw
@@ -765,15 +843,13 @@ impl ReversedAnsStream {
     }
 
     #[inline(always)]
-    fn push(&mut self, t: Token, code: &AnsWriteCode<'_>) {
-        let hist = code.context_map[t.context as usize] as usize;
-        let (sym, nbits, bits) =
-            super::token::uint_encode_with_config(t.value, code.hybrid_uint_configs[hist]);
-        let start = hist * ANS_TAB_SIZE as usize;
-        let word = self.coder.put_symbol(
-            &code.symbol_info[hist][sym as usize],
-            &code.reverse_maps[start..start + ANS_TAB_SIZE as usize],
-        );
+    fn push<const DEFAULT: bool>(&mut self, t: Token, code: &PreparedAnsCode<'_>) {
+        let (word, nbits, bits) = code.encode::<DEFAULT>(t, &mut self.coder);
+        self.emit(word, nbits, bits);
+    }
+
+    #[inline(always)]
+    fn emit(&mut self, word: Option<u16>, nbits: u32, bits: u32) {
         // Bits are written low first. The word precedes this token's raw bits.
         // Each token can occupy at most one slot. Store even for an
         // empty emission, then let the next token reuse that slot.
@@ -801,37 +877,62 @@ pub(crate) fn write_ans_tokens<'a>(
     w: &mut BitWriter,
 ) {
     let tokens = tokens.into();
-    let code = AnsWriteCode {
-        context_map,
-        symbol_info,
-        reverse_maps,
-        hybrid_uint_configs,
-    };
+    // A single stream can borrow the original tables directly.
     let mut stream = ReversedAnsStream::new(tokens.len());
-    tokens.iter().rev().for_each(|t| stream.push(t, &code));
+    let tables = reverse_maps.as_chunks::<{ ANS_TAB_SIZE as usize }>().0;
+    for t in tokens.iter().rev() {
+        let hist = context_map[t.context as usize] as usize;
+        let (sym, nbits, bits) =
+            super::token::uint_encode_with_config(t.value, hybrid_uint_configs[hist]);
+        let word = stream
+            .coder
+            .put_symbol(&symbol_info[hist][sym as usize], &tables[hist]);
+        stream.emit(word, nbits, bits);
+    }
     stream.write(w);
 }
 
-/// `write_ans_tokens` for two independent streams under one code, each into
-/// its own writer. Their reverse traversals advance in lockstep so the two
-/// serial ANS state chains overlap; each stream's bits are exactly what
-/// `write_ans_tokens` writes for it alone.
-pub(crate) fn write_ans_tokens_pair(
-    tokens: [TokenSlice<'_>; 2],
-    code: &AnsWriteCode<'_>,
-    writers: [&mut BitWriter; 2],
+/// Overlap independent rANS chains for groups under the same code.
+/// Each lane still emits its own stream in its original token order.
+pub(crate) fn write_ans_group<const N: usize>(
+    tokens: [TokenSlice<'_>; N],
+    code: &PreparedAnsCode<'_>,
+    writers: [&mut BitWriter; N],
 ) {
     let mut streams = tokens.map(|t| ReversedAnsStream::new(t.len()));
-    let mut lanes = tokens.map(|t| t.iter().rev());
-    let shared = tokens[0].len().min(tokens[1].len());
-    for _ in 0..shared {
-        for lane in 0..2 {
-            let token = lanes[lane].next().unwrap();
-            streams[lane].push(token, code);
+    let shared = tokens.iter().map(|t| t.len()).min().unwrap();
+    // The fastest tiers have packed AC tokens and the same default
+    // integer config throughout. Dispatch once for the shared suffix.
+    if tokens.iter().all(|t| matches!(t, TokenSlice::Packed(_))) && code.all_default {
+        let parts = tokens.map(|s| {
+            let TokenSlice::Packed(row) = s else {
+                unreachable!()
+            };
+            row.split_at(row.len() - shared)
+        });
+        for k in (0..shared).rev() {
+            for lane in 0..N {
+                streams[lane].push::<true>(parts[lane].1[k].unpack(), code);
+            }
+        }
+        for (stream, (head, _)) in streams.iter_mut().zip(parts) {
+            for t in head.iter().rev() {
+                stream.push::<true>(t.unpack(), code);
+            }
+        }
+    } else {
+        let mut lanes = tokens.map(|t| t.iter().rev());
+        for _ in 0..shared {
+            for lane in 0..N {
+                let token = lanes[lane].next().unwrap();
+                streams[lane].push::<false>(token, code);
+            }
+        }
+        for (stream, rest) in streams.iter_mut().zip(lanes) {
+            rest.for_each(|t| stream.push::<false>(t, code));
         }
     }
-    for (stream, (rest, w)) in streams.iter_mut().zip(lanes.into_iter().zip(writers)) {
-        rest.for_each(|t| stream.push(t, code));
+    for (stream, w) in streams.iter().zip(writers) {
         stream.write(w);
     }
 }
@@ -864,46 +965,36 @@ pub(crate) fn ans_tokens_bits<'a>(
     bits
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct AnsTokenCodeRef<'a> {
-    pub(crate) context_map: &'a [u8],
-    pub(crate) symbol_info: &'a [Vec<AnsEncSymbolInfo>],
-    pub(crate) reverse_maps: &'a [u16],
-    pub(crate) hybrid_uint_configs: &'a [super::token::HybridUintConfig],
-}
-
 /// One token of a reversed ANS traversal: renormalization word and extra bits.
 #[inline(always)]
 fn count_token<const DEFAULT: bool>(
     coder: &mut AnsCoder,
     bits: &mut usize,
     token: Token,
-    code: &AnsTokenCodeRef<'_>,
+    code: &PreparedAnsCode<'_>,
 ) {
     let hist = code.context_map[token.context as usize] as usize;
-    let (symbol, nbits, _) = if DEFAULT {
-        super::token::uint_encode(token.value)
-    } else {
-        super::token::uint_encode_with_config(token.value, code.hybrid_uint_configs[hist])
-    };
-    let reverse_start = hist * ANS_TAB_SIZE as usize;
-    if coder
-        .put_symbol(
-            &code.symbol_info[hist][symbol as usize],
-            &code.reverse_maps[reverse_start..reverse_start + ANS_TAB_SIZE as usize],
-        )
-        .is_some()
-    {
+    let (symbol, nbits) =
+        if !DEFAULT && token.value < SMALL_COUNT_VALUES as u32 && !code.small_counts.is_empty() {
+            let [symbol, nbits] = code.small_counts[hist][token.value as usize].to_le_bytes();
+            (symbol as usize, nbits as usize)
+        } else {
+            let (symbol, nbits, _) = code.encode_uint::<DEFAULT>(hist, token.value);
+            (symbol as usize, nbits as usize)
+        };
+    let row = &code.rows[hist];
+    let word = coder.put_symbol(&row.symbols[symbol], row.reverse);
+    if word.is_some() {
         *bits += 16;
     }
-    *bits += nbits as usize;
+    *bits += nbits;
 }
 
 /// Exact bits of one ANS stream under `code`: its 32-bit state plus every
 /// token's extra bits and renormalization words.
 pub(crate) fn ans_tokens_bits_under<'a>(
     tokens: impl Into<TokenSlice<'a>>,
-    code: &AnsTokenCodeRef<'_>,
+    code: &PreparedAnsCode<'_>,
 ) -> usize {
     let tokens = tokens.into();
     let mut coder = AnsCoder::new();
@@ -923,17 +1014,12 @@ pub(crate) fn ans_tokens_bits_under<'a>(
 /// stream still sees exactly its own token order and state.
 pub(crate) fn ans_streams_bits_under(
     streams: &[TokenSlice<'_>],
-    code: &AnsTokenCodeRef<'_>,
+    code: &PreparedAnsCode<'_>,
 ) -> usize {
     if let [stream] = streams {
         return ans_tokens_bits_under(*stream, code);
     }
-    // Fast tiers often use the default HybridUint configuration for the
-    // whole bundle. Avoid loading and testing it on each token.
-    let default = code
-        .hybrid_uint_configs
-        .iter()
-        .all(|&c| c == super::token::HybridUintConfig::DEFAULT);
+    let default = code.all_default;
     match streams {
         [] => 0,
         &[a, b] if default => count_interleaved::<true, 2>([a, b], code),
@@ -946,7 +1032,7 @@ pub(crate) fn ans_streams_bits_under(
 
 fn count_interleaved<const DEFAULT: bool, const N: usize>(
     streams: [TokenSlice<'_>; N],
-    code: &AnsTokenCodeRef<'_>,
+    code: &PreparedAnsCode<'_>,
 ) -> usize {
     let mut coders: [AnsCoder; N] = core::array::from_fn(|_| AnsCoder::new());
     let mut bits = [32usize; N];
@@ -1003,8 +1089,8 @@ fn count_interleaved<const DEFAULT: bool, const N: usize>(
 #[cfg(test)]
 pub(crate) fn ans_tokens_bits_pair<'a>(
     tokens: impl Into<TokenSlice<'a>>,
-    first: &AnsTokenCodeRef<'_>,
-    second: &AnsTokenCodeRef<'_>,
+    first: &PreparedAnsCode<'_>,
+    second: &PreparedAnsCode<'_>,
 ) -> (usize, usize) {
     let tokens = tokens.into();
     let mut first_coder = AnsCoder::new();
@@ -1024,24 +1110,16 @@ pub(crate) fn ans_tokens_bits_pair<'a>(
             super::token::uint_encode_with_config(token.value, second_config)
         };
 
-        let first_reverse_start = first_hist * ANS_TAB_SIZE as usize;
+        let row = &first.rows[first_hist];
         if first_coder
-            .put_symbol(
-                &first.symbol_info[first_hist][symbol as usize],
-                &first.reverse_maps
-                    [first_reverse_start..first_reverse_start + ANS_TAB_SIZE as usize],
-            )
+            .put_symbol(&row.symbols[symbol as usize], row.reverse)
             .is_some()
         {
             first_bits += 16;
         }
-        let second_reverse_start = second_hist * ANS_TAB_SIZE as usize;
+        let row = &second.rows[second_hist];
         if second_coder
-            .put_symbol(
-                &second.symbol_info[second_hist][second_symbol as usize],
-                &second.reverse_maps
-                    [second_reverse_start..second_reverse_start + ANS_TAB_SIZE as usize],
-            )
+            .put_symbol(&row.symbols[second_symbol as usize], row.reverse)
             .is_some()
         {
             second_bits += 16;
@@ -1239,13 +1317,16 @@ pub(crate) fn encode_histogram<W: HistogramWriter>(
     }
 }
 
+fn flat_frequencies(freqs: &mut [u16]) {
+    let base = ANS_TAB_SIZE as usize / freqs.len();
+    let remainder = ANS_TAB_SIZE as usize % freqs.len();
+    freqs[..remainder].fill((base + 1) as u16);
+    freqs[remainder..].fill(base as u16);
+}
+
 fn flat_histogram(len: usize, storage_len: usize) -> AnsHistogram {
-    let base = ANS_TAB_SIZE as usize / len;
-    let remainder = ANS_TAB_SIZE as usize % len;
     let mut freqs = vec![0u16; storage_len];
-    for (i, freq) in freqs[..len].iter_mut().enumerate() {
-        *freq = (base + usize::from(i < remainder)) as u16;
-    }
+    flat_frequencies(&mut freqs[..len]);
     AnsHistogram {
         freqs,
         method: 0,
@@ -1527,38 +1608,29 @@ fn method_prefix_bits(method: u32) -> usize {
 /// `coarse` also prices the `COARSE_SHIFT` table, as clustering does
 /// (`fast_ans_population_cost_scratch`), at one more pass.
 pub(crate) fn fast_ans_population_cost(counts: &[u32], data_scale: usize, coarse: bool) -> f64 {
-    let mut alphabet_size = counts.len();
-    while alphabet_size > 0 && counts[alphabet_size - 1] == 0 {
-        alphabet_size -= 1;
+    let n = populated_alphabet_size(counts);
+    if n == 0 {
+        return 3.0;
     }
-
-    let mut freqs = Vec::new();
-    normalize_counts(counts, &mut freqs);
-    let (omit_pos, _) = first_maximum(&freqs[..alphabet_size]);
-    let precise = AnsHistogram {
-        freqs,
-        method: 12,
-        omit_pos: omit_pos as u8,
-        cost: 0.0,
-    };
-    let scaled_cost = |histogram: &AnsHistogram| {
-        ans_data_bits(counts, &histogram.freqs) * data_scale as f64 + ans_table_bits(histogram)
-    };
-    let mut best = scaled_cost(&precise);
-    if alphabet_size != 0 {
-        best = best.min(scaled_cost(&flat_histogram(alphabet_size, counts.len())));
-    }
-    if coarse && alphabet_size != 0 {
-        // The coarse scan's flat prices go unused here.
+    // Both distributions end at the last occupied symbol. The proxy
+    // needs only their prices, so reuse one active prefix for both.
+    let counts = &counts[..n];
+    let mut storage = [0u16; WIDE_TABLE_ENTRIES];
+    let freqs = &mut storage[..n];
+    let omit_pos = normalize_counts_first_maximum(counts, freqs);
+    let mut best = ans_data_bits(counts, freqs) * data_scale as f64
+        + histogram_header_bits(freqs, omit_pos, 12) as f64;
+    if coarse {
         static NO_PRICES: [f64; WIDE_TABLE_ENTRIES] = [0.0; WIDE_TABLE_ENTRIES];
-        let n = alphabet_size;
-        let freqs = &precise.freqs[..n];
-        if let (_, Some(c)) = coarse_scan(&counts[..n], freqs, omit_pos, &NO_PRICES[..n], |_, _| {})
-        {
+        if let (_, Some(c)) = coarse_scan(counts, freqs, omit_pos, &NO_PRICES[..n], |_, _| {}) {
             best = best.min(c.data_bits * data_scale as f64 + c.header_bits as f64);
         }
     }
-    best
+    flat_frequencies(freqs);
+    best.min(
+        ans_data_bits(counts, freqs) * data_scale as f64
+            + histogram_header_bits(freqs, 0, 0) as f64,
+    )
 }
 
 /// Select the flat, small, or count-precision representation minimizing the
@@ -1814,6 +1886,58 @@ pub(crate) fn choose_use_prefix_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn population_prices_match_full_tables() {
+        for len in [TABLE_ENTRIES, WIDE_TABLE_ENTRIES] {
+            for n in [0, 1, 2, 3, 7, 8, 9, 31, len / 2, len - 1, len] {
+                let mut counts = vec![0; len];
+                for (i, count) in counts[..n].iter_mut().enumerate() {
+                    *count = (i * 109 % 17) as u32;
+                }
+                if n > 0 {
+                    counts[n - 1] = 10_000;
+                }
+                let mut freqs = Vec::new();
+                normalize_counts(&counts, &mut freqs);
+                let omit = first_maximum(&freqs).0;
+                let precise = AnsHistogram {
+                    freqs,
+                    method: 12,
+                    omit_pos: omit as u8,
+                    cost: 0.0,
+                };
+                for scale in [1, 17] {
+                    let price = |h: &AnsHistogram| {
+                        ans_data_bits(&counts, &h.freqs) * scale as f64 + ans_table_bits(h)
+                    };
+                    let mut best = price(&precise);
+                    if n > 0 {
+                        best = best.min(price(&flat_histogram(n, len)));
+                    }
+                    assert_eq!(
+                        fast_ans_population_cost(&counts, scale, false).to_bits(),
+                        best.to_bits()
+                    );
+                    if n > 0
+                        && let (_, Some(c)) = coarse_scan(
+                            &counts[..n],
+                            &precise.freqs[..n],
+                            omit,
+                            &[0.0; WIDE_TABLE_ENTRIES],
+                            |_, _| {},
+                        )
+                    {
+                        best = best.min(c.data_bits * scale as f64 + c.header_bits as f64);
+                    }
+                    assert_eq!(
+                        fast_ans_population_cost(&counts, scale, true).to_bits(),
+                        best.to_bits()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn rounded_counts_use_the_same_precision_mask() {
@@ -2281,6 +2405,69 @@ mod tests {
     }
 
     #[test]
+    fn grouped_ans_preserves_mixed_configs_and_wide_values() {
+        use crate::entropy::token::HybridUintConfig;
+
+        let configs = [
+            HybridUintConfig::DEFAULT,
+            HybridUintConfig {
+                split_exponent: 0,
+                msb_in_token: 0,
+                lsb_in_token: 0,
+            },
+        ];
+        let context_map = [1, 0, 1];
+        let mut reverse = vec![0; 2 * ANS_TAB_SIZE as usize];
+        let mut freqs = [1; TABLE_ENTRIES];
+        freqs[0] += ANS_TAB_SIZE as u16 - TABLE_ENTRIES as u16;
+        let (left, right) = reverse.split_at_mut(ANS_TAB_SIZE as usize);
+        let first = build_symbol_info(&freqs, left);
+        freqs.swap(0, 32);
+        let symbols = [first, build_symbol_info(&freqs, right)];
+        let mut code = PreparedAnsCode::new(&context_map, &symbols, &reverse, &configs);
+        let tokens = [
+            Token::new(0, u32::MAX),
+            Token::new(1, 31),
+            Token::new(2, 7),
+            Token::new(1, 0),
+        ];
+        let streams = [4, 1, 3].map(|n| TokenSlice::from(&tokens[..n]));
+        let mut writers = streams.map(|_| BitWriter::new());
+        write_ans_group(streams, &code, writers.each_mut());
+        let mut total = 0;
+        for (stream, mut actual) in streams.into_iter().zip(writers) {
+            let mut expected = BitWriter::new();
+            write_ans_tokens(
+                stream,
+                &context_map,
+                &symbols,
+                &reverse,
+                &configs,
+                &mut expected,
+            );
+            total += expected.bits_written();
+            assert_eq!(actual.bits_written(), expected.bits_written());
+            actual.zero_pad_to_byte();
+            expected.zero_pad_to_byte();
+            assert_eq!(actual.into_bytes(), expected.into_bytes());
+        }
+        assert_eq!(ans_streams_bits_under(&streams, &code), total);
+        // Compare every cached value and the first few fallback values
+        // against the ordinary count, including mixed integer configs.
+        let values = (0..3)
+            .flat_map(|c| (0..SMALL_COUNT_VALUES as u32 + 3).map(move |v| Token::new(c, v)))
+            .collect::<Vec<_>>();
+        let wide = TokenSlice::from(values.as_slice());
+        let packed = crate::entropy::AcTokens::from(values.clone());
+        let mixed = [wide, packed.as_slice()];
+        let expected = ans_streams_bits_under(&mixed, &code);
+        code.prepare_counts(values.len() * 2);
+        assert_eq!(code.small_counts.len(), configs.len());
+        assert_eq!(ans_streams_bits_under(&mixed, &code), expected);
+        assert_eq!(ans_streams_bits_under(&streams, &code), total);
+    }
+
+    #[test]
     fn token_bit_counter_matches_writer_exactly() {
         use crate::entropy::token::{HybridUintConfig, uint_encode_with_config};
 
@@ -2325,12 +2512,7 @@ mod tests {
             ans_tokens_bits(&tokens, &context_map, &symbols, &reverse_maps, &configs),
             writer.bits_written()
         );
-        let code = AnsTokenCodeRef {
-            context_map: &context_map,
-            symbol_info: &symbols,
-            reverse_maps: &reverse_maps,
-            hybrid_uint_configs: &configs,
-        };
+        let code = PreparedAnsCode::new(&context_map, &symbols, &reverse_maps, &configs);
         assert_eq!(
             ans_tokens_bits_pair(&tokens, &code, &code),
             (writer.bits_written(), writer.bits_written())
@@ -2380,42 +2562,36 @@ mod tests {
             }
         }
         // The paired writer emits each stream exactly as the single writer.
-        let write_code = AnsWriteCode {
-            context_map: &context_map,
-            symbol_info: &symbols,
-            reverse_maps: &reverse_maps,
-            hybrid_uint_configs: &configs,
+        let finish = |mut w: BitWriter| {
+            let bits = w.bits_written();
+            w.zero_pad_to_byte();
+            (bits, w.into_bytes())
+        };
+        let single = |s: TokenSlice<'_>| {
+            let mut w = BitWriter::new();
+            write_ans_tokens(s, &context_map, &symbols, &reverse_maps, &configs, &mut w);
+            finish(w)
         };
         for (first, second) in [(5000usize, 4999usize), (17, 3001), (0, 9), (1234, 1234)] {
-            let single = |n: usize| {
-                let mut w = BitWriter::new();
-                write_ans_tokens(
-                    &tokens[..n],
-                    &context_map,
-                    &symbols,
-                    &reverse_maps,
-                    &configs,
-                    &mut w,
-                );
-                let bits = w.bits_written();
-                w.zero_pad_to_byte();
-                (bits, w.into_bytes())
-            };
-            let (mut a, mut b) = (BitWriter::new(), BitWriter::new());
-            write_ans_tokens_pair(
-                [
-                    TokenSlice::from(&tokens[..first]),
-                    TokenSlice::from(&tokens[..second]),
-                ],
-                &write_code,
-                [&mut a, &mut b],
-            );
-            let finish = |mut w: BitWriter| {
-                let bits = w.bits_written();
-                w.zero_pad_to_byte();
-                (bits, w.into_bytes())
-            };
-            assert_eq!((finish(a), finish(b)), (single(first), single(second)));
+            let pair = [first, second].map(|n| TokenSlice::from(&tokens[..n]));
+            let mut writers = pair.map(|_| BitWriter::new());
+            write_ans_group(pair, &code, writers.each_mut());
+            assert_eq!(writers.map(finish), pair.map(single));
+        }
+        for short in [0, 1, 1234, all.len()] {
+            for third in [all.slice(1..all.len()), slices[0]] {
+                let mut group = [all, all.slice(0..short), third];
+                for _ in 0..3 {
+                    let mut writers = group.map(|_| BitWriter::new());
+                    write_ans_group(group, &code, writers.each_mut());
+                    assert_eq!(writers.map(finish), group.map(single));
+                    let pair = [group[0], group[1]];
+                    let mut writers = pair.map(|_| BitWriter::new());
+                    write_ans_group(pair, &code, writers.each_mut());
+                    assert_eq!(writers.map(finish), pair.map(single));
+                    group.rotate_left(1);
+                }
+            }
         }
 
         let merged_counts: [u32; TABLE_ENTRIES] =
@@ -2428,12 +2604,12 @@ mod tests {
         )];
         let merged_context_map = [0u8, 0u8];
         let merged_configs = [HybridUintConfig::DEFAULT];
-        let merged_code = AnsTokenCodeRef {
-            context_map: &merged_context_map,
-            symbol_info: &merged_symbols,
-            reverse_maps: &merged_reverse_map,
-            hybrid_uint_configs: &merged_configs,
-        };
+        let merged_code = PreparedAnsCode::new(
+            &merged_context_map,
+            &merged_symbols,
+            &merged_reverse_map,
+            &merged_configs,
+        );
         let mut merged_writer = BitWriter::new();
         write_ans_tokens(
             &tokens,

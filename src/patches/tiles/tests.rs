@@ -116,6 +116,20 @@ fn cached_solid_hashes_preserve_float_bits_and_detect_nonuniform_tiles() {
 }
 
 #[test]
+fn patch_candidates_keep_signed_zeros_and_saturated_buckets() {
+    let tile = 8;
+    for nx in [MIN_PATCH_OCCURRENCES, 257] {
+        let mut img = Image3F::new(nx * tile, tile);
+        for x in 0..nx {
+            // Float equality treats both signs as equal. The full hash
+            // still decides which tiles enter the same final bucket.
+            img.plane_row_mut(1, 0)[x * tile] = if x % 2 == 0 { -0.0 } else { 0.0 };
+        }
+        assert!(patch_candidates(&img, tile, nx, 1).iter().all(|&keep| keep));
+    }
+}
+
+#[test]
 fn exact_patch_plan_and_residual_preserve_order_and_borders() {
     let mut scratch = CoderScratch::default();
     let serial_pool = ThreadPool::new(1);

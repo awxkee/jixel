@@ -43,6 +43,9 @@ use crate::entropy::{
 use crate::thread_pool::ThreadPool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod counts;
+use counts::ContextCounts;
+
 // Retain a worker's high-water capacity without geometric over-allocation
 // when a later tree needs more contexts.
 fn grow_entropy_scratch<T: Clone>(values: &mut Vec<T>, len: usize, value: T) {
@@ -290,7 +293,7 @@ where
         nb_chans,
         min_symbol,
         refined,
-        ans_cluster,
+        ClusterModel::generic(ans_cluster),
         true,
         None,
         scratch,
@@ -697,6 +700,85 @@ fn map_streams_indexed<R: Send, T: LzTokenSource>(
         .collect()
 }
 
+// The generic and exhaustive paths retain their ordered samples.
+fn ordered_samples<T: LzTokenSource>(
+    streams: &[&[T]],
+    pool: Option<&ThreadPool>,
+    context_map_ref: &[u8],
+    num_clusters: usize,
+) -> (crate::entropy::LzSamples, Vec<u32>) {
+    let distance_cluster = context_map_ref[context_map_ref.len() - 1] as usize;
+    let mut offsets = map_streams(streams, pool, |toks| {
+        let mut c = vec![0usize; num_clusters];
+        for tok in lz_tokens(toks) {
+            let cluster = if tok.is_lz77() {
+                distance_cluster
+            } else {
+                context_map_ref[tok.context as usize] as usize
+            };
+            c[cluster] += 1;
+        }
+        c
+    });
+    // Counts provide both stream-local ordinals and cluster totals; no
+    // separate full-token pass is needed to select the sampling strides.
+    let mut running = vec![0usize; num_clusters];
+    for counts in &mut offsets {
+        for (total, count) in running.iter_mut().zip(counts) {
+            let offset = *total;
+            *total += *count;
+            *count = offset;
+        }
+    }
+    let strides = crate::entropy::HybridUintSamples::strides_for(&running);
+    let offsets = &offsets;
+    let strides_ref = &strides;
+    let per_stream_values: Vec<(Vec<Vec<u32>>, Vec<u32>)> =
+        map_streams_indexed(streams, pool, |s, toks| {
+            let mut remaining: Vec<_> = offsets[s]
+                .iter()
+                .zip(strides_ref)
+                .map(|(&offset, &stride)| {
+                    let phase = offset % stride;
+                    if phase == 0 { 0 } else { stride - phase }
+                })
+                .collect();
+            let mut local: Vec<Vec<u32>> = vec![Vec::new(); num_clusters];
+            let mut maxima = vec![0u32; num_clusters];
+            for tok in lz_tokens(toks) {
+                let (cluster, value) = if tok.is_lz77() {
+                    (distance_cluster, tok.distance)
+                } else {
+                    (context_map_ref[tok.context as usize] as usize, tok.value)
+                };
+                maxima[cluster] = maxima[cluster].max(value);
+                if remaining[cluster] == 0 {
+                    local[cluster].push(value);
+                    remaining[cluster] = strides_ref[cluster] - 1;
+                } else {
+                    remaining[cluster] -= 1;
+                }
+            }
+            (local, maxima)
+        });
+    let mut values: Vec<Vec<u32>> = vec![Vec::new(); num_clusters];
+    let mut maxima = vec![0u32; num_clusters];
+    for (local, local_maxima) in per_stream_values {
+        for (dst, src) in values.iter_mut().zip(local) {
+            dst.extend(src);
+        }
+        for (dst, src) in maxima.iter_mut().zip(local_maxima) {
+            *dst = (*dst).max(src);
+        }
+    }
+    (
+        crate::entropy::LzSamples::Tokens(crate::entropy::HybridUintSamples::from_parts(
+            values, strides,
+        )),
+        maxima,
+    )
+}
+
 fn merge_histograms(into: &mut [Histogram], from: &[Histogram]) {
     for (a, b) in into.iter_mut().zip(from) {
         for (x, y) in a.counts.iter_mut().zip(&b.counts) {
@@ -737,7 +819,7 @@ where
         nb_chans,
         min_symbol,
         refined,
-        ans_cluster,
+        ClusterModel::generic(ans_cluster),
         false,
         pool,
         scratch,
@@ -807,9 +889,47 @@ pub(in crate::lossless) fn build_lz_pixel_code_tails_with<
         nb_chans,
         min_symbol,
         refined,
-        ans_cluster,
+        ClusterModel::generic(ans_cluster),
         ans,
         pool,
+        scratch,
+        huffman_pool,
+    )
+}
+
+/// The single-section and shared global trees use the same entropy policy.
+/// Keep the generic search for quantized planes, layer frames and other speeds.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::lossless) fn build_learned_pixel_code<'scratch, T: LzTokenSource>(
+    settings: crate::lossless::LosslessSettings,
+    streams: &[&[T]],
+    tails: &[ConstantTail],
+    nb_chans: usize,
+    min_symbol: u32,
+    pool: &ThreadPool,
+    scratch: &'scratch mut LzEntropyScratch,
+    huffman_pool: &mut Vec<crate::entropy::HuffmanNode>,
+) -> EntropyCode<'scratch> {
+    use crate::Speed::{Medium, MediumSlow, Slow};
+    debug_assert_eq!(streams.len(), tails.len());
+    let model = if matches!(settings.speed, Medium | MediumSlow | Slow)
+        && !settings.lossy_layer
+        && !settings.near_lossless
+    {
+        ClusterModel::Residual
+    } else {
+        ClusterModel::Ans
+    };
+    build_lz_pixel_code_slices(
+        settings.speed.effort().lz_exhaustive_entropy(),
+        streams,
+        tails,
+        nb_chans,
+        min_symbol,
+        true,
+        model,
+        false,
+        Some(pool),
         scratch,
         huffman_pool,
     )
@@ -951,9 +1071,20 @@ impl FastPrefix {
         scratch: &'scratch mut LzEntropyScratch,
         huffman_pool: &mut Vec<crate::entropy::HuffmanNode>,
     ) -> EntropyCode<'scratch> {
-        let context_map = &mut scratch.context_map[..self.histograms.len()];
+        Self::ans_from_counts(&mut self.histograms, self.min_symbol, scratch, huffman_pool)
+    }
+
+    /// Fixed HybridUint counts. Literal-only callers omit the distance
+    /// histogram and pass zero for the first LZ symbol.
+    pub(in crate::lossless) fn ans_from_counts<'scratch>(
+        histograms: &mut [Histogram],
+        min_symbol: u32,
+        scratch: &'scratch mut LzEntropyScratch,
+        huffman_pool: &mut Vec<crate::entropy::HuffmanNode>,
+    ) -> EntropyCode<'scratch> {
+        let context_map = &mut scratch.context_map[..histograms.len()];
         let num_clusters = crate::entropy::cluster_histograms_ans(
-            &mut self.histograms,
+            histograms,
             context_map,
             None,
             false,
@@ -963,7 +1094,7 @@ impl FastPrefix {
         let configs = &mut scratch.configs[..num_clusters];
         configs.fill(HybridUintConfig::DEFAULT);
         finish_lz_entropy(
-            &self.histograms[..num_clusters],
+            &histograms[..num_clusters],
             None,
             &mut scratch.prefix_codes,
             context_map,
@@ -971,7 +1102,7 @@ impl FastPrefix {
             &mut scratch.ans,
             huffman_pool,
             true,
-            self.min_symbol,
+            min_symbol,
         )
     }
 
@@ -1114,6 +1245,55 @@ const SEED_CLUSTER_BITS: f64 = 30.0;
 /// least this share of the stream.
 const REASSIGN_MIN_GAIN: f64 = 0.0005;
 
+const SYMBOL_HEADER_BITS: f64 = 6.0;
+
+/// Each context already has a sparse symbol row for every integer
+/// configuration used in this image. Rank the alternatives by entropy plus
+/// the relocation search's support charge, then pay for ANS normalization
+/// only on the incumbent and the best alternative. The context map, length
+/// extra bits and total population stay fixed during this comparison.
+fn refit_family(
+    configs: &[HybridUintConfig],
+    current: usize,
+    wide: bool,
+    phi: impl Fn(u64) -> f64,
+    project: impl Fn(usize, &mut [u32; WIDE_TABLE_ENTRIES]) -> Option<u64>,
+) -> Option<(usize, [u32; WIDE_TABLE_ENTRIES])> {
+    let width = if wide {
+        WIDE_TABLE_ENTRIES
+    } else {
+        ALPHABET_SIZE
+    };
+    let mut best = f64::INFINITY;
+    let mut candidate = None;
+    for i in 0..configs.len() {
+        if i == current {
+            continue;
+        }
+        let mut row = [0; WIDE_TABLE_ENTRIES];
+        let Some(raw) = project(i, &mut row) else {
+            continue;
+        };
+        // phi(total) is the same for all configurations.
+        let mut score = raw as f64;
+        for &n in &row[..width] {
+            if n != 0 {
+                score += SYMBOL_HEADER_BITS - phi(u64::from(n));
+            }
+        }
+        if score < best {
+            candidate = Some((i, row, raw));
+            best = score;
+        }
+    }
+    let (i, row, raw) = candidate?;
+    let mut old = [0; WIDE_TABLE_ENTRIES];
+    let old_raw = project(current, &mut old)?;
+    let price = crate::entropy::fitted_ans_cost;
+    (price(&row[..width], raw, configs[i]) < price(&old[..width], old_raw, configs[current]))
+        .then_some((i, row))
+}
+
 /// The clusters were formed on default-configuration tokens, before each got
 /// its own integer configuration. Move every context to the cluster that
 /// codes it smallest under those configurations (entropy of the symbols plus
@@ -1125,20 +1305,19 @@ const REASSIGN_MIN_GAIN: f64 = 0.0005;
 /// `None` when the map is left unchanged. The result does not depend on the
 /// thread count.
 #[allow(clippy::too_many_arguments)]
-fn reassign_contexts<T: LzTokenSource>(
-    streams: &[&[T]],
+fn reassign_contexts(
+    population: &ContextCounts,
     context_map: &mut [u8],
     configs: &mut [HybridUintConfig],
     used: usize,
     lz_min_symbol: u32,
     wide: bool,
     rounds: usize,
+    joint: bool,
     frozen_contexts: &[u32],
     pool: Option<&ThreadPool>,
 ) -> Option<usize> {
-    use std::collections::HashMap;
-    const DENSE: usize = 256;
-    const LENGTHS: usize = 48;
+    let literals = &population.values;
     let num_contexts = context_map.len();
     let num_clusters = configs.len();
     let mut active = used;
@@ -1148,66 +1327,69 @@ fn reassign_contexts<T: LzTokenSource>(
     for &context in frozen_contexts {
         frozen[context_map[context as usize] as usize] = true;
     }
-    type Gathered = (Vec<u32>, Vec<u32>, HashMap<u64, u32>);
-    let (dense, lengths, sparse): Gathered = parallel_streams(
-        streams,
-        pool,
-        || {
-            (
-                vec![0u32; num_contexts * DENSE],
-                vec![0u32; num_contexts * LENGTHS],
-                HashMap::new(),
-            )
-        },
-        |(dense, lengths, sparse), toks| {
-            for tok in lz_tokens(toks) {
-                let context = tok.context as usize;
-                if tok.is_lz77() {
-                    lengths[context * LENGTHS + lz77_length_encode(tok.value).0 as usize] += 1;
-                } else if (tok.value as usize) < DENSE {
-                    dense[context * DENSE + tok.value as usize] += 1;
-                } else {
-                    *sparse
-                        .entry((context as u64) << 32 | u64::from(tok.value))
-                        .or_insert(0) += 1;
-                }
-            }
-        },
-        |(dense, lengths, sparse), (d, l, s)| {
-            for (a, b) in dense.iter_mut().zip(&d) {
-                *a += b;
-            }
-            for (a, b) in lengths.iter_mut().zip(&l) {
-                *a += b;
-            }
-            for (key, count) in s {
-                *sparse.entry(key).or_insert(0) += count;
-            }
-        },
-    );
-    // Per context: its distinct literal values with their counts.
-    let mut literals: Vec<Vec<(u32, u32)>> = (0..num_contexts)
-        .map(|context| {
-            dense[context * DENSE..][..DENSE]
-                .iter()
-                .enumerate()
-                .filter(|&(_, &count)| count != 0)
-                .map(|(value, &count)| (value as u32, count))
-                .collect()
-        })
-        .collect();
-    drop(dense);
-    if !sparse.is_empty() {
-        for (key, count) in sparse {
-            literals[(key >> 32) as usize].push((key as u32, count));
+    // For a context of size n and destination of size m, the join cost is
+    // the context's standalone bits, new symbol headers and a mixing cost
+    // n D(P || M) + m D(Q || M), where M is the merged distribution.
+    // P and Q are the normalized symbol histograms. Grouping symbols by
+    // their low bits can only reduce the divergences.
+    // D(P || M) >= log2(e) * ||sqrt(P) - sqrt(M)||². Minimizing the two
+    // squared distances over a common vector gives the lower bound
+    // log2(e) * ||sqrt(P) - sqrt(Q)||² / (1/n + 1/m).
+    // Keep the full symbol set for the exact header charge.
+    const BINS: usize = 32;
+    const SCALE: f64 = 32768.0;
+    #[derive(Clone, Copy, Default)]
+    struct Shape {
+        support: [u64; WIDE_TABLE_ENTRIES.div_ceil(64)],
+        root: [u16; BINS],
+        inv: f64,
+    }
+    #[derive(Default)]
+    struct ShapeCounts {
+        support: [u64; WIDE_TABLE_ENTRIES.div_ceil(64)],
+        bins: [f64; BINS],
+    }
+    impl ShapeCounts {
+        #[inline]
+        fn add(&mut self, symbol: usize, count: u32) {
+            self.support[symbol >> 6] |= 1 << (symbol & 63);
+            let bin = symbol % BINS;
+            self.bins[bin] += count as f64;
         }
-        for values in &mut literals {
-            let dense_end = values.partition_point(|&(value, _)| value < DENSE as u32);
-            values[dense_end..].sort_unstable();
+        #[inline]
+        fn normalize(self, total: u64) -> Shape {
+            let inv = 1.0 / total.max(1) as f64;
+            // Round up. A larger dot product can only weaken the bound.
+            Shape {
+                support: self.support,
+                root: self.bins.map(|n| 1 + ((n * inv).sqrt() * SCALE) as u16),
+                inv,
+            }
         }
     }
-
+    impl Shape {
+        #[inline]
+        fn missing(&self, other: &Self) -> u32 {
+            (0..self.support.len())
+                .map(|i| (self.support[i] & !other.support[i]).count_ones())
+                .sum()
+        }
+        #[inline]
+        fn gap(&self, other: &Self) -> f64 {
+            // Each rounded vector has norm at most SCALE + sqrt(BINS),
+            // so even the largest dot product fits in u32.
+            let dot: u32 = self
+                .root
+                .iter()
+                .zip(&other.root)
+                .map(|(&a, &b)| u32::from(a) * u32::from(b))
+                .sum();
+            2.0 * (1.0 - f64::from(dot) / (SCALE * SCALE)) * std::f64::consts::LOG2_E
+        }
+    }
     struct Coded {
+        shape: Shape,
+        floor: f64,
         symbols: Vec<(u16, u32)>,
         raw: u64,
         total: u32,
@@ -1232,12 +1414,15 @@ fn reassign_contexts<T: LzTokenSource>(
         None => c as f64 * (c as f64).log2(),
     };
     // A symbol entering or leaving a histogram moves its header.
-    const SYMBOL_HEADER_BITS: f64 = 6.0;
     let original_map = context_map.to_vec();
     let original_configs = configs.to_vec();
     const CHUNK: usize = 32;
     let chunks = num_contexts.div_ceil(CHUNK);
-    let mut proposals = vec![[0u8; CHUNK]; chunks];
+    // A proposal also remembers the winning cost of the previous pass.
+    // No matrix of all context/cluster pairs is needed.
+    let mut proposals = vec![[(0u8, 0.0f64); CHUNK]; chunks];
+    let mut dirty = vec![true; num_clusters];
+    let mut changed = Vec::with_capacity(num_clusters);
     let mut targets = Vec::with_capacity(num_clusters);
     let mut best_seeds = Vec::new();
     let mut seeds = Vec::new();
@@ -1271,32 +1456,29 @@ fn reassign_contexts<T: LzTokenSource>(
                 .iter()
                 .map(|&config| {
                     let mut counts = [0u32; WIDE_TABLE_ENTRIES];
-                    let (mut raw, mut total, mut valid) = (0u64, 0u32, true);
-                    for (length, &count) in
-                        lengths[context * LENGTHS..][..LENGTHS].iter().enumerate()
-                    {
-                        if count != 0 {
-                            counts[lz_min_symbol as usize + length] += count;
-                            total += count;
+                    let (raw, total, valid) =
+                        population.project(context, config, lz_min_symbol, &mut counts);
+                    let mut shape = ShapeCounts::default();
+                    let mut floor = phi(u64::from(total)) + raw as f64;
+                    // Only literals below the LZ boundary and the context's
+                    // populated lengths can occur. Distances are frozen.
+                    let lengths = &population.lengths[context];
+                    let end =
+                        lz_min_symbol as usize + lengths.last().map_or(0, |&(s, _)| s as usize + 1);
+                    let capacity = (literals[context].len() + lengths.len()).min(end);
+                    let mut symbols = Vec::with_capacity(capacity);
+                    for (s, &c) in counts[..end].iter().enumerate() {
+                        if c != 0 {
+                            shape.add(s, c);
+                            floor -= phi(u64::from(c));
+                            symbols.push((s as u16, c));
                         }
                     }
-                    for &(value, count) in &literals[context] {
-                        total += count;
-                        let (symbol, bits, _) = uint_encode_with_config(value, config);
-                        if symbol < lz_min_symbol {
-                            counts[symbol as usize] += count;
-                            raw += u64::from(bits) * u64::from(count);
-                        } else {
-                            valid = false;
-                        }
-                    }
+                    let shape = shape.normalize(u64::from(total));
                     Coded {
-                        symbols: counts
-                            .iter()
-                            .enumerate()
-                            .filter(|&(_, &c)| c != 0)
-                            .map(|(s, &c)| (s as u16, c))
-                            .collect(),
+                        shape,
+                        floor,
+                        symbols,
                         raw,
                         total,
                         valid,
@@ -1366,33 +1548,119 @@ fn reassign_contexts<T: LzTokenSource>(
             }
             join
         };
+        let mut shapes = vec![Shape::default(); num_clusters];
+        // A new set of fitted configurations invalidates every proposal.
+        dirty.fill(true);
         let mut round_moved = false;
         let mut seed_costs = Vec::new();
+        // Unlike the proposal cache, the refit tracks membership changes
+        // across several passes. Frozen clusters never enter this set.
+        let mut touched = vec![false; num_clusters];
+        let refresh = |map: &[u8],
+                       touched: &mut [bool],
+                       dirty: &mut [bool],
+                       config_id: &mut [usize],
+                       configs: &mut [HybridUintConfig],
+                       counts: &mut [[u32; WIDE_TABLE_ENTRIES]]| {
+            if !joint || distinct.len() < 2 || !touched.contains(&true) {
+                return;
+            }
+            let mut members = vec![Vec::new(); num_clusters];
+            for (i, &id) in map.iter().enumerate() {
+                if touched[id as usize] {
+                    members[id as usize].push(i);
+                }
+            }
+            let fit = |j: usize| {
+                let group = &members[j];
+                if group.is_empty() {
+                    return None;
+                }
+                refit_family(&distinct, config_id[j], wide, phi, |k, row| {
+                    let mut raw = 0;
+                    for &i in group {
+                        let h = &coded[i][k];
+                        if !h.valid {
+                            return None;
+                        }
+                        raw += h.raw;
+                        for &(symbol, n) in &h.symbols {
+                            row[symbol as usize] += n;
+                        }
+                    }
+                    Some(raw)
+                })
+            };
+            let updates: Vec<_> = match pool {
+                Some(p) if p.num_threads() > 1 => p.map(num_clusters, fit),
+                _ => (0..num_clusters).map(fit).collect(),
+            };
+            for (j, update) in updates.into_iter().enumerate() {
+                if let Some((k, row)) = update {
+                    config_id[j] = k;
+                    configs[j] = distinct[k];
+                    counts[j] = row;
+                    // Recompute incoming and outgoing costs on the next pass.
+                    dirty[j] = true;
+                }
+            }
+            touched.fill(false);
+        };
         loop {
             for _ in 0..REASSIGN_PASSES {
                 // Every context's best move against this pass's starting state,
                 // then applied in order, each rechecked against the live one.
                 targets.clear();
                 targets.extend((0..active).filter(|&to| !frozen[to] && totals[to] != 0));
+                changed.clear();
+                changed.extend(targets.iter().copied().filter(|&to| dirty[to]));
+                // Unchanged destinations also retain their normalized histograms.
+                for &to in &changed {
+                    let mut shape = ShapeCounts::default();
+                    for (s, &c) in counts[to].iter().enumerate() {
+                        if c != 0 {
+                            shape.add(s, c);
+                        }
+                    }
+                    shapes[to] = shape.normalize(totals[to]);
+                }
                 let map_ref: &[u8] = context_map;
-                let propose = |chunk: usize, destinations: &mut [u8; CHUNK]| {
+                let propose = |chunk: usize, destinations: &mut [(u8, f64); CHUNK]| {
                     let start = chunk * CHUNK;
                     let contexts = &map_ref[start..(start + CHUNK).min(num_contexts)];
-                    for (offset, (&from, destination)) in
+                    for (offset, (&from, (destination, cost))) in
                         contexts.iter().zip(destinations).enumerate()
                     {
-                        *destination = from;
                         let from = from as usize;
                         if frozen[from] {
+                            *destination = from as u8;
                             continue;
                         }
                         let codes = &coded[start + offset];
                         let own = &codes[config_id[from]];
                         if own.total == 0 {
+                            *destination = from as u8;
                             continue;
                         }
-                        let mut best = leave_bits(own, &counts[from], totals[from]);
-                        for &to in &targets {
+                        // If the winning cluster did not change, no other
+                        // unchanged cluster can beat it. A move dirties both
+                        // endpoints, including the former source which is
+                        // now eligible as a destination.
+                        let search = if dirty[*destination as usize] {
+                            *destination = from as u8;
+                            *cost = leave_bits(own, &counts[from], totals[from]);
+                            &targets
+                        } else {
+                            if dirty[from] {
+                                let leave = leave_bits(own, &counts[from], totals[from]);
+                                if leave <= *cost {
+                                    *destination = from as u8;
+                                    *cost = leave;
+                                }
+                            }
+                            &changed
+                        };
+                        for &to in search {
                             if to == from {
                                 continue;
                             }
@@ -1400,9 +1668,27 @@ fn reassign_contexts<T: LzTokenSource>(
                             if !other.valid {
                                 continue;
                             }
+                            let target = &shapes[to];
+                            let floor = other.floor
+                                + SYMBOL_HEADER_BITS * f64::from(other.shape.missing(target));
+                            // Compare after scaling by 1/n + 1/m to avoid division.
+                            // Leave close calls to join_bits, including numerical
+                            // ties from subtracting large c*log2(c) values.
+                            let guard = 1e-8 * (totals[to] + u64::from(other.total)) as f64 + 1e-6;
+                            let slack = (*cost - floor) + guard;
+                            if other.shape.gap(target) > slack * (target.inv + other.shape.inv) {
+                                debug_assert!(join_bits(other, &counts[to], totals[to]) > *cost);
+                                continue;
+                            }
                             let join = join_bits(other, &counts[to], totals[to]);
-                            if join < best {
-                                best = join;
+                            // The full search prefers staying, then the lowest
+                            // cluster id when two destinations tie.
+                            if join < *cost
+                                || (join == *cost
+                                    && from != *destination as usize
+                                    && to < *destination as usize)
+                            {
+                                *cost = join;
                                 *destination = to as u8;
                             }
                         }
@@ -1416,8 +1702,9 @@ fn reassign_contexts<T: LzTokenSource>(
                         }
                     }
                 }
+                dirty.fill(false);
                 let mut pass_moved = false;
-                for (context, (&to, entry)) in proposals
+                for (context, (&(to, _), entry)) in proposals
                     .as_flattened()
                     .iter()
                     .zip(&mut *context_map)
@@ -1444,6 +1731,10 @@ fn reassign_contexts<T: LzTokenSource>(
                     }
                     totals[to] += u64::from(other.total);
                     *entry = to as u8;
+                    touched[from] = true;
+                    touched[to] = true;
+                    dirty[from] = true;
+                    dirty[to] = true;
                     pass_moved = true;
                 }
                 if !pass_moved {
@@ -1521,10 +1812,33 @@ fn reassign_contexts<T: LzTokenSource>(
                 }
                 totals[to] += u64::from(alone.total);
                 context_map[context] = to as u8;
+                touched[from] = true;
+                touched[to] = true;
+                dirty[from] = true;
+                dirty[to] = true;
                 gain_sum += benefit;
             }
             round_moved = true;
+            // Let the first new tables compete under their fitted configs.
+            if seedings == REASSIGN_SEEDINGS - 1 {
+                refresh(
+                    context_map,
+                    &mut touched,
+                    &mut dirty,
+                    &mut config_id,
+                    configs,
+                    &mut counts,
+                );
+            }
         }
+        refresh(
+            context_map,
+            &mut touched,
+            &mut dirty,
+            &mut config_id,
+            configs,
+            &mut counts,
+        );
         moved |= round_moved;
         if !round_moved || round + 1 == rounds {
             break;
@@ -1681,6 +1995,21 @@ fn rebuild_lz_histograms<T: LzTokenSource>(
     }
 }
 
+// Only learned lossless trees opt into the residual classifier. Other ANS
+// clients, including lossy modular, keep their original clustering model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClusterModel {
+    Prefix,
+    Ans,
+    Residual,
+}
+
+impl ClusterModel {
+    fn generic(ans: bool) -> Self {
+        if ans { Self::Ans } else { Self::Prefix }
+    }
+}
+
 // Share entropy setup across iterator adapters while retaining specialized
 // token passes for each token representation.
 #[allow(clippy::too_many_arguments)]
@@ -1691,7 +2020,7 @@ fn build_lz_pixel_code_slices<'scratch, T: LzTokenSource>(
     nb_chans: usize,
     min_symbol: u32,
     refined: bool,
-    ans_cluster: bool,
+    model: ClusterModel,
     ans: bool,
     pool: Option<&ThreadPool>,
     scratch: &'scratch mut LzEntropyScratch,
@@ -1712,8 +2041,12 @@ fn build_lz_pixel_code_slices<'scratch, T: LzTokenSource>(
     } = scratch;
     grow_entropy_scratch(histograms, num_contexts, Histogram::new());
     let histograms = &mut histograms[..num_contexts];
-    histograms.fill(Histogram::new());
-    {
+    // Learned lossless trees need raw counts for reassignment anyway.
+    // Count once before clustering and project the same data after it.
+    let reuse = (model == ClusterModel::Residual && refined && !thorough)
+        .then(|| ContextCounts::gather::<true, _>(streams, num_contexts, pool))
+        .filter(|raw| raw.initial(histograms, min_symbol));
+    if reuse.is_none() {
         let summed = parallel_streams(
             streams,
             pool,
@@ -1742,13 +2075,23 @@ fn build_lz_pixel_code_slices<'scratch, T: LzTokenSource>(
         .collect();
 
     // The clusterer leaves the pinned contexts' clusters free.
-    let cluster_limit = if ans_cluster {
+    let cluster_limit = if model != ClusterModel::Prefix {
         crate::entropy::ANS_CLUSTERS_LIMIT
     } else {
         crate::entropy::CLUSTERS_LIMIT
     };
     let max_clusters = cluster_limit - pinned.len();
-    let mut num_clusters = if ans_cluster {
+    let mut joint = false;
+    let mut num_clusters = if model == ClusterModel::Residual
+        && let Some(count) = crate::entropy::cluster_residuals(
+            histograms,
+            &mut context_map[..num_contexts],
+            max_clusters,
+            min_symbol as usize,
+        ) {
+        joint = reuse.is_some();
+        count
+    } else if model != ClusterModel::Prefix {
         crate::entropy::cluster_histograms_ans(
             histograms,
             &mut context_map[..num_contexts],
@@ -1788,90 +2131,14 @@ fn build_lz_pixel_code_slices<'scratch, T: LzTokenSource>(
     let mut wide_counts: Option<Vec<[u32; WIDE_TABLE_ENTRIES]>> = None;
 
     if refined {
-        let distance_cluster = context_map[distance_context as usize] as usize;
         let context_map_ref: &[u8] = &context_map[..num_contexts];
         {
-            let mut offsets = map_streams(streams, pool, |toks| {
-                let mut c = vec![0usize; num_clusters];
-                for tok in lz_tokens(toks) {
-                    let cluster = if tok.is_lz77() {
-                        distance_cluster
-                    } else {
-                        context_map_ref[tok.context as usize] as usize
-                    };
-                    c[cluster] += 1;
-                }
-                c
-            });
-            // Counts provide both stream-local ordinals and cluster totals; no
-            // separate full-token pass is needed to select the sampling strides.
-            let mut running = vec![0usize; num_clusters];
-            for counts in &mut offsets {
-                for (total, count) in running.iter_mut().zip(counts) {
-                    let offset = *total;
-                    *total += *count;
-                    *count = offset;
-                }
-            }
-            let strides = crate::entropy::HybridUintSamples::strides_for(&running);
-            let offsets = &offsets;
-            let strides_ref = &strides;
-            let per_stream_values: Vec<(Vec<Vec<u32>>, Vec<u32>)> =
-                map_streams_indexed(streams, pool, |s, toks| {
-                    let mut remaining: Vec<_> = offsets[s]
-                        .iter()
-                        .zip(strides_ref)
-                        .map(|(&offset, &stride)| {
-                            let phase = offset % stride;
-                            if phase == 0 { 0 } else { stride - phase }
-                        })
-                        .collect();
-                    let mut local: Vec<Vec<u32>> = vec![Vec::new(); num_clusters];
-                    let mut maxima = vec![0u32; num_clusters];
-                    for tok in lz_tokens(toks) {
-                        let (cluster, value) = if tok.is_lz77() {
-                            (distance_cluster, tok.distance)
-                        } else {
-                            (context_map_ref[tok.context as usize] as usize, tok.value)
-                        };
-                        maxima[cluster] = maxima[cluster].max(value);
-                        if remaining[cluster] == 0 {
-                            local[cluster].push(value);
-                            remaining[cluster] = strides_ref[cluster] - 1;
-                        } else {
-                            remaining[cluster] -= 1;
-                        }
-                    }
-                    (local, maxima)
-                });
-            let mut values: Vec<Vec<u32>> = vec![Vec::new(); num_clusters];
-            let mut maxima = vec![0u32; num_clusters];
-            for (local, local_maxima) in per_stream_values {
-                for (dst, src) in values.iter_mut().zip(local) {
-                    dst.extend(src);
-                }
-                for (dst, src) in maxima.iter_mut().zip(local_maxima) {
-                    *dst = (*dst).max(src);
-                }
-            }
-            let samples = crate::entropy::HybridUintSamples::from_parts(values, strides);
-            configs[..num_clusters].copy_from_slice(&if thorough {
-                match pool {
-                    Some(pool) => samples.select_exhaustive_with_pool(
-                        min_symbol,
-                        pool,
-                        &mut CoderScratch::lossless(),
-                    ),
-                    None => samples.select_exhaustive(min_symbol),
-                }
+            let (samples, maxima) = if let Some(raw) = &reuse {
+                raw.samples(streams, context_map_ref, num_clusters, joint, pool)
             } else {
-                match pool {
-                    Some(pool) => {
-                        samples.select_with_pool(pool, &mut CoderScratch::lossless(), 0.995)
-                    }
-                    None => samples.select(),
-                }
-            });
+                ordered_samples(streams, pool, context_map_ref, num_clusters)
+            };
+            configs[..num_clusters].copy_from_slice(&samples.select(thorough, min_symbol, pool));
             // Any configuration whose literals stay below the first LZ77
             // symbol, beyond the fixed list searched above; then the same
             // with that symbol raised, kept when it codes smaller.
@@ -1909,16 +2176,24 @@ fn build_lz_pixel_code_slices<'scratch, T: LzTokenSource>(
             configs[..num_clusters].copy_from_slice(&best);
         }
         let mut regrouped = false;
-        if use_ans {
+        {
             let frozen: Vec<u32> = tail_counts.iter().map(|&(context, _)| context).collect();
+            let temporary;
+            let raw = if let Some(raw) = &reuse {
+                raw
+            } else {
+                temporary = ContextCounts::gather::<false, _>(streams, num_contexts, pool);
+                &temporary
+            };
             if let Some(count) = reassign_contexts(
-                streams,
+                raw,
                 &mut context_map[..num_contexts],
                 &mut configs[..histograms.len().min(crate::entropy::ANS_CLUSTERS_LIMIT)],
                 num_clusters,
                 lz_min_symbol,
                 wide_counts.is_some(),
                 if thorough { 2 } else { 1 },
+                joint,
                 &frozen,
                 pool,
             ) {
@@ -1928,7 +2203,16 @@ fn build_lz_pixel_code_slices<'scratch, T: LzTokenSource>(
         }
         let context_map_ref: &[u8] = &context_map[..num_contexts];
         let configs = &mut configs[..num_clusters];
-        if wide_counts.is_some() {
+        if let Some(raw) = &reuse {
+            raw.rebuild(
+                context_map_ref,
+                lz_min_symbol,
+                &tail_counts,
+                configs,
+                &mut histograms[..num_clusters],
+                wide_counts.as_mut(),
+            );
+        } else if wide_counts.is_some() {
             wide_counts = Some(count_wide_histograms(
                 streams,
                 context_map_ref,
@@ -2051,6 +2335,161 @@ fn finish_lz_entropy<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learned_families_reserve_the_constant_tail_and_empty_distance() {
+        let mut tokens = Vec::new();
+        for context in 0..512 {
+            for _ in 0..16 {
+                tokens.push(LzToken::pixel(context, context % 4));
+            }
+        }
+        let mut scratch = CoderScratch::lossless();
+        let settings = crate::lossless::LosslessSettings::rgb8(
+            crate::Speed::Medium,
+            crate::DecodingSpeed::Slow,
+        );
+        let code = build_learned_pixel_code(
+            settings,
+            &[tokens.as_slice()],
+            &[ConstantTail {
+                context: 512,
+                count: 1024,
+            }],
+            513,
+            64,
+            &ThreadPool::new_lossless(1),
+            &mut scratch.lz_entropy,
+            &mut scratch.huffman_pool,
+        );
+        let tail = code.context_map[512];
+        let distance = code.context_map[513];
+        assert_ne!(tail, distance);
+        assert!(
+            code.context_map[..512]
+                .iter()
+                .all(|&id| id != tail && id != distance)
+        );
+        assert_eq!(
+            code.ans_symbols[tail as usize][0].freq as u32,
+            crate::entropy::ANS_TAB_SIZE
+        );
+    }
+
+    #[test]
+    fn refit_preserves_lengths_and_rejects_colliding_configs() {
+        let signed = HybridUintConfig {
+            lsb_in_token: 1,
+            ..HybridUintConfig::DEFAULT
+        };
+        let colliding = HybridUintConfig {
+            split_exponent: 7,
+            msb_in_token: 6,
+            lsb_in_token: 1,
+        };
+        let configs = [HybridUintConfig::DEFAULT, signed, colliding];
+        let mut tokens = vec![LzToken::pixel(0, 16); 2048];
+        tokens.push(LzToken::pixel(0, 1020));
+        tokens.push(LzToken::lz77(0, 20, 1));
+        let raw = ContextCounts::gather::<true, _>(&[&tokens], 2, None);
+        for (wide, min) in [(false, 64), (true, 192)] {
+            let phi = |v: u64| v as f64 * (v as f64).log2();
+            let project = |i: usize, row: &mut [u32; WIDE_TABLE_ENTRIES]| {
+                let (extra, _, valid) = raw.project(0, configs[i], min, row);
+                valid.then_some(extra)
+            };
+            assert!(project(2, &mut [0; WIDE_TABLE_ENTRIES]).is_none());
+            let (id, row) = refit_family(&configs, 0, wide, phi, project).unwrap();
+            assert_eq!(id, 1);
+            assert_eq!(row[(min + lz77_length_encode(20).0) as usize], 1);
+            assert_eq!(row[16], 2048);
+            assert_eq!(row.iter().sum::<u32>() as usize, tokens.len());
+            assert!(refit_family(&configs, 1, wide, phi, project).is_none());
+        }
+    }
+
+    #[test]
+    fn moved_contexts_refit_without_changing_pinned_tables() {
+        // The first cluster loses its zero population. Its remaining
+        // literals all have the same sign, so use the low-bit config.
+        let mut tokens = Vec::new();
+        for (ctx, v) in [(0, 0), (1, 16), (2, 0), (3, 16)] {
+            tokens.extend(std::iter::repeat_n(LzToken::pixel(ctx, v), 1024));
+        }
+        let raw = ContextCounts::gather::<true, _>(&[&tokens], 5, None);
+        let sign = HybridUintConfig {
+            lsb_in_token: 1,
+            ..HybridUintConfig::DEFAULT
+        };
+        for joint in [false, true] {
+            let mut map = [0, 0, 1, 2, 3];
+            let mut configs = [HybridUintConfig::DEFAULT; 4];
+            configs[3] = sign;
+            assert_eq!(
+                reassign_contexts(
+                    &raw,
+                    &mut map,
+                    &mut configs,
+                    4,
+                    64,
+                    false,
+                    1,
+                    joint,
+                    &[3],
+                    None
+                ),
+                Some(4)
+            );
+            assert_eq!(map, [0, 1, 0, 2, 3]);
+            assert_eq!(
+                configs[1],
+                if joint {
+                    sign
+                } else {
+                    HybridUintConfig::DEFAULT
+                }
+            );
+            assert_eq!(configs[2], HybridUintConfig::DEFAULT);
+            assert_eq!(configs[3], sign);
+        }
+    }
+
+    #[test]
+    fn reassignment_preserves_destination_ties_after_pruning() {
+        // Context 0 can join either of two clusters for exactly the same
+        // price. Choose cluster 1, then keep it on the next pass when
+        // leaving and joining cluster 2 have equal costs.
+        let mut tokens = Vec::new();
+        for (context, value, count) in [
+            (0, 0, 16),
+            (1, 1, 256),
+            (2, 0, 224),
+            (2, 2, 32),
+            (3, 0, 224),
+            (3, 3, 32),
+            (4, 1, 256),
+        ] {
+            tokens.extend((0..count).map(|_| LzToken::pixel(context, value)));
+        }
+        let mut map = [0, 0, 1, 2, 3, 4];
+        let mut configs = [HybridUintConfig::DEFAULT; 5];
+        let raw = ContextCounts::gather::<false, _>(&[tokens.as_slice()], map.len(), None);
+        let kept = reassign_contexts(
+            &raw,
+            &mut map,
+            &mut configs,
+            5,
+            LZ77_MIN_SYMBOL,
+            false,
+            1,
+            false,
+            &[],
+            None,
+        );
+        // The emptied source disappears when clusters are renumbered.
+        assert_eq!(kept, Some(4));
+        assert_eq!(map, [0, 1, 0, 2, 1, 3]);
+    }
 
     #[test]
     fn rgb_run_counts_match_the_parser_at_every_short_run_boundary() {

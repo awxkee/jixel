@@ -80,19 +80,62 @@ impl NeonDoubledVector {
     }
 }
 
+// Deinterleave the constants into two vectors. LD2 keeps the multipliers
+// packed for FMUL/FMLA by lane, avoiding a live register per broadcast.
+#[inline]
+#[target_feature(enable = "neon")]
+fn unpack_weights(w: &[f32; 8]) -> [f32; 8] {
+    let mut values = [0.0; 8];
+    // SAFETY: LD2 reads all eight floats. Each store fills one half
+    // of the result with four contiguous lanes.
+    unsafe {
+        let float32x4x2_t(lo, hi) = vld2q_f32(w.as_ptr());
+        vst1q_f32(values.as_mut_ptr(), lo);
+        vst1q_f32(values.as_mut_ptr().add(4), hi);
+    }
+    values
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn weights8() -> [f32; 8] {
+    const W: [f32; 8] = [
+        WC8[0],
+        WC4[0],
+        WC8[1],
+        WC4[1],
+        WC8[2],
+        std::f32::consts::SQRT_2,
+        WC8[3],
+        1.0 / 64.0,
+    ];
+    // WC8 followed by both WC4 factors, sqrt(2) and the 8x8 scale.
+    unpack_weights(&W)
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn weights16() -> [f32; 8] {
+    const W: [f32; 8] = [
+        WC16[0], WC16[4], WC16[1], WC16[5], WC16[2], WC16[6], WC16[3], WC16[7],
+    ];
+    unpack_weights(&W)
+}
+
 #[inline]
 #[target_feature(enable = "neon")]
 fn dct1d_4_v(c: &mut [NeonDoubledVector; 4]) {
+    let k = weights8();
     let t0 = c[0].add(c[3]);
     let t1 = c[1].add(c[2]);
     let sum = t0.add(t1);
     let diff = t0.sub(t1);
 
-    let t2 = c[0].sub(c[3]).muls(WC4[0]);
-    let t3 = c[1].sub(c[2]).muls(WC4[1]);
+    let t2 = c[0].sub(c[3]).muls(k[4]);
+    let t3 = c[1].sub(c[2]).muls(k[5]);
     let t2p = t2.add(t3);
     let t3p = t2.sub(t3);
-    let t2pp = t3p.fma(t2p, std::f32::consts::SQRT_2);
+    let t2pp = t3p.fma(t2p, k[6]);
 
     c[0] = sum;
     c[1] = t2pp;
@@ -103,6 +146,16 @@ fn dct1d_4_v(c: &mut [NeonDoubledVector; 4]) {
 #[inline]
 #[target_feature(enable = "neon")]
 fn dct1d_8_v(c: &mut [NeonDoubledVector; 8]) {
+    let k = weights8();
+    // Start the longer odd branch first so its weight multiplies overlap the even butterfly.
+    let mut odds = [
+        c[0].sub(c[7]).muls(k[0]),
+        c[1].sub(c[6]).muls(k[1]),
+        c[2].sub(c[5]).muls(k[2]),
+        c[3].sub(c[4]).muls(k[3]),
+    ];
+    dct1d_4_v(&mut odds);
+
     let mut evens = [
         c[0].add(c[7]),
         c[1].add(c[6]),
@@ -111,15 +164,7 @@ fn dct1d_8_v(c: &mut [NeonDoubledVector; 8]) {
     ];
     dct1d_4_v(&mut evens);
 
-    let mut odds = [
-        c[0].sub(c[7]).muls(WC8[0]),
-        c[1].sub(c[6]).muls(WC8[1]),
-        c[2].sub(c[5]).muls(WC8[2]),
-        c[3].sub(c[4]).muls(WC8[3]),
-    ];
-    dct1d_4_v(&mut odds);
-
-    odds[0] = odds[1].fma(odds[0], std::f32::consts::SQRT_2);
+    odds[0] = odds[1].fma(odds[0], k[6]);
     odds[1] = odds[1].add(odds[2]);
     odds[2] = odds[2].add(odds[3]);
 
@@ -460,14 +505,29 @@ pub(crate) fn dct8x8_neon(input: DctInput<'_, 8, 8>, output: &mut [f32; 64]) {
     dct1d_8_v(&mut cols);
     transpose_8x8(&mut cols);
     dct1d_8_v(&mut cols);
-    scale_and_store(&cols, 1.0 / 64.0, output);
+    scale_and_store(&cols, weights8()[7], output);
 }
+
+// Each 16-point pass stores four independent transforms in the lanes
+// of one strip. Transpose each 4×4 tile in registers so the second
+// pass can consume the first pass directly when the strips are unrolled.
+#[inline]
+#[target_feature(enable = "neon")]
+fn load_dct_strip<const N: usize>(strips: &[[float32x4_t; 16]], q: usize) -> [float32x4_t; N] {
+    debug_assert_eq!(N, 4 * strips.len());
+    let mut c = [vdupq_n_f32(0.0); N];
+    for (dst, strip) in c.as_chunks_mut::<4>().0.iter_mut().zip(strips) {
+        let tile = &strip.as_chunks::<4>().0[q];
+        let (a, b, cc, d) = transpose_4x4(tile[0], tile[1], tile[2], tile[3]);
+        *dst = [a, b, cc, d];
+    }
+    c
+}
+
 #[target_feature(enable = "neon")]
 pub(crate) fn dct8x16_neon(input: DctInput<'_, 16, 8>, output: &mut [f32; 128]) {
-    // 16-pt row DCT then 8-pt col DCT, 4-wide strips; scratch is hfreq-major.
-    let mut scratch = MaybeUninit::<[f32; 128]>::uninit();
-    let dst = scratch.as_mut_ptr() as *mut f32;
-    for s in 0..2 {
+    // 16-point rows first. Each strip holds four adjacent rows.
+    let scratch: [[float32x4_t; 16]; 2] = std::array::from_fn(|s| {
         let mut c = [vdupq_n_f32(0.0); 16];
         for ct in 0..4 {
             let (a, b, cc, d) = transpose_4x4(
@@ -482,26 +542,11 @@ pub(crate) fn dct8x16_neon(input: DctInput<'_, 16, 8>, output: &mut [f32; 128]) 
             c[ct * 4 + 3] = d;
         }
         dct1d_16_s(&mut c);
-        for u in 0..16 {
-            unsafe { vst1q_f32(dst.add(u * 8 + s * 4), c[u]) };
-        }
-    }
-    let scratch = unsafe { scratch.assume_init() };
+        c
+    });
     let scale = 1.0 / 128.0;
     for q in 0..4 {
-        let mut c = [vdupq_n_f32(0.0); 8];
-        for rt in 0..2 {
-            let (a, b, cc, d) = transpose_4x4(
-                load_strip(unsafe { scratch.get_unchecked((q * 4) * 8 + rt * 4..) }.as_ptr()),
-                load_strip(unsafe { scratch.get_unchecked((q * 4 + 1) * 8 + rt * 4..) }.as_ptr()),
-                load_strip(unsafe { scratch.get_unchecked((q * 4 + 2) * 8 + rt * 4..) }.as_ptr()),
-                load_strip(unsafe { scratch.get_unchecked((q * 4 + 3) * 8 + rt * 4..) }.as_ptr()),
-            );
-            c[rt * 4] = a;
-            c[rt * 4 + 1] = b;
-            c[rt * 4 + 2] = cc;
-            c[rt * 4 + 3] = d;
-        }
+        let mut c = load_dct_strip::<8>(&scratch, q);
         dct1d_8_s(&mut c);
         for v in 0..8 {
             let p = unsafe { output.get_unchecked_mut(v * 16 + q * 4..) };
@@ -512,27 +557,16 @@ pub(crate) fn dct8x16_neon(input: DctInput<'_, 16, 8>, output: &mut [f32; 128]) 
 
 #[target_feature(enable = "neon")]
 pub(crate) fn dct16x8_neon(input: DctInput<'_, 8, 16>, output: &mut [f32; 128]) {
-    // 16-pt col DCT then 8-pt row DCT, 4-wide strips; scratch is column-major.
-    let mut scratch = MaybeUninit::<[f32; 128]>::uninit();
-    let dst = scratch.as_mut_ptr() as *mut f32;
-    for s in 0..2 {
+    // 16-point columns first. Each strip holds four adjacent columns.
+    let scratch: [[float32x4_t; 16]; 2] = std::array::from_fn(|s| {
         let mut c: [float32x4_t; 16] =
             std::array::from_fn(|r| load_strip(input.row(r)[s * 4..].as_ptr()));
         dct1d_16_s(&mut c);
-        for t in 0..4 {
-            let (a, b, cc, d) = transpose_4x4(c[t * 4], c[t * 4 + 1], c[t * 4 + 2], c[t * 4 + 3]);
-            let tile = [a, b, cc, d];
-            for (j, v) in tile.iter().enumerate() {
-                unsafe { vst1q_f32(dst.add((s * 4 + j) * 16 + t * 4), *v) };
-            }
-        }
-    }
-    let scratch = unsafe { scratch.assume_init() };
+        c
+    });
     let scale = 1.0 / 128.0;
     for q in 0..4 {
-        let mut c: [float32x4_t; 8] = std::array::from_fn(|col| {
-            load_strip(unsafe { scratch.get_unchecked(col * 16 + q * 4..) }.as_ptr())
-        });
+        let mut c = load_dct_strip::<8>(&scratch, q);
         dct1d_8_s(&mut c);
         for u in 0..8 {
             let p = unsafe { output.get_unchecked_mut(u * 16 + q * 4..) };
@@ -541,30 +575,67 @@ pub(crate) fn dct16x8_neon(input: DctInput<'_, 8, 16>, output: &mut [f32; 128]) 
     }
 }
 
+/// Eight adjacent 16x8s and the seven 16x16s that overlap them.
+/// Keep each transposed column pass until both neighboring squares use it.
 #[target_feature(enable = "neon")]
-pub(crate) fn dct16x16_neon(input: DctInput<'_, 16, 16>, output: &mut [f32; 256]) {
-    // 4-wide strips keep the live set at 16 vectors instead of 64; scratch is
-    // column-major (`[col * 16 + vfreq]`) for gather-free reloads.
-    let mut scratch = MaybeUninit::<[f32; 256]>::uninit();
-    let dst = scratch.as_mut_ptr() as *mut f32;
-    for s in 0..4 {
+pub(crate) fn dct16_row_neon(input: DctInput<'_, 64, 16>, output: &mut [f32; 2816]) {
+    let mut prev = [[vdupq_n_f32(0.); 8]; 4];
+    let (pairs, squares) = output.split_at_mut(1024);
+    for (x, pair) in pairs.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+        let cols: [[float32x4_t; 16]; 2] = std::array::from_fn(|s| {
+            let mut c = std::array::from_fn(|r| load_strip(input.row(r)[x * 8 + s * 4..].as_ptr()));
+            dct1d_16_s(&mut c);
+            c
+        });
+        for (q, left) in prev.iter_mut().enumerate() {
+            let right = load_dct_strip::<8>(&cols, q);
+            let mut rect = right;
+            dct1d_8_s(&mut rect);
+            for (row, v) in pair.as_chunks_mut::<16>().0.iter_mut().zip(rect) {
+                // SAFETY: q selects one of four four-float strips in each row.
+                unsafe { vst1q_f32(row[q * 4..].as_mut_ptr(), vmulq_n_f32(v, 1. / 128.)) };
+            }
+            if x != 0 {
+                let mut c = [vdupq_n_f32(0.0); 16];
+                c[..8].copy_from_slice(left);
+                c[8..].copy_from_slice(&right);
+                dct1d_16_s(&mut c);
+                let square = &mut squares.as_chunks_mut::<256>().0[x - 1];
+                for (row, v) in square.as_chunks_mut::<16>().0.iter_mut().zip(c) {
+                    // SAFETY: q selects one of four four-float strips in each row.
+                    unsafe { vst1q_f32(row[q * 4..].as_mut_ptr(), vmulq_n_f32(v, 1. / 256.)) };
+                }
+            }
+            *left = right;
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+pub(crate) fn dct16x16_neon<const N: usize>(input: DctInput<'_, 16, 16>, output: &mut [f32; N]) {
+    // The selector also needs the left and right 16x8 transforms.
+    // Their first (column) pass is identical to the square's.
+    const { assert!(N == 256 || N == 512) };
+    // 16-point columns followed by 16-point rows, four at a time.
+    let scratch: [[float32x4_t; 16]; 4] = std::array::from_fn(|s| {
         let mut c: [float32x4_t; 16] =
             std::array::from_fn(|r| load_strip(input.row(r)[s * 4..].as_ptr()));
         dct1d_16_s(&mut c);
-        for t in 0..4 {
-            let (a, b, cc, d) = transpose_4x4(c[t * 4], c[t * 4 + 1], c[t * 4 + 2], c[t * 4 + 3]);
-            let tile = [a, b, cc, d];
-            for (j, v) in tile.iter().enumerate() {
-                unsafe { vst1q_f32(dst.add((s * 4 + j) * 16 + t * 4), *v) };
-            }
-        }
-    }
-    let scratch = unsafe { scratch.assume_init() };
+        c
+    });
     let scale = 1.0 / 256.0;
     for q in 0..4 {
-        let mut c: [float32x4_t; 16] = std::array::from_fn(|col| {
-            load_strip(unsafe { scratch.get_unchecked(col * 16 + q * 4..) }.as_ptr())
-        });
+        let mut c = load_dct_strip::<16>(&scratch, q);
+        if N == 512 {
+            for (side, mut half) in c.as_chunks::<8>().0.iter().copied().enumerate() {
+                dct1d_8_s(&mut half);
+                for (u, value) in half.into_iter().enumerate() {
+                    let dst = &mut output[256 + 128 * side + 16 * u + 4 * q..];
+                    // SAFETY: the last store covers coefficients 508..512.
+                    unsafe { vst1q_f32(dst.as_mut_ptr(), vmulq_n_f32(value, 1.0 / 128.0)) };
+                }
+            }
+        }
         dct1d_16_s(&mut c);
         for u in 0..16 {
             let p = unsafe { output.get_unchecked_mut(u * 16 + q * 4..) };
@@ -578,11 +649,12 @@ pub(crate) fn dct16x16_neon(input: DctInput<'_, 16, 16>, output: &mut [f32; 256]
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn dct1d_4_s(c: &mut [float32x4_t; 4]) {
-    let s2 = std::f32::consts::SQRT_2;
+    let k = weights8();
+    let s2 = k[6];
     let t0 = vaddq_f32(c[0], c[3]);
     let t1 = vaddq_f32(c[1], c[2]);
-    let d2 = vmulq_n_f32(vsubq_f32(c[0], c[3]), WC4[0]);
-    let d3 = vmulq_n_f32(vsubq_f32(c[1], c[2]), WC4[1]);
+    let d2 = vmulq_n_f32(vsubq_f32(c[0], c[3]), k[4]);
+    let d3 = vmulq_n_f32(vsubq_f32(c[1], c[2]), k[5]);
     let op = vaddq_f32(d2, d3);
     let om = vsubq_f32(d2, d3);
     c[0] = vaddq_f32(t0, t1);
@@ -594,7 +666,17 @@ pub(super) fn dct1d_4_s(c: &mut [float32x4_t; 4]) {
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn dct1d_8_s(c: &mut [float32x4_t; 8]) {
-    let s2 = std::f32::consts::SQRT_2;
+    let k = weights8();
+    let s2 = k[6];
+    // Start the longer odd path first in both the 8- and 16-point
+    // butterflies. The even path is independent of its weight multiplies.
+    let mut o = [
+        vmulq_n_f32(vsubq_f32(c[0], c[7]), k[0]),
+        vmulq_n_f32(vsubq_f32(c[1], c[6]), k[1]),
+        vmulq_n_f32(vsubq_f32(c[2], c[5]), k[2]),
+        vmulq_n_f32(vsubq_f32(c[3], c[4]), k[3]),
+    ];
+    dct1d_4_s(&mut o);
     let mut e = [
         vaddq_f32(c[0], c[7]),
         vaddq_f32(c[1], c[6]),
@@ -602,13 +684,6 @@ pub(super) fn dct1d_8_s(c: &mut [float32x4_t; 8]) {
         vaddq_f32(c[3], c[4]),
     ];
     dct1d_4_s(&mut e);
-    let mut o = [
-        vmulq_n_f32(vsubq_f32(c[0], c[7]), WC8[0]),
-        vmulq_n_f32(vsubq_f32(c[1], c[6]), WC8[1]),
-        vmulq_n_f32(vsubq_f32(c[2], c[5]), WC8[2]),
-        vmulq_n_f32(vsubq_f32(c[3], c[4]), WC8[3]),
-    ];
-    dct1d_4_s(&mut o);
     o[0] = vfmaq_n_f32(o[1], o[0], s2);
     o[1] = vaddq_f32(o[1], o[2]);
     o[2] = vaddq_f32(o[2], o[3]);
@@ -625,15 +700,17 @@ pub(super) fn dct1d_8_s(c: &mut [float32x4_t; 8]) {
 #[inline]
 #[target_feature(enable = "neon")]
 fn dct1d_16_s(c: &mut [float32x4_t; 16]) {
-    let s2 = std::f32::consts::SQRT_2;
+    let w16 = weights16();
+    let k = weights8();
+    let s2 = k[6];
     let mut e = [c[0]; 8];
     let mut o = [c[0]; 8];
     for i in 0..8 {
         e[i] = vaddq_f32(c[i], c[15 - i]);
-        o[i] = vmulq_n_f32(vsubq_f32(c[i], c[15 - i]), WC16[i]);
+        o[i] = vmulq_n_f32(vsubq_f32(c[i], c[15 - i]), w16[i]);
     }
-    dct1d_8_s(&mut e);
     dct1d_8_s(&mut o);
+    dct1d_8_s(&mut e);
     o[0] = vfmaq_n_f32(o[1], o[0], s2);
     for i in 1..7 {
         o[i] = vaddq_f32(o[i], o[i + 1]);
@@ -644,26 +721,41 @@ fn dct1d_16_s(c: &mut [float32x4_t; 16]) {
     }
 }
 
+// Load symmetric pairs directly from the row or column pass. Keeping
+// the loader in the butterfly lets LLVM avoid staging 32 input vectors
+// on the stack and feed the results directly into the transpose or scale.
 #[inline]
 #[target_feature(enable = "neon")]
-fn dct1d_32_s(c: &mut [float32x4_t; 32]) {
+fn dct32_strip(load: impl Fn(usize) -> float32x4_t) -> [float32x4_t; 32] {
     let s2 = std::f32::consts::SQRT_2;
-    let mut e = [c[0]; 16];
-    let mut o = [c[0]; 16];
+    let mut e = [vdupq_n_f32(0.0); 16];
+    let mut o = [vdupq_n_f32(0.0); 16];
     for i in 0..16 {
-        e[i] = vaddq_f32(c[i], c[31 - i]);
-        o[i] = vmulq_n_f32(vsubq_f32(c[i], c[31 - i]), WC32[i]);
+        let lo = load(i);
+        let hi = load(31 - i);
+        e[i] = vaddq_f32(lo, hi);
+        o[i] = vmulq_n_f32(vsubq_f32(lo, hi), WC32[i]);
     }
-    dct1d_16_s(&mut e);
+    // Start the longer odd branch first. Its final pairwise adds can
+    // overlap the independent even butterfly.
     dct1d_16_s(&mut o);
+    dct1d_16_s(&mut e);
     o[0] = vfmaq_n_f32(o[1], o[0], s2);
     for i in 1..15 {
         o[i] = vaddq_f32(o[i], o[i + 1]);
     }
+    let mut c = [vdupq_n_f32(0.0); 32];
     for i in 0..16 {
         c[2 * i] = e[i];
         c[2 * i + 1] = o[i];
     }
+    c
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn dct1d_32_s(c: &mut [float32x4_t; 32]) {
+    *c = dct32_strip(|i| c[i]);
 }
 
 #[inline]
@@ -958,29 +1050,28 @@ inv_dct_natural_neon!(
 
 #[target_feature(enable = "neon")]
 pub(crate) fn dct32x32_neon(input: DctInput<'_, 32, 32>, output: &mut [f32; 1024]) {
-    // 4-wide strips; column pass writes transposed scratch (`[col * 32 + vfreq]`)
-    // for gather-free contiguous reloads in the row pass.
+    // Each of the eight tiles holds four consecutive vertical frequencies
+    // for all 32 columns. This keeps each set of four stores contiguous
+    // and each row butterfly reads a single 512-byte tile.
     let mut colt = MaybeUninit::<[f32; 1024]>::uninit();
     let dst = colt.as_mut_ptr() as *mut f32;
     for s in 0..8 {
-        let mut c: [float32x4_t; 32] =
-            std::array::from_fn(|r| load_strip(input.row(r)[s * 4..].as_ptr()));
-        dct1d_32_s(&mut c);
+        let c = dct32_strip(|r| load_strip(input.row(r)[s * 4..].as_ptr()));
         for t in 0..8 {
             let (a, b, cc, d) = transpose_4x4(c[t * 4], c[t * 4 + 1], c[t * 4 + 2], c[t * 4 + 3]);
             let tile = [a, b, cc, d];
             for (j, v) in tile.iter().enumerate() {
-                unsafe { vst1q_f32(dst.add((s * 4 + j) * 32 + t * 4), *v) };
+                // SAFETY: (t, s, j) covers all 8 × 8 × 4 vectors exactly once.
+                unsafe { vst1q_f32(dst.add(t * 128 + s * 16 + j * 4), *v) };
             }
         }
     }
     let colt = unsafe { colt.assume_init() };
     let scale = 1.0 / 1024.0;
     for q in 0..8 {
-        let mut c: [float32x4_t; 32] = std::array::from_fn(|col| {
-            load_strip(unsafe { colt.get_unchecked(col * 32 + q * 4..) }.as_ptr())
+        let c = dct32_strip(|col| {
+            load_strip(unsafe { colt.get_unchecked(q * 128 + col * 4..) }.as_ptr())
         });
-        dct1d_32_s(&mut c);
         for u in 0..32 {
             let p = unsafe { output.get_unchecked_mut(u * 32 + q * 4..) };
             unsafe { vst1q_f32(p.as_mut_ptr(), vmulq_n_f32(c[u], scale)) };
@@ -2032,6 +2123,14 @@ mod neon_dct_tests {
             unsafe { dct8x8_neon(DctInput::from_flat(&input), &mut got) };
             dct8x8_scalar(&input, &mut want);
             assert_close(&got, &want, &format!("dct8x8 seed={seed}"));
+
+            // NEON transforms columns first. Match that order exactly by
+            // transposing both sides of the row-first scalar transform.
+            let transposed = std::array::from_fn(|i| input[(i % 8) * 8 + i / 8]);
+            dct8x8_scalar(&transposed, &mut want);
+            for (i, actual) in got.iter().enumerate() {
+                assert_eq!(actual.to_bits(), want[(i % 8) * 8 + i / 8].to_bits());
+            }
         }
     }
 
@@ -2101,7 +2200,7 @@ mod neon_dct_tests {
             let mut want = [0.0f32; 128];
             unsafe { dct8x16_neon(DctInput::from_flat(&input), &mut got) };
             dct8x16_scalar(&input, &mut want);
-            assert_close(&got, &want, &format!("dct8x16 seed={seed}"));
+            assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "seed={seed}");
         }
     }
 
@@ -2115,7 +2214,7 @@ mod neon_dct_tests {
             let mut want = [0.0f32; 128];
             unsafe { dct16x8_neon(DctInput::from_flat(&input), &mut got) };
             dct16x8_scalar(&input, &mut want);
-            assert_close(&got, &want, &format!("dct16x8 seed={seed}"));
+            assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "seed={seed}");
         }
     }
 

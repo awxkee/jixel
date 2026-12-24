@@ -78,7 +78,14 @@ pub(crate) fn sse_and_rate_sse<const BIASED: bool>(
     thr: &[f32; 4],
     scan_pos: &[u32],
 ) -> (f32, usize, f32, u32) {
-    sse_and_rate_sse_impl::<BIASED, false>(
+    let score = match (width, height, half, cx, cy) {
+        (8, 8, 4, 1, 1) => sse_and_rate_sse_impl::<BIASED, false, 1, 1>,
+        (16, 8, 8, 2, 1) => sse_and_rate_sse_impl::<BIASED, false, 2, 1>,
+        (16, 16, 8, 2, 2) => sse_and_rate_sse_impl::<BIASED, false, 2, 2>,
+        (32, 32, 16, 4, 4) => sse_and_rate_sse_impl::<BIASED, false, 4, 4>,
+        _ => sse_and_rate_sse_impl::<BIASED, false, 0, 0>,
+    };
+    score(
         coeff,
         inv_matrix,
         q_scaled,
@@ -97,7 +104,12 @@ pub(crate) fn sse_and_rate_sse<const BIASED: bool>(
 
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "sse4.1")]
-pub(crate) fn sse_and_rate_sse_impl<const BIASED: bool, const SAVE_LEVELS: bool>(
+pub(crate) fn sse_and_rate_sse_impl<
+    const BIASED: bool,
+    const SAVE_LEVELS: bool,
+    const X: usize,
+    const Y: usize,
+>(
     coeff: &[f32],
     inv_matrix: &[f32],
     q_scaled: f32,
@@ -112,6 +124,14 @@ pub(crate) fn sse_and_rate_sse_impl<const BIASED: bool, const SAVE_LEVELS: bool>
     scan_pos: &[u32],
     levels: &mut [i32],
 ) -> (f32, usize, f32, u32) {
+    // Specialize the threshold and LLF geometry of the four common
+    // coefficient scores. Zero selects the general path for other
+    // shapes and the level-saving quantizer.
+    let (width, height, half, cx, cy) = if X == 0 {
+        (width, height, half, cx, cy)
+    } else {
+        (8 * X, 8 * Y, 4 * X, X, Y)
+    };
     let n = width
         .checked_mul(height)
         .expect("coefficient size overflow");
@@ -146,7 +166,7 @@ pub(crate) fn sse_and_rate_sse_impl<const BIASED: bool, const SAVE_LEVELS: bool>
     // checks above cover the same range in scan_pos or levels.
     let split = width * (height / 2);
     let llf_end = width * cy.min(height);
-    let mut x = 0usize;
+    let mut next_x = 0usize;
     for (i, (coeff4, inv4)) in coeff[..n]
         .as_chunks::<4>()
         .0
@@ -155,6 +175,7 @@ pub(crate) fn sse_and_rate_sse_impl<const BIASED: bool, const SAVE_LEVELS: bool>
         .enumerate()
     {
         let offset = i * 4;
+        let x = if X == 0 { next_x } else { offset % width };
         let yfix = if offset >= split { 2 } else { 0 };
         let thr_lo = thr[yfix];
         let thr_hi = thr[yfix + 1];
@@ -211,7 +232,7 @@ pub(crate) fn sse_and_rate_sse_impl<const BIASED: bool, const SAVE_LEVELS: bool>
         if SAVE_LEVELS {
             unsafe { _mm_storeu_si128(levels.as_mut_ptr().add(offset).cast(), quantized) };
         }
-        x = if x + 4 == width { 0 } else { x + 4 };
+        next_x = if x + 4 == width { 0 } else { x + 4 };
     }
 
     let nonzero = _mm_hadd_epi32(nonzero_acc, nonzero_acc);

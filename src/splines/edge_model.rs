@@ -332,6 +332,7 @@ impl<'a> NativeModel<'a> {
             Some((&mut reconstruction, 0, None)),
             None,
             None,
+            None,
             &mut tokens,
         );
         let ac_rate = token_rate(&tokens[0]);

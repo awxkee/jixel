@@ -57,6 +57,86 @@ pub(crate) fn dequantize_y_avx2(
     }
 }
 
+#[inline]
+#[target_feature(enable = "avx2")]
+fn quantize_ac_vector(
+    qmv: __m256,
+    qs: __m256,
+    inv: __m256,
+    threshold: __m256,
+) -> (__m256i, __m256i) {
+    let sign = _mm256_set1_ps(-0.0);
+    let val = _mm256_mul_ps(_mm256_mul_ps(qmv, qs), inv);
+    let abs = _mm256_andnot_ps(sign, val);
+    let keep = _mm256_cmp_ps::<_CMP_GE_OQ>(abs, threshold);
+    let truncated = _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(val);
+    let frac = _mm256_sub_ps(val, truncated);
+    let abs_frac = _mm256_andnot_ps(sign, frac);
+    let ge_half = _mm256_cmp_ps::<_CMP_GE_OQ>(abs_frac, _mm256_set1_ps(0.5));
+    let signed_one = _mm256_or_ps(_mm256_set1_ps(1.0), _mm256_and_ps(val, sign));
+    let q = _mm256_cvttps_epi32(_mm256_add_ps(truncated, _mm256_and_ps(signed_one, ge_half)));
+    let mask = _mm256_castps_si256(keep);
+    (_mm256_and_si256(mask, q), mask)
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn quantize_dct8_avx2(
+    p: &crate::group::Dct8Quantizer<'_>,
+    block: &[[f32; 64]; 3],
+    qac: f32,
+    factors: [f32; 3],
+    out: &mut [[i32; 64]; 3],
+) -> [u8; 3] {
+    debug_assert!(p.thresholds.iter().flatten().all(|&t| t >= 0.5));
+    let mut counts = [_mm256_setzero_si256(); 3];
+    let qs = p.multipliers.map(|m| _mm256_set1_ps(qac * m));
+    let inv = _mm256_set1_ps(1. / qac);
+    for band in 0..2 {
+        let thresholds = p.thresholds.map(|t| {
+            _mm256_blend_ps::<0xf0>(_mm256_set1_ps(t[2 * band]), _mm256_set1_ps(t[2 * band + 1]))
+        });
+        for row in 0..4 {
+            let i = band * 4 + row;
+            let j = i * 8;
+            // SAFETY: every offset addresses a full vector within a 64-element array.
+            unsafe {
+                let mut quantize = |c: usize, v| {
+                    let w = _mm256_loadu_ps(p.inv[c][j..].as_ptr());
+                    let (levels, keep) = quantize_ac_vector(w, qs[c], v, thresholds[c]);
+                    counts[c] = _mm256_sub_epi32(counts[c], keep);
+                    levels
+                };
+                let y = quantize(1, _mm256_loadu_ps(block[1][j..].as_ptr()));
+                _mm256_storeu_si256(out[1][j..].as_mut_ptr().cast(), y);
+                let level =
+                    super::ac_strategy::avx_dequantized_level_f32(_mm256_cvtepi32_ps(y), p.bias);
+                let rec = _mm256_mul_ps(
+                    _mm256_mul_ps(level, _mm256_loadu_ps(p.matrix[j..].as_ptr())),
+                    inv,
+                );
+                let rec = if i == 0 {
+                    _mm256_blend_ps::<1>(rec, _mm256_setzero_ps())
+                } else {
+                    rec
+                };
+                for c in [0, 2] {
+                    let input = _mm256_loadu_ps(block[c][j..].as_ptr());
+                    let residual = _mm256_fmadd_ps(_mm256_set1_ps(-factors[c]), rec, input);
+                    _mm256_storeu_si256(out[c][j..].as_mut_ptr().cast(), quantize(c, residual));
+                }
+            }
+        }
+    }
+    [0, 1, 2].map(|c| {
+        let v = _mm_add_epi32(
+            _mm256_castsi256_si128(counts[c]),
+            _mm256_extracti128_si256::<1>(counts[c]),
+        );
+        let pair = _mm_hadd_epi32(v, v);
+        _mm_cvtsi128_si32(_mm_hadd_epi32(pair, pair)) as u8 - u8::from(out[c][0] != 0)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2")]
 pub(crate) fn quantize_block_ac_avx2(
@@ -89,8 +169,6 @@ pub(crate) fn quantize_block_ac_avx2(
 
     let half = width / 2;
     let qs = _mm256_set1_ps(q_scaled);
-    let sign = _mm256_set1_ps(-0.0);
-    let zero_i = _mm256_setzero_si256();
     let lane_ids = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
 
     for (y, ((qm_row, in_row), out_row)) in qm
@@ -131,17 +209,7 @@ pub(crate) fn quantize_block_ac_avx2(
 
             let qmv = unsafe { _mm256_loadu_ps(qm8.as_ptr()) };
             let inv = unsafe { _mm256_loadu_ps(in8.as_ptr()) };
-            let val = _mm256_mul_ps(_mm256_mul_ps(qmv, qs), inv);
-            let abs = _mm256_andnot_ps(sign, val);
-            let keep = _mm256_cmp_ps::<_CMP_GE_OQ>(abs, thr_v);
-            let truncated = _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(val);
-            let frac = _mm256_sub_ps(val, truncated);
-            let abs_frac = _mm256_andnot_ps(sign, frac);
-            let ge_half = _mm256_cmp_ps::<_CMP_GE_OQ>(abs_frac, _mm256_set1_ps(0.5));
-            let signed_one = _mm256_or_ps(_mm256_set1_ps(1.0), _mm256_and_ps(val, sign));
-            let q =
-                _mm256_cvttps_epi32(_mm256_add_ps(truncated, _mm256_and_ps(signed_one, ge_half)));
-            let q = _mm256_blendv_epi8(zero_i, q, _mm256_castps_si256(keep));
+            let (q, _) = quantize_ac_vector(qmv, qs, inv, thr_v);
             unsafe { _mm256_storeu_si256(out8.as_mut_ptr().cast::<__m256i>(), q) };
         }
     }

@@ -143,26 +143,21 @@ fn halley_cbrt_avx2<const SCALAR_ORDER: bool, const FUSED: bool>(x: __m256, a: _
 #[target_feature(enable = "avx2")]
 fn integer_pow_1_3_avx2<const SCALAR_ORDER: bool>(hx: __m256i) -> __m256i {
     // Exact unsigned /3 for the scalar seed; retain the fast seed otherwise.
+    // Prescale the fast multiplier so the high word is exactly
+    // floor(hx * 341 / 1024). Odd results are already in position.
     let scale = _mm256_set1_epi32(if SCALAR_ORDER {
         0xaaaa_aaabu32 as i32
     } else {
-        341
+        341 << 22
     });
-    let even64 = _mm256_mul_epu32(hx, scale);
-    let even = if SCALAR_ORDER {
-        _mm256_srli_epi64::<33>(even64)
+    let even = _mm256_mul_epu32(hx, scale);
+    let odd = _mm256_mul_epu32(_mm256_srli_epi64::<32>(hx), scale);
+    let high = _mm256_blend_epi32::<0xaa>(_mm256_srli_epi64::<32>(even), odd);
+    if SCALAR_ORDER {
+        _mm256_srli_epi32::<1>(high)
     } else {
-        _mm256_srli_epi64::<10>(even64)
-    };
-    let odd_src = _mm256_srli_epi64::<32>(hx);
-    let odd64 = _mm256_mul_epu32(odd_src, scale);
-    let odd = if SCALAR_ORDER {
-        _mm256_srli_epi64::<33>(odd64)
-    } else {
-        _mm256_srli_epi64::<10>(odd64)
-    };
-    let odd = _mm256_slli_epi64::<32>(odd);
-    _mm256_or_si256(even, odd)
+        high
+    }
 }
 
 #[inline]
@@ -186,12 +181,12 @@ pub(crate) fn vcbrt_fast3_positive_avx2(
     a1: __m256,
     a2: __m256,
 ) -> (__m256, __m256, __m256) {
-    cbrt3_positive_avx2::<false, true>(a0, a1, a2)
+    cbrt3_positive_avx2::<false, true, false>(a0, a1, a2)
 }
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn cbrt3_positive_avx2<const SCALAR_ORDER: bool, const FUSED: bool>(
+fn cbrt3_positive_avx2<const SCALAR_ORDER: bool, const FUSED: bool, const POSITIVE: bool>(
     a0: __m256,
     a1: __m256,
     a2: __m256,
@@ -207,6 +202,10 @@ fn cbrt3_positive_avx2<const SCALAR_ORDER: bool, const FUSED: bool>(
     x0 = halley_cbrt_avx2::<SCALAR_ORDER, FUSED>(x0, a0);
     x1 = halley_cbrt_avx2::<SCALAR_ORDER, FUSED>(x1, a1);
     x2 = halley_cbrt_avx2::<SCALAR_ORDER, FUSED>(x2, a2);
+
+    if POSITIVE {
+        return (x0, x1, x2);
+    }
 
     let zero = _mm256_setzero_ps();
     x0 = _mm256_blendv_ps(x0, zero, _mm256_cmp_ps::<_CMP_EQ_OQ>(a0, zero));
@@ -226,12 +225,12 @@ pub(super) fn rgb_to_xyb_f32x8_avx2<const SCALAR_ORDER: bool>(
     g: __m256,
     b: __m256,
 ) -> (__m256, __m256, __m256) {
-    rgb_to_xyb_avx2::<SCALAR_ORDER, true>(m, r, g, b)
+    rgb_to_xyb_avx2::<SCALAR_ORDER, true, false>(m, r, g, b)
 }
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn rgb_to_xyb_avx2<const SCALAR_ORDER: bool, const FUSED: bool>(
+fn rgb_to_xyb_avx2<const SCALAR_ORDER: bool, const FUSED: bool, const POSITIVE: bool>(
     m: &XybMatrix,
     r: __m256,
     g: __m256,
@@ -243,10 +242,15 @@ fn rgb_to_xyb_avx2<const SCALAR_ORDER: bool, const FUSED: bool>(
         let mixed = mul_add_avx2::<FUSED>(b, _mm256_set1_ps(m.fwd[offset + 2]), bias);
         let mixed = mul_add_avx2::<FUSED>(g, _mm256_set1_ps(m.fwd[offset + 1]), mixed);
         let mixed = mul_add_avx2::<FUSED>(r, _mm256_set1_ps(m.fwd[offset]), mixed);
-        _mm256_max_ps(mixed, zero)
+        if POSITIVE {
+            mixed
+        } else {
+            _mm256_max_ps(mixed, zero)
+        }
     };
 
-    let (tm0, tm1, tm2) = cbrt3_positive_avx2::<SCALAR_ORDER, FUSED>(row(0), row(3), row(6));
+    let (tm0, tm1, tm2) =
+        cbrt3_positive_avx2::<SCALAR_ORDER, FUSED, POSITIVE>(row(0), row(3), row(6));
 
     let neg_bias = _mm256_set1_ps(NEG_BIAS_CBRT);
     let tm0 = _mm256_add_ps(tm0, neg_bias);
@@ -281,7 +285,7 @@ fn xyb_lattice_vec<const FUSED: bool>(
     use super::quantize_xyb::round_ties_away_i32;
     use crate::lossless::rct_simd::avx::forward_vec;
 
-    let (x, y, b) = rgb_to_xyb_avx2::<true, FUSED>(m, r, g, b);
+    let (x, y, b) = rgb_to_xyb_avx2::<true, FUSED, false>(m, r, g, b);
     let y = round_ties_away_i32(_mm256_mul_ps(y, sy));
     let x = round_ties_away_i32(_mm256_mul_ps(x, sx));
     let b_minus_y = _mm256_sub_epi32(round_ties_away_i32(_mm256_mul_ps(b, sb)), y);
@@ -338,67 +342,86 @@ unsafe fn xyb_lattice_avx2_impl<const FUSED: bool>(
     len
 }
 
-/// Transform one row-band into separate output planes.
 #[target_feature(enable = "avx2,fma")]
-pub(crate) fn to_xyb_avx2_band(
+pub(crate) fn rgb8_to_xyb_avx2(
     m: &XybMatrix,
-    input: [&[f32]; 3],
-    output: [&mut [f32]; 3],
-    w: usize,
+    lut: &[f32; 256],
+    src: &[[u8; 3]],
+    dst: [&mut [f32]; 3],
 ) {
-    let [rp, gp, bp] = input;
-    let [xp, yp, out_bp] = output;
-    for (((((r_row, g_row), b_row), x_row), y_row), out_b_row) in rp
-        .chunks_exact(w)
-        .zip(gp.chunks_exact(w))
-        .zip(bp.chunks_exact(w))
-        .zip(xp.chunks_exact_mut(w))
-        .zip(yp.chunks_exact_mut(w))
-        .zip(out_bp.chunks_exact_mut(w))
-    {
-        let (r_chunks, r_tail) = r_row.as_chunks::<8>();
-        let (g_chunks, g_tail) = g_row.as_chunks::<8>();
-        let (b_chunks, b_tail) = b_row.as_chunks::<8>();
-        let (x_chunks, x_tail) = x_row.as_chunks_mut::<8>();
-        let (y_chunks, y_tail) = y_row.as_chunks_mut::<8>();
-        let (out_b_chunks, out_b_tail) = out_b_row.as_chunks_mut::<8>();
-
-        for (((((r8, g8), b8), x8), y8), out_b8) in r_chunks
-            .iter()
-            .zip(g_chunks.iter())
-            .zip(b_chunks.iter())
-            .zip(x_chunks.iter_mut())
-            .zip(y_chunks.iter_mut())
-            .zip(out_b_chunks.iter_mut())
-        {
-            let r = unsafe { _mm256_loadu_ps(r8.as_ptr()) };
-            let g = unsafe { _mm256_loadu_ps(g8.as_ptr()) };
-            let b = unsafe { _mm256_loadu_ps(b8.as_ptr()) };
-
-            let (xv, yv, bv) = rgb_to_xyb_f32x8_avx2::<false>(m, r, g, b);
-
-            unsafe {
-                _mm256_storeu_ps(x8.as_mut_ptr(), xv);
-                _mm256_storeu_ps(y8.as_mut_ptr(), yv);
-                _mm256_storeu_ps(out_b8.as_mut_ptr(), bv);
-            }
+    rgb8_to_xyb_band::<8>(lut, src, dst, |r, g, b| {
+        // SAFETY: each local array holds a complete SIMD vector.
+        unsafe {
+            let (x, y, b) = rgb_to_xyb_avx2::<false, true, true>(
+                m,
+                _mm256_loadu_ps(r.as_ptr()),
+                _mm256_loadu_ps(g.as_ptr()),
+                _mm256_loadu_ps(b.as_ptr()),
+            );
+            [x, y, b].map(|v| {
+                let mut out = [0f32; 8];
+                _mm256_storeu_ps(out.as_mut_ptr(), v);
+                out
+            })
         }
+    });
+}
 
-        if !r_tail.is_empty() {
-            let mask = tail_mask_avx2(r_tail.len());
-            let r = unsafe { _mm256_maskload_ps(r_tail.as_ptr(), mask) };
-            let g = unsafe { _mm256_maskload_ps(g_tail.as_ptr(), mask) };
-            let b = unsafe { _mm256_maskload_ps(b_tail.as_ptr(), mask) };
+/// Transform a contiguous row band in place, loading each RGB vector before storing XYB.
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn to_xyb_avx2_band(m: &XybMatrix, [r, g, b]: [&mut [f32]; 3]) {
+    assert_eq!(r.len(), g.len());
+    assert_eq!(r.len(), b.len());
+    let (r_chunks, r_tail) = r.as_chunks_mut::<8>();
+    let (g_chunks, g_tail) = g.as_chunks_mut::<8>();
+    let (b_chunks, b_tail) = b.as_chunks_mut::<8>();
 
-            let (xv, yv, bv) = rgb_to_xyb_f32x8_avx2::<false>(m, r, g, b);
+    for ((r8, g8), b8) in r_chunks.iter_mut().zip(g_chunks).zip(b_chunks) {
+        let r = unsafe { _mm256_loadu_ps(r8.as_ptr()) };
+        let g = unsafe { _mm256_loadu_ps(g8.as_ptr()) };
+        let b = unsafe { _mm256_loadu_ps(b8.as_ptr()) };
 
-            unsafe {
-                _mm256_maskstore_ps(x_tail.as_mut_ptr(), mask, xv);
-                _mm256_maskstore_ps(y_tail.as_mut_ptr(), mask, yv);
-                _mm256_maskstore_ps(out_b_tail.as_mut_ptr(), mask, bv);
-            }
+        let (xv, yv, bv) = rgb_to_xyb_f32x8_avx2::<false>(m, r, g, b);
+
+        unsafe {
+            _mm256_storeu_ps(r8.as_mut_ptr(), xv);
+            _mm256_storeu_ps(g8.as_mut_ptr(), yv);
+            _mm256_storeu_ps(b8.as_mut_ptr(), bv);
         }
     }
+
+    if !r_tail.is_empty() {
+        let mask = tail_mask_avx2(r_tail.len());
+        let r = unsafe { _mm256_maskload_ps(r_tail.as_ptr(), mask) };
+        let g = unsafe { _mm256_maskload_ps(g_tail.as_ptr(), mask) };
+        let b = unsafe { _mm256_maskload_ps(b_tail.as_ptr(), mask) };
+
+        let (xv, yv, bv) = rgb_to_xyb_f32x8_avx2::<false>(m, r, g, b);
+
+        unsafe {
+            _mm256_maskstore_ps(r_tail.as_mut_ptr(), mask, xv);
+            _mm256_maskstore_ps(g_tail.as_mut_ptr(), mask, yv);
+            _mm256_maskstore_ps(b_tail.as_mut_ptr(), mask, bv);
+        }
+    }
+}
+
+#[test]
+fn positive_cbrt_seed_matches_integer_formula() {
+    if !std::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    crate::xyb::check_cbrt_seed_bits::<8>(|input, scalar| unsafe {
+        let x = _mm256_loadu_ps(input.as_ptr());
+        let value = if scalar {
+            cbrt_seed_positive_avx2::<true>(x)
+        } else {
+            cbrt_seed_positive_avx2::<false>(x)
+        };
+        let mut out = [0.0; 8];
+        _mm256_storeu_ps(out.as_mut_ptr(), value);
+        out
+    });
 }
 
 #[cfg(test)]
@@ -469,13 +492,11 @@ mod tests {
             let mut y = vec![CANARY; w + 8];
             let mut out_b = vec![CANARY; w + 8];
 
+            x[..w].copy_from_slice(&r);
+            y[..w].copy_from_slice(&g);
+            out_b[..w].copy_from_slice(&b);
             unsafe {
-                to_xyb_avx2_band(
-                    m,
-                    [&r, &g, &b],
-                    [&mut x[..w], &mut y[..w], &mut out_b[..w]],
-                    w,
-                );
+                to_xyb_avx2_band(m, [&mut x[..w], &mut y[..w], &mut out_b[..w]]);
             }
 
             for i in 0..w {

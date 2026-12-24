@@ -124,6 +124,64 @@ fn erased_detail(
     cy: usize,
     saturation: f32,
 ) -> f32 {
+    // The two 32-point layouts use at most 1024 nonnegative terms.
+    // Squaring an f32 in f64 is exact. Either summation order has
+    // relative error below 1024 * 2^-53 / (1 - 1024 * 2^-53).
+    // Allow 1e-11 for both orders and the bounds themselves. Replay
+    // the ordered sum at a possible saturation or f32 rounding tie.
+    const SLACK: f64 = 1e-11;
+    let replay = || ordered_detail(luma, inverse, qac, cx, cy, saturation);
+    if !matches!((cx, cy), (4, 4) | (4, 2) | (2, 4)) {
+        return replay();
+    }
+    let width = cx * 8;
+    let size = width * cy * 8;
+    let stop = f64::from(saturation);
+    let mut lanes = [0.0f64; 4];
+    let mut energy = 0.0;
+    for (y, (row, inv)) in luma[..size]
+        .chunks_exact(width)
+        .zip(inverse[..size].chunks_exact(width))
+        .enumerate()
+    {
+        let start = if y < cy * 2 { cx * 2 } else { 0 };
+        for (values, scales) in row[start..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(inv[start..].as_chunks::<4>().0)
+        {
+            for i in 0..4 {
+                let v = values[i];
+                let erased = if (v * scales[i] * qac).abs() < 0.5 {
+                    v
+                } else {
+                    0.0
+                };
+                lanes[i] += f64::from(erased).powi(2);
+            }
+        }
+        energy = lanes.iter().sum::<f64>();
+        if energy >= stop * (1.0 - SLACK) {
+            if energy <= stop * (1.0 + SLACK) {
+                return replay();
+            }
+            break;
+        }
+    }
+    let low = (energy * (1.0 - SLACK)) as f32;
+    let high = (energy * (1.0 + SLACK)) as f32;
+    if low == high { low } else { replay() }
+}
+
+fn ordered_detail(
+    luma: &[f32],
+    inverse: &[f32],
+    qac: f32,
+    cx: usize,
+    cy: usize,
+    saturation: f32,
+) -> f32 {
     let width = cx * 8;
     let mut energy = 0.0f64;
     let size = width * cy * 8;
@@ -185,6 +243,30 @@ mod tests {
         let wide = scale(&ctx, STRATEGY_DCT16X32, &luma, qac, 1.0, 1.0);
         assert!(tall > 1.0);
         assert_eq!(tall, wide);
+    }
+
+    #[test]
+    fn detail_energy_replays_the_ordered_sum_at_a_rounding_tie() {
+        for (cx, cy) in [(4, 4), (4, 2), (2, 4)] {
+            let n = cx * cy * 64;
+            let mut luma = vec![0.; n];
+            let inv = vec![0.125; n];
+            // 1 + 2^-24 is exactly halfway between two adjacent f32s.
+            // Adding individual 2^-54 terms to that f64 rounds them away.
+            // Summing them in the second lane first breaks the tie.
+            let first = cx * 2;
+            luma[first] = 1.;
+            luma[first + 1] = 1. / 4096.;
+            for i in (first + 5..n).step_by(4) {
+                luma[i] = 1. / 134_217_728.;
+            }
+            for saturation in [1., 1.0f32.next_up(), f32::INFINITY] {
+                let expected = ordered_detail(&luma, &inv, 1., cx, cy, saturation);
+                assert_eq!(expected, 1.);
+                let actual = erased_detail(&luma, &inv, 1., cx, cy, saturation);
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
     }
 
     #[test]

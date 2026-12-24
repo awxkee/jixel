@@ -856,9 +856,21 @@ pub(super) struct LearnedDcRates<'a> {
     pub(super) wp_params: WpParams,
 }
 
+impl LearnedDcRates<'_> {
+    fn plane_lookup(&self, channel: i32, stream: i32) -> crate::lossless::MaLookup {
+        // Fold the fixed channel and stream, keeping the original node id
+        // for both offsets and leaf contexts. The DC tree has at most 512
+        // leaves, so its node indices fit the lookup's context slots.
+        let nodes: Vec<u32> = (0..self.tree.nodes.len() as u32).collect();
+        crate::lossless::MaLookup::new(self.tree, &nodes, channel as u32, stream)
+    }
+}
+
 pub(crate) struct LearnedCost {
     /// Bits per symbol per cluster.
     tables: Vec<Vec<f32>>,
+    /// Complete prices including hybrid extra bits for residuals −32..31.
+    small: Vec<[f32; 64]>,
 }
 
 impl LearnedCost {
@@ -868,6 +880,7 @@ impl LearnedCost {
         }
         let log_tab = f64::from(crate::entropy::ANS_LOG_TAB_SIZE);
         Some(Self {
+            small: Vec::new(),
             tables: code
                 .ans_histograms
                 .iter()
@@ -885,6 +898,28 @@ impl LearnedCost {
                 })
                 .collect(),
         })
+    }
+
+    fn for_refinement(code: &crate::entropy::OwnedEntropyCode) -> Option<Self> {
+        let mut cost = Self::new(code)?;
+        cost.small = (0..code.context_map.len())
+            .map(|ctx| std::array::from_fn(|i| cost.bits(code, ctx as u32, i as i64 - 32)))
+            .collect();
+        Some(cost)
+    }
+
+    #[inline]
+    fn residual_bits(
+        &self,
+        code: &crate::entropy::OwnedEntropyCode,
+        ctx: u32,
+        residual: i64,
+    ) -> f32 {
+        if (-32..32).contains(&residual) {
+            self.small[ctx as usize][(residual + 32) as usize]
+        } else {
+            self.bits(code, ctx, residual)
+        }
     }
 
     /// Bits of `residual` in the cluster of context `ctx`.
@@ -1031,7 +1066,7 @@ pub(super) fn refine_dc_rounding_learned(
     {
         return Ok(false);
     }
-    let Some(cost) = LearnedCost::new(rates.code) else {
+    let Some(cost) = LearnedCost::for_refinement(rates.code) else {
         return Ok(false);
     };
     let inv: [f32; 3] =
@@ -1284,6 +1319,7 @@ fn learned_plane_bits(
 ) -> f64 {
     let mut wp = WpState::new(w);
     wp.reset(w, rates.wp_params);
+    let tree = rates.plane_lookup(chan, stream);
     let mut props = [0i32; crate::ma_tree::NUM_MA_PROPS];
     let mut bits = 0.0f64;
     for y in 0..h {
@@ -1317,11 +1353,11 @@ fn learned_plane_bits(
             let n = learned_props(
                 chan, stream, x, y, w, &above, &above2, west, west_west, wp.wp_prop, &mut props,
             );
-            let (node, pred) = rates.tree.lookup(&props);
+            let (node, pred) = tree.lookup(&props);
             let prediction = crate::lossless::predictor_value(pred, n, wp_pred)
                 + i64::from(rates.offsets[node as usize]);
             let level = i64::from(levels[y * w + x]);
-            bits += f64::from(cost.bits(
+            bits += f64::from(cost.residual_bits(
                 rates.code,
                 rates.leaf_ctx[node as usize],
                 level - prediction,
@@ -1365,6 +1401,7 @@ fn refine_channel_learned(
         predictions,
     } = scratch;
     wp.reset(w, rates.wp_params);
+    let tree = rates.plane_lookup(chan, stream);
     let mut props = [0i32; crate::ma_tree::NUM_MA_PROPS];
     let mut total_bits = 0.0f64;
     for y in 0..h {
@@ -1398,8 +1435,17 @@ fn refine_channel_learned(
                     update: WpUpdate::default(),
                 });
             };
+            // Within half a step, only the current integer and its two
+            // neighbors can pass the error test. Keep the floor/ceiling
+            // order even for a tiny positive target that admits both.
+            const { assert!(DC_RDO_MAX_ERROR == 1.0) };
+            let nearby = (target - current as f32).abs() <= 0.5;
             push(column, current);
-            if target.is_finite() {
+            if nearby {
+                let first = if target > current as f32 { 1 } else { -1 };
+                push(column, current + first);
+                push(column, current - first);
+            } else if target.is_finite() {
                 let [floor, ceil] = dc_rounding_bounds::<NATIVE_ROUND>(target);
                 for candidate in [floor, ceil, current - 1, current + 1] {
                     push(column, candidate);
@@ -1433,10 +1479,10 @@ fn refine_channel_learned(
                 let n = learned_props(
                     chan, stream, x, y, w, &above, &above2, west, west_west, wp.wp_prop, &mut props,
                 );
-                let (node, pred) = rates.tree.lookup(&props);
+                let (node, pred) = tree.lookup(&props);
                 let prediction = crate::lossless::predictor_value(pred, n, wp_pred)
                     + i64::from(rates.offsets[node as usize]);
-                if target.is_finite() {
+                if !nearby && target.is_finite() {
                     push(column, prediction);
                 }
                 predictions.push(TrellisPrediction {
@@ -1457,8 +1503,11 @@ fn refine_channel_learned(
                 let mut winning_prediction = None;
                 let mut winning_bits = 0.0;
                 for (back, p) in predictions.iter().enumerate() {
-                    let bits =
-                        cost.bits(rates.code, p.context, i64::from(node.level) - p.prediction);
+                    let bits = cost.residual_bits(
+                        rates.code,
+                        p.context,
+                        i64::from(node.level) - p.prediction,
+                    );
                     let c = p.path_cost + distortion + lambda * bits;
                     if c < node.cost {
                         node.cost = c;
@@ -1499,6 +1548,41 @@ fn refine_channel_learned(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_dc_residual_prices_match_hybrid_codes() {
+        use crate::entropy::{
+            Histogram, HybridUintConfig, build_ans_code_parts, build_entropy_code_no_cluster,
+        };
+
+        let mut code = build_entropy_code_no_cluster(&[Token::new(0, 0)], 1, &mut Vec::new());
+        let mut hist = Histogram::new();
+        for symbol in 0..40 {
+            for _ in symbol..40 {
+                hist.add(symbol);
+            }
+        }
+        code.ans_histograms = build_ans_code_parts(&[hist], false).0;
+        code.use_prefix_code = false;
+        code.context_map = vec![0, 0];
+        for config in [
+            HybridUintConfig::DEFAULT,
+            HybridUintConfig {
+                split_exponent: 3,
+                msb_in_token: 1,
+                lsb_in_token: 1,
+            },
+        ] {
+            code.hybrid_uint_configs[0] = config;
+            let cost = LearnedCost::for_refinement(&code).unwrap();
+            for residual in -65..=65 {
+                assert_eq!(
+                    cost.residual_bits(&code, 1, residual).to_bits(),
+                    cost.bits(&code, 1, residual).to_bits(),
+                );
+            }
+        }
+    }
 
     fn prices() -> Prices {
         let mut bits = vec![[5.0; ALPHABET_SIZE]; 3 * K_NUM_DC_CONTEXTS];

@@ -790,11 +790,9 @@ impl SourcePlan {
         let rank_layout = layouts.rank_layout();
         let header_bits = |params: WpParams| frame.wp_header_bits(params);
         let rank_presets_deep = effort.tree_rank_deep();
-        // With one source and one preset, retaining a full-resolution
-        // ranking sample cannot overlap another ranking pass. A denser
-        // final budget then visits exactly the same rows.
-        let keep_stages =
-            !effort.tree_fresh_final_samples || (palette.is_none() && !rank_presets_deep);
+        // When ranking a single preset, the final learn can start from
+        // the coarse tree even if the ranking discarded its samples.
+        let keep_stages = !effort.tree_fresh_final_samples || !rank_presets_deep;
         // An ink frame is a palette image by construction: its color planes
         // hold one value per ink, so only the palette source is learned. A
         // two-color palette also stands alone: the RGB source never came
@@ -806,7 +804,9 @@ impl SourcePlan {
         let coarse = |source: &MaSource<'_>, wp_params: WpParams, scratch: &mut CoderScratch| {
             let mode = if rank_presets_deep || !effort.tree_fresh_final_samples {
                 LearnMode::RankAndKeep
-            } else if keep_stages {
+            } else if palette.is_none() {
+                // One source can keep its full-resolution rows without
+                // overlapping the other source's sampling pass.
                 LearnMode::RankKeepStrideOne
             } else {
                 LearnMode::RankOnly
@@ -1014,7 +1014,10 @@ impl SourcePlan {
                 final_layout == layouts.rank_layout()
                     && (budget == rank_sampling
                         || (budget == MA_DENSE_SAMPLING && stage.stride == 1))
-                    && (stage.samples.len() > MA_COARSE_TARGET_SAMPLES
+                    // Above the coarse target both learns use the same
+                    // leaf cap and evenly spaced ordinals, even when the
+                    // ranking kept only the tree.
+                    && (stage.total_samples > MA_COARSE_TARGET_SAMPLES
                         // Sources with post-learn offsets use unpruned best-first growth.
                         || (reuse_complete
                             && stage.leaf_offsets
@@ -1108,7 +1111,7 @@ impl Tournament {
         let mut write = |cand: &LearnedCandidate, scratch: &mut CoderScratch| {
             let mut candidate = BitWriter::new();
             let estimated_savings = write_learned_tree_frame(
-                frame.settings.speed,
+                frame.settings,
                 &source,
                 frame.alpha.is_some(),
                 frame.kind,
@@ -1514,7 +1517,7 @@ impl Tournament {
         let mut write = |cand: &LearnedCandidate, scratch: &mut CoderScratch| {
             let mut candidate = BitWriter::new();
             let estimated_savings = write_learned_tree_frame(
-                frame.settings.speed,
+                frame.settings,
                 source,
                 frame.alpha.is_some(),
                 frame.kind,
@@ -1667,7 +1670,7 @@ impl Tournament {
         );
         let mut candidate = BitWriter::new();
         let estimated_savings = write_learned_tree_frame(
-            frame.settings.speed,
+            frame.settings,
             &mixed,
             frame.alpha.is_some(),
             frame.kind,

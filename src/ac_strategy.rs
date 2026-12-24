@@ -63,7 +63,7 @@ use rate_prices::RatePricesScope;
 
 pub(crate) use selection::{
     Chosen32Cost, FineMosaicScratch, LayoutDpScratch, LeafChoice, Recon64Scratch, SavedChild,
-    ScoreStrips, SquareCosts, aggregate_quant, fill_ac_strategy,
+    ScoreStrips, SquareCosts, aggregate_quant, fill_ac_strategy, fit_and_score_dct8,
 };
 
 const DCT8_ONLY_MAX_DISTANCE: f32 = 0.056_713_393;
@@ -282,6 +282,8 @@ const VLQ_BIAS_RECT32: f32 = 1.180;
 const VLQ_ACCEPT_64: f32 = 0.973;
 const VLQ_ACCEPT_64_RECT: f32 = 0.736;
 
+type SiteBias = ([[f32; 2]; 2], f32);
+
 impl MergeTuning {
     /// Multiplier on the 16x16 (`n` = 16) or 32x32 (`n` = 32) bias at a site.
     #[inline]
@@ -303,44 +305,74 @@ impl MergeTuning {
         fast_exp(k * s)
     }
 
-    /// The 32×32 site and its four 16×16 children share one luma read
-    /// and square per pixel. Accumulate each site's moments in its own
-    /// raster order so the threshold decisions stay bit-for-bit identical.
-    fn site_biases(&self, opsin: &Image3F, x0: usize, y0: usize) -> ([[f32; 2]; 2], f32) {
-        if self.site_k16 == 0.0 && self.site_k32 == 0.0 {
-            return ([[1.0; 2]; 2], 1.0);
+    /// Process adjacent sites together to break up the long dependency
+    /// chains in the moments. Keep only the latest batch for this row.
+    fn site_bias_row<'a>(
+        &'a self,
+        opsin: &'a Image3F,
+        y: usize,
+    ) -> impl FnMut(usize) -> SiteBias + 'a {
+        const BATCH: usize = 4;
+        let mut sites = [([[1.; 2]; 2], 1.); BATCH];
+        let mut start = usize::MAX;
+        move |x| {
+            if self.site_k16 == 0.0 && self.site_k32 == 0.0 {
+                return ([[1.; 2]; 2], 1.);
+            }
+            if x < start || x >= start + 32 * BATCH || !(x - start).is_multiple_of(32) {
+                if x + 32 * BATCH <= opsin.xsize() && y + 32 <= opsin.ysize() {
+                    sites = self.site_biases(opsin, x, y);
+                    start = x;
+                } else if x + 32 <= opsin.xsize() && y + 32 <= opsin.ysize() {
+                    return self.site_biases::<1>(opsin, x, y)[0];
+                } else {
+                    let children = std::array::from_fn(|dy| {
+                        std::array::from_fn(|dx| {
+                            self.site_bias(opsin, x + dx * 16, y + dy * 16, 16)
+                        })
+                    });
+                    return (children, self.site_bias(opsin, x, y, 32));
+                }
+            }
+            sites[(x - start) / 32]
         }
-        if x0 + 32 > opsin.xsize() || y0 + 32 > opsin.ysize() {
-            let children = std::array::from_fn(|y| {
-                std::array::from_fn(|x| self.site_bias(opsin, x0 + x * 16, y0 + y * 16, 16))
-            });
-            return (children, self.site_bias(opsin, x0, y0, 32));
-        }
-        let mut total = [0.0f64; 2];
-        let mut children = [[1.0; 2]; 2];
-        let variance = |[s1, s2]: [f64; 2], n: f64| (s2 / n - (s1 / n).powi(2)).max(0.0) as f32;
-        for (sy, pair) in children.iter_mut().enumerate() {
-            let mut sums = [[0.0f64; 2]; 2];
+    }
+
+    /// A 32×32 site and its four 16×16 children share one luma read and
+    /// square per pixel. Every site's additions remain in raster order.
+    fn site_biases<const N: usize>(&self, opsin: &Image3F, x0: usize, y0: usize) -> [SiteBias; N] {
+        let mut total = [[0.0f64; N]; 2];
+        let mut children = [[[1.0; 2]; 2]; N];
+        let variance = |s1: f64, s2: f64, n: f64| (s2 / n - (s1 / n).powi(2)).max(0.0) as f32;
+        for sy in 0..2 {
+            let mut sums = [[[0.0f64; N]; 2]; 2];
             let top = y0 + sy * 16;
             for y in top..top + 16 {
-                let row = &opsin.plane_row(1, y)[x0..x0 + 32];
-                for (child, span) in sums.iter_mut().zip(row.as_chunks::<16>().0) {
-                    for &v in span {
-                        let v = f64::from(v);
-                        let square = v * v;
-                        child[0] += v;
-                        child[1] += square;
-                        total[0] += v;
-                        total[1] += square;
+                let row = &opsin.plane_row(1, y)[x0..x0 + N * 32];
+                for (sx, child) in sums.iter_mut().enumerate() {
+                    for x in sx * 16..sx * 16 + 16 {
+                        for i in 0..N {
+                            let v = f64::from(row[i * 32 + x]);
+                            let square = v * v;
+                            child[0][i] += v;
+                            child[1][i] += square;
+                            total[0][i] += v;
+                            total[1][i] += square;
+                        }
                     }
                 }
             }
-            *pair = sums.map(|s| Self::variance_bias(variance(s, 256.0), self.site_k16));
+            for i in 0..N {
+                children[i][sy] = sums
+                    .map(|s| Self::variance_bias(variance(s[0][i], s[1][i], 256.0), self.site_k16));
+            }
         }
-        (
-            children,
-            Self::variance_bias(variance(total, 1024.0), self.site_k32),
-        )
+        std::array::from_fn(|i| {
+            (
+                children[i],
+                Self::variance_bias(variance(total[0][i], total[1][i], 1024.0), self.site_k32),
+            )
+        })
     }
 
     pub(crate) fn new(distance: f32, arbiter: crate::Arbiter, speed: crate::Speed) -> Self {
@@ -1247,7 +1279,15 @@ fn coefficient_rebase(prices: Option<&RatePrices>, strategy: u8) -> bool {
 
 #[inline]
 fn inverse_matrix_for(ctx: &EncodingContext, strategy: u8, channel: usize) -> &[f32] {
-    let matrices = ctx.matrices();
+    inverse_matrix_from(ctx.matrices(), strategy, channel)
+}
+
+#[inline]
+fn inverse_matrix_from(
+    matrices: &crate::quant_weights::DequantMatrices,
+    strategy: u8,
+    channel: usize,
+) -> &[f32] {
     match strategy {
         STRATEGY_DCT => &matrices.inv_matrix(channel)[..],
         STRATEGY_IDENTITY => &matrices.inv_matrix_identity(channel)[..],
@@ -1268,7 +1308,15 @@ fn inverse_matrix_for(ctx: &EncodingContext, strategy: u8, channel: usize) -> &[
 /// The forward matrix of [`inverse_matrix_for`] (same strategy mapping).
 #[inline]
 fn matrix_for(ctx: &EncodingContext, strategy: u8, channel: usize) -> &[f32] {
-    let matrices = ctx.matrices();
+    matrix_from(ctx.matrices(), strategy, channel)
+}
+
+#[inline]
+fn matrix_from(
+    matrices: &crate::quant_weights::DequantMatrices,
+    strategy: u8,
+    channel: usize,
+) -> &[f32] {
     match strategy {
         STRATEGY_DCT => &matrices.matrix(channel)[..],
         STRATEGY_IDENTITY => &matrices.matrix_identity(channel)[..],
@@ -1309,10 +1357,35 @@ fn coefficient_dist_and_rate(
     }) {
         return (d * visible, r);
     }
+    let (d, r) = fixed_dist_and_rate(
+        ctx,
+        strategy,
+        coeffs.each_ref().map(|c| &c[..size]),
+        qac,
+        qm_mult_x,
+        distance,
+        cx,
+        cy,
+    );
+    (d * visible, r)
+}
+
+#[inline]
+fn fixed_dist_and_rate(
+    ctx: &EncodingContext,
+    strategy: u8,
+    coeffs: [&[f32]; 3],
+    qac: f32,
+    qm_mult_x: f32,
+    distance: f32,
+    cx: usize,
+    cy: usize,
+) -> (f32, f32) {
+    let matrices = ctx.matrices();
     let mut d_total = 0.0f32;
     let mut r_total = 0.0f32;
     let scan_pos = crate::coeff_order::scan_pos_lut(cx * 8, cy * 8);
-    for c in 0..3 {
+    for (c, coeff) in coeffs.into_iter().enumerate() {
         let qm_mult = if c == 0 {
             qm_mult_x
         } else if c == 2 {
@@ -1324,8 +1397,8 @@ fn coefficient_dist_and_rate(
             ctx.sse_and_rate,
             ctx.rate_log2_lut,
             scan_pos,
-            &coeffs[c][..size],
-            inverse_matrix_for(ctx, strategy, c),
+            coeff,
+            inverse_matrix_from(matrices, strategy, c),
             c,
             ctx.dequant_bias(c),
             qac,
@@ -1337,7 +1410,7 @@ fn coefficient_dist_and_rate(
         d_total += ctx.channel_weight(c) * d;
         r_total += r;
     }
-    (d_total * visible, r_total)
+    (d_total, r_total)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1479,6 +1552,7 @@ fn recon_input<'a>(
     keep_spatial_errors: bool,
     compute_rate: bool,
 ) -> ReconDistInput<'a> {
+    let matrices = ctx.matrices();
     ReconDistInput {
         idct: ctx.idct,
         quantization: ReconQuantization {
@@ -1490,14 +1564,14 @@ fn recon_input<'a>(
             rate_log2_lut: ctx.rate_log2_lut,
             coeffs: [&coeffs[0], &coeffs[1], &coeffs[2]],
             inverse_matrices: [
-                inverse_matrix_for(ctx, strategy, 0),
-                inverse_matrix_for(ctx, strategy, 1),
-                inverse_matrix_for(ctx, strategy, 2),
+                inverse_matrix_from(matrices, strategy, 0),
+                inverse_matrix_from(matrices, strategy, 1),
+                inverse_matrix_from(matrices, strategy, 2),
             ],
             matrices: [
-                matrix_for(ctx, strategy, 0),
-                matrix_for(ctx, strategy, 1),
-                matrix_for(ctx, strategy, 2),
+                matrix_from(matrices, strategy, 0),
+                matrix_from(matrices, strategy, 1),
+                matrix_from(matrices, strategy, 2),
             ],
             qac,
             qm_mult_x,

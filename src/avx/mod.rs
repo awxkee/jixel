@@ -73,12 +73,12 @@ pub(crate) use dc_ops::{
 pub(crate) use dct::{
     dc_from_dct8x32_avx2, dc_from_dct16x32_avx2, dc_from_dct32x16_avx2, dc_from_dct32x32_avx2,
     dc_from_dct32x64_avx2, dc_from_dct64x32_avx2, dc_from_dct64x64_avx2, dct2x2_8x8_avx2,
-    dct4x4_avx2, dct4x8_avx2, dct8x4_avx2, dct8x8_avx2, dct8x16_avx2, dct8x32_avx2, dct16x8_avx2,
-    dct16x16_avx2, dct16x32_avx2, dct32x8_avx2, dct32x16_avx2, dct32x32_avx2, dct32x64_avx2,
-    dct64x32_avx2, dct64x64_avx2, identity8x8_avx2, inv_dct2x2_8x8_avx2, inv_dct8x8_avx2,
-    inv_dct8x16_avx2, inv_dct8x32_avx2, inv_dct16x8_avx2, inv_dct16x16_avx2, inv_dct16x32_avx2,
-    inv_dct32x8_avx2, inv_dct32x16_avx2, inv_dct32x32_avx2, inv_dct32x64_avx2, inv_dct64x32_avx2,
-    inv_dct64x64_avx2, inv_identity8x8_avx2,
+    dct4x4_avx2, dct4x8_avx2, dct8x4_avx2, dct8x8_avx2, dct8x16_avx2, dct8x32_avx2, dct16_row_avx2,
+    dct16x8_avx2, dct16x16_avx2, dct16x32_avx2, dct32x8_avx2, dct32x16_avx2, dct32x32_avx2,
+    dct32x64_avx2, dct64x32_avx2, dct64x64_avx2, identity8x8_avx2, inv_dct2x2_8x8_avx2,
+    inv_dct8x8_avx2, inv_dct8x16_avx2, inv_dct8x32_avx2, inv_dct16x8_avx2, inv_dct16x16_avx2,
+    inv_dct16x32_avx2, inv_dct32x8_avx2, inv_dct32x16_avx2, inv_dct32x32_avx2, inv_dct32x64_avx2,
+    inv_dct64x32_avx2, inv_dct64x64_avx2, inv_identity8x8_avx2,
 };
 #[cfg(feature = "extraslow")]
 pub(crate) use dct::{
@@ -105,6 +105,7 @@ pub(crate) use modular::{
     tokenize_alpha_u16_first_row_avx2, tokenize_alpha_u16_interior_avx2,
 };
 pub(crate) use noise::{noise_laplacian_stats_avx2, noise_shrink_avx2, noise_texture_score_avx2};
+pub(crate) use quant::quantize_dct8_avx2;
 pub(crate) use quant::{
     dequantize_y_avx2, quantize_block_ac_avx2, quantize_dc_avx2, quantize_dc_cfl_avx2,
     quantize_dc_cfl_i32_avx2, quantize_dc_i32_avx2,
@@ -113,7 +114,7 @@ pub(crate) use quantize_xyb::{
     quantize_xyb_channels_avx2, quantize_xyb_tile_colors_avx2, round_lattice_pow2_avx2,
 };
 pub(crate) use xyb::xyb_lattice_avx2;
-pub(crate) use xyb::{to_linear_rows_avx2, to_xyb_avx2_band};
+pub(crate) use xyb::{rgb8_to_xyb_avx2, to_linear_rows_avx2, to_xyb_avx2_band};
 pub(crate) use yellow_opsin::sampled_b_gradient_ratio_avx2;
 pub(crate) use ytob::{accumulate_ytob_weights_avx2, fill_ytob_residuals_avx2, fill_ytob_row_avx2};
 

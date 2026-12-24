@@ -122,10 +122,13 @@ fn halley_cbrt<const SCALAR_ORDER: bool>(x: float32x4_t, a: float32x4_t) -> floa
 #[inline]
 #[target_feature(enable = "neon")]
 fn integer_pow_1_3(hx: uint32x4_t) -> uint32x4_t {
-    let scale = vdupq_n_u32(341);
-    let hi = vshrq_n_u64::<10>(vmull_high_u32(hx, scale));
-    let lo = vshrq_n_u64::<10>(vmull_u32(vget_low_u32(hx), vget_low_u32(scale)));
-    vcombine_u32(vmovn_u64(lo), vmovn_u64(hi))
+    // SQDMULH(x, 341 << 21) computes floor(x * 341 / 1024).
+    // Center unsigned inputs at 2^31 to preserve even signed NaN payloads.
+    // The correction folds into the seed bias below.
+    const SCALE: i32 = 341 << 21;
+    let centered = veorq_u32(hx, vdupq_n_u32(1 << 31));
+    let product = vqdmulhq_n_s32(vreinterpretq_s32_u32(centered), SCALE);
+    vreinterpretq_u32_s32(vaddq_s32(product, vdupq_n_s32(SCALE)))
 }
 
 #[inline]
@@ -152,12 +155,12 @@ pub(crate) fn vcbrtq_fast3_positive_f32(
     a1: float32x4_t,
     a2: float32x4_t,
 ) -> (float32x4_t, float32x4_t, float32x4_t) {
-    cbrt3_positive_f32::<false>(a0, a1, a2)
+    cbrt3_positive_f32::<false, false>(a0, a1, a2)
 }
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn cbrt3_positive_f32<const SCALAR_ORDER: bool>(
+fn cbrt3_positive_f32<const SCALAR_ORDER: bool, const POSITIVE: bool>(
     a0: float32x4_t,
     a1: float32x4_t,
     a2: float32x4_t,
@@ -174,6 +177,9 @@ fn cbrt3_positive_f32<const SCALAR_ORDER: bool>(
     x1 = halley_cbrt::<SCALAR_ORDER>(x1, a1);
     x2 = halley_cbrt::<SCALAR_ORDER>(x2, a2);
 
+    if POSITIVE {
+        return (x0, x1, x2);
+    }
     let zero = vdupq_n_f32(0.0);
     x0 = vbslq_f32(vceqq_f32(a0, zero), zero, x0);
     x1 = vbslq_f32(vceqq_f32(a1, zero), zero, x1);
@@ -188,6 +194,17 @@ fn cbrt3_positive_f32<const SCALAR_ORDER: bool>(
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn rgb_to_xyb_f32x4_neon<const SCALAR_ORDER: bool>(
+    m: &XybMatrix,
+    r: float32x4_t,
+    g: float32x4_t,
+    b: float32x4_t,
+) -> (float32x4_t, float32x4_t, float32x4_t) {
+    rgb_to_xyb::<SCALAR_ORDER, false>(m, r, g, b)
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn rgb_to_xyb<const SCALAR_ORDER: bool, const POSITIVE: bool>(
     m: &XybMatrix,
     r: float32x4_t,
     g: float32x4_t,
@@ -212,13 +229,13 @@ pub(super) fn rgb_to_xyb_f32x4_neon<const SCALAR_ORDER: bool>(
         mixed0 = vmaxnmq_f32(mixed0, zero);
         mixed1 = vmaxnmq_f32(mixed1, zero);
         mixed2 = vmaxnmq_f32(mixed2, zero);
-    } else {
+    } else if !POSITIVE {
         mixed0 = vmaxq_f32(mixed0, zero);
         mixed1 = vmaxq_f32(mixed1, zero);
         mixed2 = vmaxq_f32(mixed2, zero);
     }
 
-    let (tm0, tm1, tm2) = cbrt3_positive_f32::<SCALAR_ORDER>(mixed0, mixed1, mixed2);
+    let (tm0, tm1, tm2) = cbrt3_positive_f32::<SCALAR_ORDER, POSITIVE>(mixed0, mixed1, mixed2);
 
     let neg_bias = vdupq_n_f32(NEG_BIAS_CBRT);
     let tm0 = vaddq_f32(tm0, neg_bias);
@@ -270,76 +287,92 @@ pub(crate) fn xyb_lattice_neon(
     r.len() * 4
 }
 
-/// Transform one row-band into separate output planes.
 #[target_feature(enable = "neon")]
-pub(crate) fn to_xyb_neon_band(
+pub(crate) fn rgb8_to_xyb_neon(
     m: &XybMatrix,
-    input: [&[f32]; 3],
-    output: [&mut [f32]; 3],
-    w: usize,
+    lut: &[f32; 256],
+    src: &[[u8; 3]],
+    dst: [&mut [f32]; 3],
 ) {
-    let [rp, gp, bp] = input;
-    let [xp, yp, out_bp] = output;
-    for (((((r_row, g_row), b_row), x_row), y_row), out_b_row) in rp
-        .chunks_exact(w)
-        .zip(gp.chunks_exact(w))
-        .zip(bp.chunks_exact(w))
-        .zip(xp.chunks_exact_mut(w))
-        .zip(yp.chunks_exact_mut(w))
-        .zip(out_bp.chunks_exact_mut(w))
-    {
-        let (r_chunks, r_tail) = r_row.as_chunks::<4>();
-        let (g_chunks, g_tail) = g_row.as_chunks::<4>();
-        let (b_chunks, b_tail) = b_row.as_chunks::<4>();
-        let (x_chunks, x_tail) = x_row.as_chunks_mut::<4>();
-        let (y_chunks, y_tail) = y_row.as_chunks_mut::<4>();
-        let (out_b_chunks, out_b_tail) = out_b_row.as_chunks_mut::<4>();
-
-        for (((((r4, g4), b4), x4), y4), out_b4) in r_chunks
-            .iter()
-            .zip(g_chunks.iter())
-            .zip(b_chunks.iter())
-            .zip(x_chunks.iter_mut())
-            .zip(y_chunks.iter_mut())
-            .zip(out_b_chunks.iter_mut())
-        {
-            let r = unsafe { vld1q_f32(r4.as_ptr()) };
-            let g = unsafe { vld1q_f32(g4.as_ptr()) };
-            let b = unsafe { vld1q_f32(b4.as_ptr()) };
-
-            let (xv, yv, bv) = rgb_to_xyb_f32x4_neon::<false>(m, r, g, b);
-
-            unsafe {
-                vst1q_f32(x4.as_mut_ptr(), xv);
-                vst1q_f32(y4.as_mut_ptr(), yv);
-                vst1q_f32(out_b4.as_mut_ptr(), bv);
-            }
+    rgb8_to_xyb_band::<4>(lut, src, dst, |r, g, b| {
+        // SAFETY: each local array holds a complete SIMD vector.
+        unsafe {
+            let (x, y, b) = rgb_to_xyb::<false, true>(
+                m,
+                vld1q_f32(r.as_ptr()),
+                vld1q_f32(g.as_ptr()),
+                vld1q_f32(b.as_ptr()),
+            );
+            [x, y, b].map(|v| {
+                let mut out = [0f32; 4];
+                vst1q_f32(out.as_mut_ptr(), v);
+                out
+            })
         }
+    });
+}
 
-        if !r_tail.is_empty() {
-            let mut r4: [f32; 4] = [0.; 4];
-            let mut g4: [f32; 4] = [0.; 4];
-            let mut b4: [f32; 4] = [0.; 4];
-            r4[..r_tail.len()].copy_from_slice(r_tail);
-            g4[..g_tail.len()].copy_from_slice(g_tail);
-            b4[..b_tail.len()].copy_from_slice(b_tail);
-            let r = unsafe { vld1q_f32(r4.as_ptr()) };
-            let g = unsafe { vld1q_f32(g4.as_ptr()) };
-            let b = unsafe { vld1q_f32(b4.as_ptr()) };
+/// Transform a contiguous row band in place, loading each RGB vector before storing XYB.
+#[target_feature(enable = "neon")]
+pub(crate) fn to_xyb_neon_band(m: &XybMatrix, [r, g, b]: [&mut [f32]; 3]) {
+    assert_eq!(r.len(), g.len());
+    assert_eq!(r.len(), b.len());
+    let (r_chunks, r_tail) = r.as_chunks_mut::<4>();
+    let (g_chunks, g_tail) = g.as_chunks_mut::<4>();
+    let (b_chunks, b_tail) = b.as_chunks_mut::<4>();
 
-            let (xv, yv, bv) = rgb_to_xyb_f32x4_neon::<false>(m, r, g, b);
+    for ((r4, g4), b4) in r_chunks.iter_mut().zip(g_chunks).zip(b_chunks) {
+        let r = unsafe { vld1q_f32(r4.as_ptr()) };
+        let g = unsafe { vld1q_f32(g4.as_ptr()) };
+        let b = unsafe { vld1q_f32(b4.as_ptr()) };
 
-            unsafe {
-                vst1q_f32(r4.as_mut_ptr(), xv);
-                vst1q_f32(g4.as_mut_ptr(), yv);
-                vst1q_f32(b4.as_mut_ptr(), bv);
-            }
+        let (xv, yv, bv) = rgb_to_xyb_f32x4_neon::<false>(m, r, g, b);
 
-            x_tail.copy_from_slice(&r4[..r_tail.len()]);
-            y_tail.copy_from_slice(&g4[..g_tail.len()]);
-            out_b_tail.copy_from_slice(&b4[..b_tail.len()]);
+        unsafe {
+            vst1q_f32(r4.as_mut_ptr(), xv);
+            vst1q_f32(g4.as_mut_ptr(), yv);
+            vst1q_f32(b4.as_mut_ptr(), bv);
         }
     }
+
+    if !r_tail.is_empty() {
+        let mut r4: [f32; 4] = [0.; 4];
+        let mut g4: [f32; 4] = [0.; 4];
+        let mut b4: [f32; 4] = [0.; 4];
+        r4[..r_tail.len()].copy_from_slice(r_tail);
+        g4[..g_tail.len()].copy_from_slice(g_tail);
+        b4[..b_tail.len()].copy_from_slice(b_tail);
+        let r = unsafe { vld1q_f32(r4.as_ptr()) };
+        let g = unsafe { vld1q_f32(g4.as_ptr()) };
+        let b = unsafe { vld1q_f32(b4.as_ptr()) };
+
+        let (xv, yv, bv) = rgb_to_xyb_f32x4_neon::<false>(m, r, g, b);
+
+        unsafe {
+            vst1q_f32(r4.as_mut_ptr(), xv);
+            vst1q_f32(g4.as_mut_ptr(), yv);
+            vst1q_f32(b4.as_mut_ptr(), bv);
+        }
+
+        r_tail.copy_from_slice(&r4[..r_tail.len()]);
+        g_tail.copy_from_slice(&g4[..g_tail.len()]);
+        b_tail.copy_from_slice(&b4[..b_tail.len()]);
+    }
+}
+
+#[test]
+fn positive_cbrt_seed_matches_integer_formula() {
+    crate::xyb::check_cbrt_seed_bits::<4>(|input, scalar| unsafe {
+        let x = vld1q_f32(input.as_ptr());
+        let value = if scalar {
+            cbrt_seed_positive_f32::<true>(x)
+        } else {
+            cbrt_seed_positive_f32::<false>(x)
+        };
+        let mut out = [0.0; 4];
+        vst1q_f32(out.as_mut_ptr(), value);
+        out
+    });
 }
 
 #[cfg(test)]
@@ -409,13 +442,10 @@ mod tests {
                         [s, rng(&mut state), rng(&mut state) * 0.5]
                     })
                     .collect();
-                let r: Vec<f32> = src.iter().map(|p| p[0]).collect();
-                let g: Vec<f32> = src.iter().map(|p| p[1]).collect();
-                let b: Vec<f32> = src.iter().map(|p| p[2]).collect();
-                let mut x = vec![0.0; n];
-                let mut y = vec![0.0; n];
-                let mut out_b = vec![0.0; n];
-                unsafe { to_xyb_neon_band(m, [&r, &g, &b], [&mut x, &mut y, &mut out_b], w) };
+                let mut x: Vec<f32> = src.iter().map(|p| p[0]).collect();
+                let mut y: Vec<f32> = src.iter().map(|p| p[1]).collect();
+                let mut out_b: Vec<f32> = src.iter().map(|p| p[2]).collect();
+                unsafe { to_xyb_neon_band(m, [&mut x, &mut y, &mut out_b]) };
                 for (i, p) in src.iter().enumerate() {
                     let (want_x, want_y, want_b) = rgb_to_xyb_pixel_f32(m, p[0], p[1], p[2]);
                     for (got, want, name) in [

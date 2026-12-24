@@ -50,7 +50,14 @@ pub(crate) fn sse_and_rate_neon<const BIASED: bool>(
     thr: &[f32; 4],
     scan_pos: &[u32],
 ) -> (f32, usize, f32, u32) {
-    sse_and_rate_neon_impl::<BIASED, false>(
+    let score = match (width, height, half, cx, cy) {
+        (8, 8, 4, 1, 1) => sse_and_rate_neon_impl::<BIASED, false, 1, 1>,
+        (16, 8, 8, 2, 1) => sse_and_rate_neon_impl::<BIASED, false, 2, 1>,
+        (16, 16, 8, 2, 2) => sse_and_rate_neon_impl::<BIASED, false, 2, 2>,
+        (32, 32, 16, 4, 4) => sse_and_rate_neon_impl::<BIASED, false, 4, 4>,
+        _ => sse_and_rate_neon_impl::<BIASED, false, 0, 0>,
+    };
+    score(
         coeff,
         inv_matrix,
         q_scaled,
@@ -69,7 +76,12 @@ pub(crate) fn sse_and_rate_neon<const BIASED: bool>(
 
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "neon")]
-pub(crate) fn sse_and_rate_neon_impl<const BIASED: bool, const SAVE_LEVELS: bool>(
+pub(crate) fn sse_and_rate_neon_impl<
+    const BIASED: bool,
+    const SAVE_LEVELS: bool,
+    const X: usize,
+    const Y: usize,
+>(
     coeff: &[f32],
     inv_matrix: &[f32],
     q_scaled: f32,
@@ -84,6 +96,14 @@ pub(crate) fn sse_and_rate_neon_impl<const BIASED: bool, const SAVE_LEVELS: bool
     scan_pos: &[u32],
     levels: &mut [i32],
 ) -> (f32, usize, f32, u32) {
+    // Specialize the threshold and LLF geometry of the four common
+    // coefficient scores. Zero selects the general path for other
+    // shapes and the level-saving quantizer.
+    let (width, height, half, cx, cy) = if X == 0 {
+        (width, height, half, cx, cy)
+    } else {
+        (8 * X, 8 * Y, 4 * X, X, Y)
+    };
     let n = width
         .checked_mul(height)
         .expect("coefficient size overflow");
@@ -115,7 +135,7 @@ pub(crate) fn sse_and_rate_neon_impl<const BIASED: bool, const SAVE_LEVELS: bool
     // checks above cover the same range in scan_pos or levels.
     let split = width * (height / 2);
     let llf_end = width * cy.min(height);
-    let mut x = 0usize;
+    let mut next_x = 0usize;
     for (i, (coeff, inv_matrix)) in coeff[..n]
         .as_chunks::<8>()
         .0
@@ -124,6 +144,7 @@ pub(crate) fn sse_and_rate_neon_impl<const BIASED: bool, const SAVE_LEVELS: bool
         .enumerate()
     {
         let offset = i * 8;
+        let x = if X == 0 { next_x } else { offset % width };
         let yfix = if offset >= split { 2 } else { 0 };
         let thr0 = vdupq_n_f32(thr[yfix + usize::from(x >= half)]);
         let thr1 = vdupq_n_f32(thr[yfix + usize::from(x + 4 >= half)]);
@@ -146,10 +167,12 @@ pub(crate) fn sse_and_rate_neon_impl<const BIASED: bool, const SAVE_LEVELS: bool
         let rate0 = vcageq_f32(a0, thr0);
         let rate1 = vcageq_f32(a1, thr1);
 
+        // Comparison lanes are 0 or -1. At most four contribute to
+        // the sum, so even a wrapping sum is zero only for an empty mask.
         // Empty pairs only need their squared error and zero levels.
         let mut levels0 = vdupq_n_s32(0);
         let mut levels1 = vdupq_n_s32(0);
-        let (d0, d1) = if vmaxvq_u32(vorrq_u32(rate0, rate1)) != 0 {
+        let (d0, d1) = if vaddvq_u32(vorrq_u32(rate0, rate1)) != 0 {
             nz_acc = vsubq_u32(vsubq_u32(nz_acc, rate0), rate1);
             let q0 = vbslq_f32(rate0, vrndaq_f32(a0), zero);
             let q1 = vbslq_f32(rate1, vrndaq_f32(a1), zero);
@@ -159,35 +182,35 @@ pub(crate) fn sse_and_rate_neon_impl<const BIASED: bool, const SAVE_LEVELS: bool
             }
             let absq0 = vabsq_f32(q0);
             let absq1 = vabsq_f32(q1);
-            let lk0 = SmallLevelIndex::new(absq0);
-            let lk1 = SmallLevelIndex::new(absq1);
-            let mut dq0 = if BIASED {
-                tables.dequantized(lk0, q0)
+            let (dq0, dq1, lg0, lg1) = if vaddvq_u32(vcgeq_f32(
+                vmaxq_f32(absq0, absq1),
+                vdupq_n_f32(crate::group::SMALL_LEVELS as f32),
+            )) != 0
+            {
+                large_levels::<BIASED, SAVE_LEVELS>(q0, q1, &bias)
             } else {
-                q0
+                let lk0 = SmallLevelIndex::new(absq0);
+                let lk1 = SmallLevelIndex::new(absq1);
+                (
+                    if BIASED {
+                        tables.dequantized(lk0, q0)
+                    } else {
+                        q0
+                    },
+                    if BIASED {
+                        tables.dequantized(lk1, q1)
+                    } else {
+                        q1
+                    },
+                    tables.log2p1(lk0),
+                    tables.log2p1(lk1),
+                )
             };
-            let mut dq1 = if BIASED {
-                tables.dequantized(lk1, q1)
-            } else {
-                q1
-            };
-            let mut lg0 = tables.log2p1(lk0);
-            let mut lg1 = tables.log2p1(lk1);
-            if vmaxvq_u32(vorrq_u32(lk0.big, lk1.big)) != 0 {
-                if BIASED {
-                    dq0 = vbslq_f32(lk0.big, neon_dequantized_level_f32(q0, bias), dq0);
-                    dq1 = vbslq_f32(lk1.big, neon_dequantized_level_f32(q1, bias), dq1);
-                }
-                if !SAVE_LEVELS {
-                    lg0 = vbslq_f32(lk0.big, neon_log2p1_f32(absq0), lg0);
-                    lg1 = vbslq_f32(lk1.big, neon_log2p1_f32(absq1), lg1);
-                }
-            }
             if !SAVE_LEVELS {
                 // Same lane order as one vector at a time, so the sums
                 // round identically.
-                mag_acc = vaddq_f32(mag_acc, vbslq_f32(rate0, lg0, zero));
-                mag_acc = vaddq_f32(mag_acc, vbslq_f32(rate1, lg1, zero));
+                mag_acc = vaddq_f32(mag_acc, lg0);
+                mag_acc = vaddq_f32(mag_acc, lg1);
                 // Scan position of the nonzeros (LLF slots are never
                 // nonzero here, so masked-to-zero lanes are neutral).
                 let sv = unsafe { scan_pos.as_ptr().add(offset) };
@@ -208,7 +231,7 @@ pub(crate) fn sse_and_rate_neon_impl<const BIASED: bool, const SAVE_LEVELS: bool
             unsafe { vst1q_s32(out, levels0) };
             unsafe { vst1q_s32(out.add(4), levels1) };
         }
-        x = if x + 8 == width { 0 } else { x + 8 };
+        next_x = if x + 8 == width { 0 } else { x + 8 };
     }
     (
         vaddvq_f32(sse_acc),
@@ -216,6 +239,34 @@ pub(crate) fn sse_and_rate_neon_impl<const BIASED: bool, const SAVE_LEVELS: bool
         vaddvq_f32(mag_acc),
         vmaxvq_u32(scan_acc),
     )
+}
+
+// Large levels are rare. Keep the division and logarithm, including
+// their constants, out of the specialized loops. The small tables are
+// generated with the same arithmetic for every other lane in the pair.
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "neon")]
+pub(super) fn large_levels<const BIASED: bool, const SAVE_LEVELS: bool>(
+    q0: float32x4_t,
+    q1: float32x4_t,
+    bias: &crate::group::DequantBias,
+) -> (float32x4_t, float32x4_t, float32x4_t, float32x4_t) {
+    let dq = |q| {
+        if BIASED {
+            neon_dequantized_level_f32(q, *bias)
+        } else {
+            q
+        }
+    };
+    let log = |q| {
+        if SAVE_LEVELS {
+            vdupq_n_f32(0.0)
+        } else {
+            neon_log2p1_f32(vabsq_f32(q))
+        }
+    };
+    (dq(q0), dq(q1), log(q0), log(q1))
 }
 
 /// Spline trials price a single DCT8 plane and ignore only DC. Ties
@@ -305,11 +356,12 @@ static LOG2P1_SMALL: std::sync::LazyLock<[f32; crate::group::SMALL_LEVELS]> =
         })
     });
 
-/// Byte indices of four integer levels into a 16-entry `f32` table, with the
-/// lanes at or above 16 flagged (they index past the table and read zero).
+/// Byte indices of four integer levels into a 16-entry `f32` table.
+/// Out-of-range lanes read zero. Spline scoring also needs their mask.
 #[derive(Clone, Copy)]
 pub(crate) struct SmallLevelIndex {
     bytes: uint8x16_t,
+    #[cfg(feature = "splines")]
     pub(crate) big: uint32x4_t,
 }
 
@@ -328,6 +380,7 @@ impl SmallLevelIndex {
         );
         Self {
             bytes: vreinterpretq_u8_u32(bytes),
+            #[cfg(feature = "splines")]
             big: vceqq_u32(k, sixteen),
         }
     }

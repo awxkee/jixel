@@ -136,24 +136,21 @@ fn halley_cbrt_sse41<const SCALAR_ORDER: bool>(x: __m128, a: __m128) -> __m128 {
 #[inline]
 #[target_feature(enable = "sse4.1")]
 fn integer_pow_1_3_sse41<const SCALAR_ORDER: bool>(hx: __m128i) -> __m128i {
+    // Prescale the fast multiplier so the high word is exactly
+    // floor(hx * 341 / 1024). Odd results are already in position.
     let scale = _mm_set1_epi32(if SCALAR_ORDER {
         0xaaaa_aaabu32 as i32
     } else {
-        341
+        341 << 22
     });
-    let even64 = _mm_mul_epu32(hx, scale);
-    let odd64 = _mm_mul_epu32(_mm_srli_epi64::<32>(hx), scale);
-    let (even, odd) = if SCALAR_ORDER {
-        (_mm_srli_epi64::<33>(even64), _mm_srli_epi64::<33>(odd64))
+    let even = _mm_mul_epu32(hx, scale);
+    let odd = _mm_mul_epu32(_mm_srli_epi64::<32>(hx), scale);
+    let high = _mm_blend_epi16::<0xcc>(_mm_srli_epi64::<32>(even), odd);
+    if SCALAR_ORDER {
+        _mm_srli_epi32::<1>(high)
     } else {
-        (_mm_srli_epi64::<10>(even64), _mm_srli_epi64::<10>(odd64))
-    };
-    let odd = _mm_slli_epi64::<32>(odd);
-
-    // even: [r0, 0,  r2, 0]
-    // odd:  [0,  r1, 0,  r3]
-    // out:  [r0, r1, r2, r3]
-    _mm_or_si128(even, odd)
+        high
+    }
 }
 
 #[inline]
@@ -177,12 +174,12 @@ pub(crate) fn vcbrt_fast3_positive_sse41(
     a1: __m128,
     a2: __m128,
 ) -> (__m128, __m128, __m128) {
-    cbrt3_positive_sse41::<false>(a0, a1, a2)
+    cbrt3_positive_sse41::<false, false>(a0, a1, a2)
 }
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-fn cbrt3_positive_sse41<const SCALAR_ORDER: bool>(
+fn cbrt3_positive_sse41<const SCALAR_ORDER: bool, const POSITIVE: bool>(
     a0: __m128,
     a1: __m128,
     a2: __m128,
@@ -199,6 +196,10 @@ fn cbrt3_positive_sse41<const SCALAR_ORDER: bool>(
     x1 = halley_cbrt_sse41::<SCALAR_ORDER>(x1, a1);
     x2 = halley_cbrt_sse41::<SCALAR_ORDER>(x2, a2);
 
+    if POSITIVE {
+        return (x0, x1, x2);
+    }
+
     let zero = _mm_setzero_ps();
     x0 = _mm_blendv_ps(x0, zero, _mm_cmpeq_ps(a0, zero));
     x1 = _mm_blendv_ps(x1, zero, _mm_cmpeq_ps(a1, zero));
@@ -209,7 +210,7 @@ fn cbrt3_positive_sse41<const SCALAR_ORDER: bool>(
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-fn rgb_to_xyb_f32x4_sse41<const SCALAR_ORDER: bool>(
+fn rgb_to_xyb_f32x4_sse41<const SCALAR_ORDER: bool, const POSITIVE: bool>(
     m: &XybMatrix,
     r: __m128,
     g: __m128,
@@ -232,13 +233,15 @@ fn rgb_to_xyb_f32x4_sse41<const SCALAR_ORDER: bool>(
     mixed2 = _mm_add_ps(mixed2, _mm_mul_ps(g, _mm_set1_ps(m.fwd[7])));
     mixed2 = _mm_add_ps(mixed2, _mm_mul_ps(r, _mm_set1_ps(m.fwd[6])));
 
-    let zero = _mm_setzero_ps();
+    if !POSITIVE {
+        let zero = _mm_setzero_ps();
 
-    mixed0 = _mm_max_ps(mixed0, zero);
-    mixed1 = _mm_max_ps(mixed1, zero);
-    mixed2 = _mm_max_ps(mixed2, zero);
+        mixed0 = _mm_max_ps(mixed0, zero);
+        mixed1 = _mm_max_ps(mixed1, zero);
+        mixed2 = _mm_max_ps(mixed2, zero);
+    }
 
-    let (tm0, tm1, tm2) = cbrt3_positive_sse41::<SCALAR_ORDER>(mixed0, mixed1, mixed2);
+    let (tm0, tm1, tm2) = cbrt3_positive_sse41::<SCALAR_ORDER, POSITIVE>(mixed0, mixed1, mixed2);
 
     let neg_bias = _mm_set1_ps(NEG_BIAS_CBRT);
 
@@ -279,7 +282,7 @@ pub(crate) fn xyb_lattice_sse41(
         let r = unsafe { _mm_loadu_ps(r.as_ptr()) };
         let g = unsafe { _mm_loadu_ps(g.as_ptr()) };
         let b = unsafe { _mm_loadu_ps(b.as_ptr()) };
-        let (x, y, b) = rgb_to_xyb_f32x4_sse41::<true>(m, r, g, b);
+        let (x, y, b) = rgb_to_xyb_f32x4_sse41::<true, false>(m, r, g, b);
         let y = round_ties_away_i32(_mm_mul_ps(y, sy));
         let x = round_ties_away_i32(_mm_mul_ps(x, sx));
         let b_minus_y = _mm_sub_epi32(round_ties_away_i32(_mm_mul_ps(b, sb)), y);
@@ -293,76 +296,95 @@ pub(crate) fn xyb_lattice_sse41(
     r.len() * 4
 }
 
-/// Transform one row-band into separate output planes.
 #[target_feature(enable = "sse4.1")]
-pub(crate) fn to_xyb_sse41_band(
+pub(crate) fn rgb8_to_xyb_sse41(
     m: &XybMatrix,
-    input: [&[f32]; 3],
-    output: [&mut [f32]; 3],
-    w: usize,
+    lut: &[f32; 256],
+    src: &[[u8; 3]],
+    dst: [&mut [f32]; 3],
 ) {
-    let [rp, gp, bp] = input;
-    let [xp, yp, out_bp] = output;
-    for (((((r_row, g_row), b_row), x_row), y_row), out_b_row) in rp
-        .chunks_exact(w)
-        .zip(gp.chunks_exact(w))
-        .zip(bp.chunks_exact(w))
-        .zip(xp.chunks_exact_mut(w))
-        .zip(yp.chunks_exact_mut(w))
-        .zip(out_bp.chunks_exact_mut(w))
-    {
-        let (r_chunks, r_tail) = r_row.as_chunks::<4>();
-        let (g_chunks, g_tail) = g_row.as_chunks::<4>();
-        let (b_chunks, b_tail) = b_row.as_chunks::<4>();
-        let (x_chunks, x_tail) = x_row.as_chunks_mut::<4>();
-        let (y_chunks, y_tail) = y_row.as_chunks_mut::<4>();
-        let (out_b_chunks, out_b_tail) = out_b_row.as_chunks_mut::<4>();
-
-        for (((((r4, g4), b4), x4), y4), out_b4) in r_chunks
-            .iter()
-            .zip(g_chunks.iter())
-            .zip(b_chunks.iter())
-            .zip(x_chunks.iter_mut())
-            .zip(y_chunks.iter_mut())
-            .zip(out_b_chunks.iter_mut())
-        {
-            let r = unsafe { _mm_loadu_ps(r4.as_ptr()) };
-            let g = unsafe { _mm_loadu_ps(g4.as_ptr()) };
-            let b = unsafe { _mm_loadu_ps(b4.as_ptr()) };
-
-            let (xv, yv, bv) = rgb_to_xyb_f32x4_sse41::<false>(m, r, g, b);
-
-            unsafe {
-                _mm_storeu_ps(x4.as_mut_ptr(), xv);
-                _mm_storeu_ps(y4.as_mut_ptr(), yv);
-                _mm_storeu_ps(out_b4.as_mut_ptr(), bv);
-            }
+    rgb8_to_xyb_band::<4>(lut, src, dst, |r, g, b| {
+        // SAFETY: each local array holds a complete SIMD vector.
+        unsafe {
+            let (x, y, b) = rgb_to_xyb_f32x4_sse41::<false, true>(
+                m,
+                _mm_loadu_ps(r.as_ptr()),
+                _mm_loadu_ps(g.as_ptr()),
+                _mm_loadu_ps(b.as_ptr()),
+            );
+            [x, y, b].map(|v| {
+                let mut out = [0f32; 4];
+                _mm_storeu_ps(out.as_mut_ptr(), v);
+                out
+            })
         }
+    });
+}
 
-        if !r_tail.is_empty() {
-            let mut r4 = [0.0f32; 4];
-            let mut g4 = [0.0f32; 4];
-            let mut b4 = [0.0f32; 4];
+/// Transform a contiguous row band in place, loading each RGB vector before storing XYB.
+#[target_feature(enable = "sse4.1")]
+pub(crate) fn to_xyb_sse41_band(m: &XybMatrix, [r, g, b]: [&mut [f32]; 3]) {
+    assert_eq!(r.len(), g.len());
+    assert_eq!(r.len(), b.len());
+    let (r_chunks, r_tail) = r.as_chunks_mut::<4>();
+    let (g_chunks, g_tail) = g.as_chunks_mut::<4>();
+    let (b_chunks, b_tail) = b.as_chunks_mut::<4>();
 
-            r4[..r_tail.len()].copy_from_slice(r_tail);
-            g4[..g_tail.len()].copy_from_slice(g_tail);
-            b4[..b_tail.len()].copy_from_slice(b_tail);
+    for ((r4, g4), b4) in r_chunks.iter_mut().zip(g_chunks).zip(b_chunks) {
+        let r = unsafe { _mm_loadu_ps(r4.as_ptr()) };
+        let g = unsafe { _mm_loadu_ps(g4.as_ptr()) };
+        let b = unsafe { _mm_loadu_ps(b4.as_ptr()) };
 
-            let r = unsafe { _mm_loadu_ps(r4.as_ptr()) };
-            let g = unsafe { _mm_loadu_ps(g4.as_ptr()) };
-            let b = unsafe { _mm_loadu_ps(b4.as_ptr()) };
+        let (xv, yv, bv) = rgb_to_xyb_f32x4_sse41::<false, false>(m, r, g, b);
 
-            let (xv, yv, bv) = rgb_to_xyb_f32x4_sse41::<false>(m, r, g, b);
-
-            unsafe {
-                _mm_storeu_ps(r4.as_mut_ptr(), xv);
-                _mm_storeu_ps(g4.as_mut_ptr(), yv);
-                _mm_storeu_ps(b4.as_mut_ptr(), bv);
-            }
-
-            x_tail.copy_from_slice(&r4[..r_tail.len()]);
-            y_tail.copy_from_slice(&g4[..g_tail.len()]);
-            out_b_tail.copy_from_slice(&b4[..b_tail.len()]);
+        unsafe {
+            _mm_storeu_ps(r4.as_mut_ptr(), xv);
+            _mm_storeu_ps(g4.as_mut_ptr(), yv);
+            _mm_storeu_ps(b4.as_mut_ptr(), bv);
         }
     }
+
+    if !r_tail.is_empty() {
+        let mut r4 = [0.0f32; 4];
+        let mut g4 = [0.0f32; 4];
+        let mut b4 = [0.0f32; 4];
+
+        r4[..r_tail.len()].copy_from_slice(r_tail);
+        g4[..g_tail.len()].copy_from_slice(g_tail);
+        b4[..b_tail.len()].copy_from_slice(b_tail);
+
+        let r = unsafe { _mm_loadu_ps(r4.as_ptr()) };
+        let g = unsafe { _mm_loadu_ps(g4.as_ptr()) };
+        let b = unsafe { _mm_loadu_ps(b4.as_ptr()) };
+
+        let (xv, yv, bv) = rgb_to_xyb_f32x4_sse41::<false, false>(m, r, g, b);
+
+        unsafe {
+            _mm_storeu_ps(r4.as_mut_ptr(), xv);
+            _mm_storeu_ps(g4.as_mut_ptr(), yv);
+            _mm_storeu_ps(b4.as_mut_ptr(), bv);
+        }
+
+        r_tail.copy_from_slice(&r4[..r_tail.len()]);
+        g_tail.copy_from_slice(&g4[..g_tail.len()]);
+        b_tail.copy_from_slice(&b4[..b_tail.len()]);
+    }
+}
+
+#[test]
+fn positive_cbrt_seed_matches_integer_formula() {
+    if !std::is_x86_feature_detected!("sse4.1") {
+        return;
+    }
+    crate::xyb::check_cbrt_seed_bits::<4>(|input, scalar| unsafe {
+        let x = _mm_loadu_ps(input.as_ptr());
+        let value = if scalar {
+            cbrt_seed_positive_sse41::<true>(x)
+        } else {
+            cbrt_seed_positive_sse41::<false>(x)
+        };
+        let mut out = [0.0; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), value);
+        out
+    });
 }

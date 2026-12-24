@@ -455,6 +455,22 @@ fn dct1d_16_flat(c: &mut [__m256; 16]) {
     c[15] = odds[7];
 }
 
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn finish_rect(cols: &[__m256; 16], output: &mut [f32; 128]) {
+    let scale = _mm256_set1_ps(1.0 / 128.0);
+    // Transpose, transform and store each group of eight frequencies
+    // independently to reduce register pressure in the second pass.
+    for (offset, mut strip) in cols.as_chunks::<8>().0.iter().copied().enumerate() {
+        transpose_8x8(&mut strip);
+        dct1d_8_flat(&mut strip);
+        for (row, v) in output.as_chunks_mut::<16>().0.iter_mut().zip(strip) {
+            // SAFETY: each 16-element row contains two full eight-lane strips.
+            unsafe { _mm256_storeu_ps(row[8 * offset..].as_mut_ptr(), _mm256_mul_ps(v, scale)) };
+        }
+    }
+}
+
 #[target_feature(enable = "avx2,fma")]
 pub(crate) fn dct8x16_avx2(input: DctInput<'_, 16, 8>, output: &mut [f32; 128]) {
     let mut rows_lo: [__m256; 8] =
@@ -470,21 +486,7 @@ pub(crate) fn dct8x16_avx2(input: DctInput<'_, 16, 8>, output: &mut [f32; 128]) 
     c[8..16].copy_from_slice(&rows_hi);
 
     dct1d_16_flat(&mut c);
-    let mut cl: [__m256; 8] = c[..8].try_into().unwrap();
-    let mut cr: [__m256; 8] = c[8..16].try_into().unwrap();
-    transpose_8x8(&mut cl);
-    transpose_8x8(&mut cr);
-    dct1d_8_flat(&mut cl);
-    dct1d_8_flat(&mut cr);
-
-    let scale = _mm256_set1_ps(1.0 / 128.0);
-    for m in 0..8 {
-        let base = &mut output[m * 16..];
-        unsafe {
-            _mm256_storeu_ps(base.as_mut_ptr(), _mm256_mul_ps(cl[m], scale));
-            _mm256_storeu_ps(base[8..].as_mut_ptr(), _mm256_mul_ps(cr[m], scale));
-        }
-    }
+    finish_rect(&c, output);
 }
 
 #[target_feature(enable = "avx2,fma")]
@@ -493,26 +495,58 @@ pub(crate) fn dct16x8_avx2(input: DctInput<'_, 8, 16>, output: &mut [f32; 128]) 
         std::array::from_fn(|v| unsafe { _mm256_loadu_ps(input.row(v).as_ptr()) });
 
     dct1d_16_flat(&mut c);
+    finish_rect(&c, output);
+}
 
-    let mut top: [__m256; 8] = c[0..8].try_into().unwrap();
-    let mut bot: [__m256; 8] = c[8..16].try_into().unwrap();
-    transpose_8x8(&mut top);
-    transpose_8x8(&mut bot);
-    dct1d_8_flat(&mut top);
-    dct1d_8_flat(&mut bot);
-
-    let scale = _mm256_set1_ps(1.0 / 128.0);
-    for m in 0..8 {
-        let base = &mut output[m * 16..];
-        unsafe {
-            _mm256_storeu_ps(base.as_mut_ptr(), _mm256_mul_ps(top[m], scale));
-            _mm256_storeu_ps(base[8..].as_mut_ptr(), _mm256_mul_ps(bot[m], scale));
+/// Each eight-column strip supplies a rectangle and both adjacent squares.
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn dct16_row_avx2(input: DctInput<'_, 64, 16>, output: &mut [f32; 2816]) {
+    let mut prev = [[_mm256_setzero_ps(); 8]; 2];
+    let (pairs, squares) = output.split_at_mut(1024);
+    for (x, pair) in pairs.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+        // SAFETY: x selects one of eight full strips of the 64-pixel row.
+        let mut cols =
+            std::array::from_fn(|r| unsafe { _mm256_loadu_ps(input.row(r)[x * 8..].as_ptr()) });
+        dct1d_16_flat(&mut cols);
+        for (q, (left, right)) in prev.iter_mut().zip(cols.as_chunks_mut::<8>().0).enumerate() {
+            transpose_8x8(right);
+            let mut rect = *right;
+            dct1d_8_flat(&mut rect);
+            for (row, v) in pair.as_chunks_mut::<16>().0.iter_mut().zip(rect) {
+                // SAFETY: q selects one of two eight-float strips per row.
+                unsafe {
+                    _mm256_storeu_ps(
+                        row[q * 8..].as_mut_ptr(),
+                        _mm256_mul_ps(v, _mm256_set1_ps(1. / 128.)),
+                    )
+                };
+            }
+            if x != 0 {
+                let mut c = [_mm256_setzero_ps(); 16];
+                c[..8].copy_from_slice(left);
+                c[8..].copy_from_slice(right);
+                dct1d_16_flat(&mut c);
+                let square = &mut squares.as_chunks_mut::<256>().0[x - 1];
+                for (row, v) in square.as_chunks_mut::<16>().0.iter_mut().zip(c) {
+                    // SAFETY: q selects one of two eight-float strips per row.
+                    unsafe {
+                        _mm256_storeu_ps(
+                            row[q * 8..].as_mut_ptr(),
+                            _mm256_mul_ps(v, _mm256_set1_ps(1. / 256.)),
+                        )
+                    };
+                }
+            }
+            *left = *right;
         }
     }
 }
 
 #[target_feature(enable = "avx2,fma")]
-pub(crate) fn dct16x16_avx2(input: DctInput<'_, 16, 16>, output: &mut [f32; 256]) {
+pub(crate) fn dct16x16_avx2<const N: usize>(input: DctInput<'_, 16, 16>, output: &mut [f32; N]) {
+    // The selector also needs the left and right 16x8 transforms.
+    // Their first (column) pass is identical to the square's.
+    const { assert!(N == 256 || N == 512) };
     // Two 8-col strips per pass through a column-major scratch keeps the live set
     // near 16 YMM instead of materializing all 32; row pass reloads contiguously.
     let mut scratch_uninit = MaybeUninit::<[f32; 256]>::uninit();
@@ -535,6 +569,21 @@ pub(crate) fn dct16x16_avx2(input: DctInput<'_, 16, 16>, output: &mut [f32; 256]
         let mut c: [__m256; 16] = std::array::from_fn(|col| unsafe {
             _mm256_loadu_ps(scratch[col * 16 + g * 8..].as_ptr())
         });
+        if N == 512 {
+            for (side, mut half) in c.as_chunks::<8>().0.iter().copied().enumerate() {
+                dct1d_8_flat(&mut half);
+                for (u, value) in half.into_iter().enumerate() {
+                    let dst = &mut output[256 + 128 * side + 16 * u + 8 * g..];
+                    // SAFETY: the last store covers coefficients 504..512.
+                    unsafe {
+                        _mm256_storeu_ps(
+                            dst.as_mut_ptr(),
+                            _mm256_mul_ps(value, _mm256_set1_ps(1.0 / 128.0)),
+                        )
+                    };
+                }
+            }
+        }
         dct1d_16_flat(&mut c);
         for u in 0..16 {
             unsafe {
@@ -549,15 +598,18 @@ pub(crate) fn dct16x16_avx2(input: DctInput<'_, 16, 16>, output: &mut [f32; 256]
 
 /// Vectorized 32-point DCT-II over 8 columns (one per lane), mirroring the
 /// scalar [`crate::dct::dct1d_32`]: even/odd split, recurse on two 16-point
-/// halves via [`dct1d_16_flat`], then the odd-half combine. Verified lane-for-
-/// lane identical to the scalar recursion.
+/// halves via [`dct1d_16_flat`], then the odd-half combine. Read symmetric
+/// pairs in place and leave even and odd outputs separate so the transpose
+/// or final store can interleave them without another 32-vector array.
 #[target_feature(enable = "avx2,fma")]
-fn dct1d_32_flat(c: &mut [__m256; 32]) {
+fn dct32_strip(load: impl Fn(usize) -> __m256) -> ([__m256; 16], [__m256; 16]) {
     let mut evens = [_mm256_undefined_ps(); 16];
     let mut odds = [_mm256_undefined_ps(); 16];
     for i in 0..16 {
-        evens[i] = _mm256_add_ps(c[i], c[31 - i]);
-        odds[i] = _mm256_mul_ps(_mm256_sub_ps(c[i], c[31 - i]), _mm256_set1_ps(WC32[i]));
+        let lo = load(i);
+        let hi = load(31 - i);
+        evens[i] = _mm256_add_ps(lo, hi);
+        odds[i] = _mm256_mul_ps(_mm256_sub_ps(lo, hi), _mm256_set1_ps(WC32[i]));
     }
     dct1d_16_flat(&mut evens);
     dct1d_16_flat(&mut odds);
@@ -565,6 +617,13 @@ fn dct1d_32_flat(c: &mut [__m256; 32]) {
     for i in 1..15 {
         odds[i] = _mm256_add_ps(odds[i], odds[i + 1]);
     }
+    (evens, odds)
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn dct1d_32_flat(c: &mut [__m256; 32]) {
+    let (evens, odds) = dct32_strip(|i| c[i]);
     for i in 0..16 {
         c[2 * i] = evens[i];
         c[2 * i + 1] = odds[i];
@@ -573,34 +632,47 @@ fn dct1d_32_flat(c: &mut [__m256; 32]) {
 
 #[target_feature(enable = "avx2,fma")]
 pub(crate) fn dct32x32_avx2(input: DctInput<'_, 32, 32>, output: &mut [f32; 1024]) {
-    // Column pass writes a transposed scratch (`[col*32 + vfreq]`) so the row pass
-    // reloads contiguously instead of gathering 8 scalars per vector.
+    // Each tile holds eight consecutive vertical frequencies for all
+    // 32 columns. The column pass stores eight adjacent vectors and
+    // the row butterfly reads a single 1024-byte tile.
     let mut scratch_uninit = MaybeUninit::<[f32; 1024]>::uninit();
     let dst = scratch_uninit.as_mut_ptr() as *mut f32;
     for g in 0..4 {
-        let mut c: [__m256; 32] =
-            std::array::from_fn(|r| unsafe { _mm256_loadu_ps(input.row(r)[g * 8..].as_ptr()) });
-        dct1d_32_flat(&mut c);
+        let (e, o) = dct32_strip(|r| unsafe { _mm256_loadu_ps(input.row(r)[g * 8..].as_ptr()) });
         for t in 0..4 {
-            let mut tile: [__m256; 8] = c[t * 8..t * 8 + 8].try_into().unwrap();
+            let mut tile: [__m256; 8] = [
+                e[t * 4],
+                o[t * 4],
+                e[t * 4 + 1],
+                o[t * 4 + 1],
+                e[t * 4 + 2],
+                o[t * 4 + 2],
+                e[t * 4 + 3],
+                o[t * 4 + 3],
+            ];
             transpose_8x8(&mut tile);
             for (j, v) in tile.iter().enumerate() {
-                unsafe { _mm256_storeu_ps(dst.add((g * 8 + j) * 32 + t * 8), *v) };
+                // SAFETY: (t, g, j) covers all 4 × 4 × 8 vectors exactly once.
+                unsafe { _mm256_storeu_ps(dst.add(t * 256 + g * 64 + j * 8), *v) };
             }
         }
     }
     let colt = unsafe { scratch_uninit.assume_init() };
     let scale = _mm256_set1_ps(1.0 / 1024.0);
     for g in 0..4 {
-        let mut c: [__m256; 32] = std::array::from_fn(|col| unsafe {
-            _mm256_loadu_ps(colt[col * 32 + g * 8..].as_ptr())
-        });
-        dct1d_32_flat(&mut c);
-        for u in 0..32 {
+        let (e, o) =
+            dct32_strip(|col| unsafe { _mm256_loadu_ps(colt[g * 256 + col * 8..].as_ptr()) });
+        for u in 0..16 {
+            // SAFETY: both rows are below 32 and g selects one of four
+            // complete eight-float strips in each 32-float row.
             unsafe {
                 _mm256_storeu_ps(
-                    output[u * 32 + g * 8..].as_mut_ptr(),
-                    _mm256_mul_ps(c[u], scale),
+                    output.as_mut_ptr().add(2 * u * 32 + g * 8),
+                    _mm256_mul_ps(e[u], scale),
+                );
+                _mm256_storeu_ps(
+                    output.as_mut_ptr().add((2 * u + 1) * 32 + g * 8),
+                    _mm256_mul_ps(o[u], scale),
                 );
             }
         }

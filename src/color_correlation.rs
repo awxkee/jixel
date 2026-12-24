@@ -436,6 +436,120 @@ struct CflScratch {
     block_b: [f32; 64],
 }
 
+/// UltraFast uses only DCT8 and the closed-form slope fit. Its layout does
+/// not need the slopes, so the AC writer can fit and consume them together.
+pub(crate) fn defer_cmap(ctx: &EncodingContext) -> bool {
+    let effort = ctx.speed.effort();
+    !effort.square_merges
+        && !effort.coeff_orders
+        && !effort.clip_continuation
+        && !cfl_slope_search(ctx)
+}
+
+pub(crate) type Dct8Block = [[f32; 64]; 3];
+
+/// Fit a stripe one tile high, writing full transforms in AC coding order.
+/// Partial blocks are ignored by the fit and gathered by the AC writer.
+pub(crate) fn fill_cmap_stripe(
+    ctx: &EncodingContext,
+    opsin: &Image3F,
+    origin: (usize, usize),
+    width: usize,
+    height: usize,
+    distance: f32,
+    blocks: &mut Vec<Dct8Block>,
+    slopes: &mut [(i8, i8)],
+) {
+    debug_assert!(defer_cmap(ctx));
+    debug_assert!(height <= K_TILE_DIM_IN_BLOCKS);
+    debug_assert!(origin.0.is_multiple_of(K_BLOCK_DIM) && origin.1.is_multiple_of(K_BLOCK_DIM));
+    if blocks.len() < width * height {
+        // A worker can process a partial group before a full one. Avoid
+        // doubling a nearly full stripe when it grows to 32 × 8 blocks.
+        blocks.reserve_exact(width * height - blocks.len());
+        blocks.resize(width * height, [[0.; 64]; 3]);
+    }
+    let count = width.div_ceil(K_TILE_DIM_IN_BLOCKS);
+    for (tx, slope) in slopes[..count].iter_mut().enumerate() {
+        let x = tx * K_TILE_DIM_IN_BLOCKS;
+        let (ytox, ytob) = compute_cmap_tile(
+            ctx,
+            opsin,
+            origin.0 / K_BLOCK_DIM + x,
+            origin.1 / K_BLOCK_DIM,
+            K_TILE_DIM_IN_BLOCKS.min(width - x),
+            height,
+            distance,
+            StripeBlocks { blocks, width, x },
+        );
+        *slope = (ytox as i8, ytob as i8);
+    }
+}
+
+/// Save full blocks of a CfL tile while fitting its slopes.
+/// The largest transform scratch has room for all 64 blocks per plane.
+pub(crate) fn fit_dct8_tile(
+    ctx: &EncodingContext,
+    opsin: &Image3F,
+    bx: usize,
+    by: usize,
+    width: usize,
+    height: usize,
+    distance: f32,
+    coeffs: &mut [[f32; 4096]; 3],
+) -> (i8, i8) {
+    debug_assert!(width <= 8 && height <= 8);
+    let (a, b) = compute_cmap_tile(
+        ctx,
+        opsin,
+        bx,
+        by,
+        width,
+        height,
+        distance,
+        TilePlanes { coeffs, width },
+    );
+    (a as i8, b as i8)
+}
+
+/// Write each transform directly into the caller's layout. A fit without
+/// a cache reuses one scratch block for every position.
+trait CflBlocks {
+    fn block(&mut self, bx: usize, by: usize) -> [&mut [f32; 64]; 3];
+}
+
+impl CflBlocks for &mut CflScratch {
+    fn block(&mut self, _bx: usize, _by: usize) -> [&mut [f32; 64]; 3] {
+        [&mut self.block_x, &mut self.block_y, &mut self.block_b]
+    }
+}
+
+struct StripeBlocks<'a> {
+    blocks: &'a mut [Dct8Block],
+    width: usize,
+    x: usize,
+}
+
+impl CflBlocks for StripeBlocks<'_> {
+    fn block(&mut self, bx: usize, by: usize) -> [&mut [f32; 64]; 3] {
+        self.blocks[by * self.width + self.x + bx].each_mut()
+    }
+}
+
+struct TilePlanes<'a> {
+    coeffs: &'a mut [[f32; 4096]; 3],
+    width: usize,
+}
+
+impl CflBlocks for TilePlanes<'_> {
+    fn block(&mut self, bx: usize, by: usize) -> [&mut [f32; 64]; 3] {
+        let index = by * self.width + bx;
+        self.coeffs
+            .each_mut()
+            .map(|p| &mut p.as_chunks_mut::<64>().0[index])
+    }
+}
+
 /// Compute (ytox, ytob) for one tile. `tile_brect_*` are block coordinates
 /// (top-left inclusive) into `opsin`, sizes capped at K_TILE_DIM_IN_BLOCKS.
 fn compute_cmap_tile(
@@ -446,16 +560,13 @@ fn compute_cmap_tile(
     bx_count: usize,
     by_count: usize,
     distance: f32,
-    scratch: &mut CflScratch,
+    mut blocks: impl CflBlocks,
 ) -> (i32, i32) {
     let matrices = ctx.matrices();
     let qm_x: &[f32; 64] = matrices.inv_matrix(0).first_chunk::<64>().unwrap();
     let qm_b: &[f32; 64] = matrices.inv_matrix(2).first_chunk::<64>().unwrap();
 
-    let mut block_y = scratch.block_y;
-    let mut block_x = scratch.block_x;
-    let mut block_b = scratch.block_b;
-
+    let direct = ctx.cfl_base_x() == 0. && ctx.cfl_base_b() == 1. && qm_x[0] == 0. && qm_b[0] == 0.;
     let mut ca_x = 0.0f32;
     let mut cb_x = 0.0f32;
     let mut ca_b = 0.0f32;
@@ -487,27 +598,36 @@ fn compute_cmap_tile(
                     }
                 }
             }
+            let [block_x, block_y, block_b] = blocks.block(bx, by);
             (ctx.dct8x8)(
                 DctInput::new(&opsin.plane_data(1)[offset..], stride),
-                &mut block_y,
+                block_y,
             );
             (ctx.dct8x8)(
                 DctInput::new(&opsin.plane_data(0)[offset..], stride),
-                &mut block_x,
+                block_x,
             );
             (ctx.dct8x8)(
                 DctInput::new(&opsin.plane_data(2)[offset..], stride),
-                &mut block_b,
+                block_b,
             );
 
-            // Zero DC (LF position) — libjxl-tiny zeros it so it doesn't affect
-            // the regression; the per-tile AC factor controls AC only.
-            block_y[0] = 0.0;
-            block_x[0] = 0.0;
-            block_b[0] = 0.0;
-            shift_to_xyb_bases(ctx, &block_y, &mut block_x, &mut block_b);
-
-            let sums = (ctx.cfl_regression)(&block_y, &block_x, &block_b, qm_x, qm_b);
+            // The inverse matrices give DC zero weight. For finite DC
+            // values and default bases, regression can read the cache as is.
+            let sums = if direct
+                && block_y[0].is_finite()
+                && block_x[0].is_finite()
+                && block_b[0].is_finite()
+            {
+                (ctx.cfl_regression)(block_y, block_x, block_b, qm_x, qm_b)
+            } else {
+                let [mut x, mut y, mut b] = [*block_x, *block_y, *block_b];
+                x[0] = 0.;
+                y[0] = 0.;
+                b[0] = 0.;
+                shift_to_xyb_bases(ctx, &y, &mut x, &mut b);
+                (ctx.cfl_regression)(&y, &x, &b, qm_x, qm_b)
+            };
             ca_x += sums[0];
             cb_x += sums[1];
             ca_b += sums[2];
@@ -1218,8 +1338,25 @@ impl DcGradientPrice {
             &mut scratch.buf,
             self.grad_pack,
         );
+        // Most DC residuals fit in ten bits once packed. Build the
+        // symbol and raw-bit count with the same default hybrid code.
+        static SMALL: [(u8, u8); 1024] = {
+            let mut table = [(0, 0); 1024];
+            let mut i = 0;
+            while i < table.len() {
+                let (symbol, bits, _) = crate::entropy::uint_encode(i as u32);
+                table[i] = (symbol as u8, bits as u8);
+                i += 1;
+            }
+            table
+        };
         for &value in &scratch.buf {
-            let (tok, nbits, _) = crate::entropy::uint_encode(value);
+            let (tok, nbits) = if let Some(&(symbol, raw)) = SMALL.get(value as usize) {
+                (u32::from(symbol), u32::from(raw))
+            } else {
+                let (symbol, raw, _) = crate::entropy::uint_encode(value);
+                (symbol, raw)
+            };
             self.hist[(tok as usize).min(self.hist.len() - 1)] += 1;
             self.extra_bits += u64::from(nbits);
         }
@@ -1715,7 +1852,8 @@ fn ytox_dc_cost(
     cfl: CflFrame,
     quantize: crate::group::QuantizeDcCflFn,
     price: &mut DcGradientPrice,
-    current: &mut [i16],
+    current: &mut Vec<i16>,
+    limit: f64,
 ) -> XdcCost {
     let ratio = y_to_x_ratio(cfl, k as i8);
     let factor = dc_cfl_factor_x(dc_step, ratio);
@@ -1725,16 +1863,29 @@ fn ytox_dc_cost(
     for dc in dc_datas {
         let source = dc.source_dc_x.as_ref().unwrap();
         let w = source.xsize();
-        let current = &mut current[..w];
-        for y in 0..source.ysize() {
-            let luma = dc.quant_dc.plane_row(1, y);
-            if k == 0 {
-                current.copy_from_slice(dc.quant_dc.plane_row(0, y));
-            } else {
-                quantize(source.row(y), luma, scale, factor, current);
-            }
-            price.add_row(current, y == 0);
-            distortion = distortion_row(source.row(y), luma, current, scale, factor, distortion);
+        if w == 0 {
+            continue;
+        }
+        let luma = dc.quant_dc.plane(1).as_slice();
+        let levels = if k == 0 {
+            dc.quant_dc.plane(0).as_slice()
+        } else {
+            current.resize(luma.len(), 0);
+            quantize(source.as_slice(), luma, scale, factor, current);
+            current.as_slice()
+        };
+        // The contiguous planes keep the original raster-order f64 sum.
+        // Further groups can only add squared errors. Reject strictly
+        // above the incumbent before constructing the gradient histogram.
+        distortion = distortion_row(source.as_slice(), luma, levels, scale, factor, distortion);
+        if distortion > limit {
+            return XdcCost {
+                bits: f64::INFINITY,
+                distortion,
+            };
+        }
+        for (y, row) in levels.chunks_exact(w).enumerate() {
+            price.add_row(row, y == 0);
         }
     }
     let bits = price.bits();
@@ -1759,13 +1910,6 @@ pub(crate) fn choose_ytox_dc(
     if dc_datas.is_empty() || dc_datas.iter().any(|dc| dc.source_dc_x.is_none()) {
         return 0;
     }
-    let width = dc_datas
-        .iter()
-        .map(|dc| dc.quant_dc.xsize())
-        .max()
-        .unwrap_or(0);
-    let mut gradient_price = DcGradientPrice::default();
-    let mut current = vec![0i16; width];
     let scale = INV_DC_QUANT[0] / dc_step[0] * scale_dc;
     let base = ytox_dc_cost(
         dc_datas,
@@ -1774,8 +1918,9 @@ pub(crate) fn choose_ytox_dc(
         dc_step,
         cfl,
         quantize,
-        &mut gradient_price,
-        &mut current,
+        &mut DcGradientPrice::default(),
+        &mut Vec::new(),
+        f64::INFINITY,
     );
     let header = if header_already_paid || cfl != CflFrame::XYB {
         0.0
@@ -1791,7 +1936,7 @@ pub(crate) fn choose_ytox_dc(
     let costs: Vec<XdcCost> = pool
         .steal_map(scratch, tasks, |t, _| {
             let mut price = DcGradientPrice::default();
-            let mut current = vec![0i16; width];
+            let mut current = Vec::new();
             slopes[(t * per_task).min(slopes.len())..((t + 1) * per_task).min(slopes.len())]
                 .iter()
                 .map(|&k| {
@@ -1804,6 +1949,7 @@ pub(crate) fn choose_ytox_dc(
                         quantize,
                         &mut price,
                         &mut current,
+                        base.distortion,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -2273,6 +2419,53 @@ mod tests {
     }
 
     #[test]
+    fn bounded_x_dc_price_matches_row_walk_and_keeps_ties() {
+        let ctx = EncodingContext::default();
+        let groups = [x_dc_fixture(-7, 0.5, 13, 7), x_dc_fixture(5, -0.25, 9, 3)];
+        let scale = INV_DC_QUANT[0];
+        let mut price = DcGradientPrice::default();
+        let mut levels = Vec::new();
+        let error = crate::dc_ops::selected_dc_distortion_row_fn();
+        for k in [-128, -7, 0, 5, 127] {
+            let factor = dc_cfl_factor_x([1.; 3], y_to_x_ratio(CflFrame::XYB, k as i8));
+            price.clear();
+            let mut expected = 0.0;
+            for dc in &groups {
+                let source = dc.source_dc_x.as_ref().unwrap();
+                let mut row = vec![0i16; source.xsize()];
+                for y in 0..source.ysize() {
+                    let luma = dc.quant_dc.plane_row(1, y);
+                    if k == 0 {
+                        row.copy_from_slice(dc.quant_dc.plane_row(0, y));
+                    } else {
+                        (ctx.quantize_dc_cfl)(source.row(y), luma, scale, factor, &mut row);
+                    }
+                    price.add_row(&row, y == 0);
+                    expected = error(source.row(y), luma, &row, scale, factor, expected);
+                }
+            }
+            let bits = price.bits();
+            let mut cost = |limit| {
+                ytox_dc_cost(
+                    &groups,
+                    k,
+                    scale,
+                    [1.; 3],
+                    CflFrame::XYB,
+                    ctx.quantize_dc_cfl,
+                    &mut price,
+                    &mut levels,
+                    limit,
+                )
+            };
+            assert!(cost(expected.next_down()).bits.is_infinite());
+            let tied = cost(expected);
+            assert_eq!(tied.distortion.to_bits(), expected.to_bits());
+            assert_eq!(tied.bits.to_bits(), bits.to_bits());
+        }
+    }
+
+    #[test]
     fn x_dc_search_recovers_signed_correlations_and_preserves_y_b() {
         let ctx = EncodingContext::default();
         for k in [-128, -42, -9, 5, 42, 127] {
@@ -2345,6 +2538,104 @@ mod tests {
                 .iter()
                 .all(|&v| v == 0)
         );
+    }
+
+    #[test]
+    fn zero_weight_regression_matches_explicit_dc_clear() {
+        let ctx = EncodingContext::default();
+        let matrices = ctx.matrices();
+        let qx = matrices.inv_matrix(0);
+        let qb = matrices.inv_matrix(2);
+        assert_eq!([qx[0], qb[0]], [0., 0.]);
+        for sign in [-1., 1.] {
+            for scale in [0., 0.001, -1.] {
+                let mut block: Dct8Block = std::array::from_fn(|c| {
+                    std::array::from_fn(|i| scale * ((i * 13 + c * 5) % 17) as f32)
+                });
+                let [x, y, b] = &mut block;
+                [x[0], y[0], b[0]] = [sign * 1024., -sign * 3., sign * 2.];
+                let cached = (ctx.cfl_regression)(y, x, b, qx, qb);
+                [x[0], y[0], b[0]] = [0.; 3];
+                let cleared = (ctx.cfl_regression)(y, x, b, qx, qb);
+                assert_eq!(cached.map(f32::to_bits), cleared.map(f32::to_bits));
+            }
+        }
+    }
+
+    #[test]
+    fn stripe_keeps_the_original_dct_and_skips_partial_blocks() {
+        let ctx = EncodingContext::new(
+            crate::Speed::UltraFast,
+            crate::Arbiter::Ssimulacra2,
+            crate::xyb::XybMatrix::SPEC,
+            2.0,
+            1,
+        );
+        // Shift both regression bases so that saving already adjusted AC
+        // coefficients, or saving a zeroed DC term, fails the bit comparison.
+        ctx.set_cfl_frame(CflFrame {
+            base_x: 0.125,
+            base_b: 0.75,
+            ..CflFrame::XYB
+        });
+        let mut opsin = Image3F::new(155, 111);
+        for y in 0..opsin.ysize() {
+            for x in 0..opsin.xsize() {
+                let value = (x ^ y) as f32 / 256.;
+                opsin.plane_row_mut(1, y)[x] = value;
+                opsin.plane_row_mut(0, y)[x] = value * 0.3;
+                opsin.plane_row_mut(2, y)[x] = value * 0.8;
+            }
+        }
+        let (width, height) = (12, 6);
+        let mut blocks = vec![[[f32::NAN; 64]; 3]; width * height];
+        let mut slopes = [(0, 0); 2];
+        fill_cmap_stripe(
+            &ctx,
+            &opsin,
+            (64, 64),
+            width,
+            height,
+            2.,
+            &mut blocks,
+            &mut slopes,
+        );
+        let mut scratch = CflScratch {
+            block_y: [0.; 64],
+            block_x: [0.; 64],
+            block_b: [0.; 64],
+        };
+        for (tx, &(x, b)) in slopes.iter().enumerate() {
+            let direct = compute_cmap_tile(
+                &ctx,
+                &opsin,
+                8 + 8 * tx,
+                8,
+                8.min(width - 8 * tx),
+                height,
+                2.,
+                &mut scratch,
+            );
+            assert_eq!((i32::from(x), i32::from(b)), direct);
+        }
+        for by in 0..height {
+            for bx in 0..width {
+                let block = &blocks[by * width + bx];
+                if by == height - 1 || bx == width - 1 {
+                    assert!(block.as_flattened().iter().all(|v| v.is_nan()));
+                    continue;
+                }
+                let offset = (64 + 8 * by) * opsin.xsize() + 64 + 8 * bx;
+                for (c, coeffs) in block.iter().enumerate() {
+                    let mut direct = [0.; 64];
+                    (ctx.dct8x8)(
+                        DctInput::new(&opsin.plane_data(c)[offset..], opsin.xsize()),
+                        &mut direct,
+                    );
+                    assert_eq!(coeffs.map(f32::to_bits), direct.map(f32::to_bits));
+                }
+            }
+        }
     }
 
     #[test]

@@ -185,19 +185,7 @@ fn plan_super_block(
     let (h_bot, h_bot_raw) = rect_cost(px0, py0 + 8, STRATEGY_DCT8X16, qac[1][0].max(qac[1][1]));
 
     let qac16 = aggregate_qac_2x2(qac, params.scale, params.distance);
-    let c16_raw = strategy_cost(
-        ctx,
-        scratch,
-        STRATEGY_DCT16X16,
-        params.opsin,
-        px0,
-        py0,
-        qac16,
-        params.qm_mult_x,
-        selection.meta_r,
-        params.distance,
-        cmap_factor,
-    );
+    let c16_raw = squares.price16(selection, scratch, bx0, by0, qac16, cmap_factor);
     squares.save16(selection, bx0, by0, qac16, c16_raw);
     let c16 = merge.bias_16x16
         * site_bias.unwrap_or_else(|| merge.site_bias(params.opsin, px0, py0, 16))
@@ -418,6 +406,10 @@ pub(super) fn select_band_leaf_first(
     // Pass 1: the DCT8 incumbent of every block; pass 2 the sub-8 bundle.
     for by in y_begin..y_end {
         for bx in 0..xsize {
+            if let Some(j) = output.square_costs.get(bx, by, STRATEGY_DCT) {
+                output.leaves[(by - y_begin) * xsize + bx].j = j;
+                continue;
+            }
             let qac = region_qac(quant_field, bx, by, 1, 1, scale, distance);
             let cmap_factor = cmap_factors(
                 params.ctx.cfl_frame(),
@@ -533,6 +525,7 @@ pub(super) fn select_band_leaf_first(
     let mut by = y_begin;
     while by + 1 < ysize && by < y_end {
         let four_row = by.is_multiple_of(4) && by + 4 <= ysize;
+        let mut site_bias = merge.site_bias_row(params.opsin, params.dc_group_py + by * 8);
         let mut bx = 0;
         while bx + 1 < xsize {
             let four_col = bx % 4 == 0 && bx + 4 <= xsize;
@@ -544,11 +537,7 @@ pub(super) fn select_band_leaf_first(
                     child: None,
                     leaves: [STRATEGY_DCT; 4],
                 }; 2]; 2];
-                let (bias16, m32) = merge.site_biases(
-                    params.opsin,
-                    params.dc_group_px + bx * 8,
-                    params.dc_group_py + by * 8,
-                );
+                let (bias16, m32) = site_bias(params.dc_group_px + bx * 8);
                 let mut children = [[0.0f32; 2]; 2];
                 let mut baseline = [[0.0f32; 2]; 2];
                 for sy in 0..2 {
@@ -569,7 +558,6 @@ pub(super) fn select_band_leaf_first(
                         plans[sy][sx] = plan;
                     }
                 }
-                let qac32 = region_qac(quant_field, bx, by, 4, 4, scale, distance);
                 let cmap_factor = cmap_factors(
                     params.ctx.cfl_frame(),
                     params.ytox_map,
@@ -577,18 +565,14 @@ pub(super) fn select_band_leaf_first(
                     bx,
                     by,
                 );
-                let cost32 = strategy_cost(
-                    ctx,
+                let (cost32, accept) = score_square32(
+                    selection,
                     scratch,
-                    STRATEGY_DCT32X32,
-                    params.opsin,
-                    params.dc_group_px + bx * 8,
-                    params.dc_group_py + by * 8,
-                    qac32,
-                    params.qm_mult_x,
-                    meta_r,
-                    distance,
+                    (bx, by),
                     cmap_factor,
+                    merge.bias_32x32 * m32,
+                    children,
+                    baseline,
                 );
                 let mut rect32 =
                     |bx: usize, by: usize, strategy: u8, cw: usize, ch: usize| -> f32 {
@@ -630,27 +614,7 @@ pub(super) fn select_band_leaf_first(
                     }
                 }
 
-                let (mut q_min, mut q_max) = (u8::MAX, 0u8);
-                for iy in 0..4 {
-                    for &q in &quant_field.row(by + iy)[bx..bx + 4] {
-                        q_min = q_min.min(q);
-                        q_max = q_max.max(q);
-                    }
-                }
-                let gate =
-                    |accept: f32| risk_gated(merge.risk_k, accept, q_min as f32, q_max as f32, 2.0);
-                let mask = choose_merge_partition(
-                    children,
-                    baseline,
-                    costs,
-                    [
-                        gate(merge.accept_32),
-                        gate(merge.accept_32_rect),
-                        gate(merge.accept_32_rect),
-                        gate(merge.accept_32_rect),
-                        gate(merge.accept_32_rect),
-                    ],
-                );
+                let mask = choose_merge_partition(children, baseline, costs, accept);
                 let mut grid = [NO_CHILD_BLOCK; 16];
                 for sy in 0..2 {
                     for sx in 0..2 {

@@ -64,6 +64,11 @@ pub(crate) use dc_ops::{
     reconstruct_dc_sse41,
 };
 
+#[cfg(not(target_feature = "fma"))]
+pub(crate) use dct::strips::{
+    dct8x8_sse41, dct8x16_sse41, dct16_pair_sse41, dct16_row_sse41, dct16x8_sse41, dct16x16_sse41,
+    dct32x32_sse41,
+};
 pub(crate) use divide::rounded_quotients_sse41;
 pub(crate) use entropy::counts_bit_cost_sse41;
 #[cfg(target_arch = "x86_64")]
@@ -84,6 +89,8 @@ pub(crate) use modular::{
 pub(crate) use noise::{
     noise_laplacian_stats_sse41, noise_shrink_sse41, noise_texture_score_sse41,
 };
+#[cfg(not(target_feature = "fma"))]
+pub(crate) use quant::quantize_dct8_sse41;
 pub(crate) use quant::{
     dequantize_y_sse41, quantize_block_ac_sse41, quantize_dc_cfl_i32_sse41, quantize_dc_cfl_sse41,
     quantize_dc_i32_sse41, quantize_dc_sse41,
@@ -93,7 +100,7 @@ pub(crate) use quantize_xyb::{
 };
 #[cfg(not(target_feature = "fma"))]
 pub(crate) use xyb::xyb_lattice_sse41;
-pub(crate) use xyb::{to_linear_rows_sse41, to_xyb_sse41_band};
+pub(crate) use xyb::{rgb8_to_xyb_sse41, to_linear_rows_sse41, to_xyb_sse41_band};
 
 #[cfg(feature = "splines")]
 pub(crate) use splines::{continuous_idct_sse2, continuous_idct_sse41, spline_render_tile_sse2};

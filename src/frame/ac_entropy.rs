@@ -116,25 +116,60 @@ pub(super) fn finalize_ac_entropy(
             });
     };
 
-    if !effort.ac_ctx_plan
+    // Once the plan is settled, count each pass once. Keep the original
+    // search for larger bundles where sums of the u32 bins could wrap.
+    let counted_hybrid = matches!(
+        ctx.speed,
+        crate::Speed::Fast | crate::Speed::Medium | crate::Speed::MediumSlow | crate::Speed::Slow
+    ) && effort.huc_select
+        && matches!(
+            ans_refinement,
+            Some(crate::entropy::AnsRefinement::Fast { .. } | crate::entropy::AnsRefinement::Slow)
+        )
+        && pending
+            .iter()
+            .flat_map(|p| &p.tokens)
+            .map(|t| t.as_slice().len() as u64)
+            .sum::<u64>()
+            <= u64::from(u32::MAX);
+    let default_only = !effort.ac_ctx_plan
         && !effort.huc_select
         && matches!(
             ans_refinement,
             Some(crate::entropy::AnsRefinement::FastNoRace)
-        )
-    {
-        let codes = (0..num_passes)
-            .map(|pass| {
-                let streams: Vec<_> = pending.iter().map(|p| p.tokens[pass].as_slice()).collect();
-                crate::entropy::finalize_default_ac(
-                    &streams,
-                    baseline.num_ac_contexts(),
-                    ctx.speed,
-                    &ctx.thread_pool,
-                    scratch,
-                )
-            })
-            .collect();
+        );
+    let counted_codes =
+        |pending: &[PendingAcGroup],
+         contexts: usize,
+         scratch: &mut CoderScratch,
+         seeds: Option<&[crate::entropy::OwnedEntropyCode]>| {
+            (0..num_passes)
+                .map(|pass| {
+                    let streams: Vec<_> =
+                        pending.iter().map(|p| p.tokens[pass].as_slice()).collect();
+                    if counted_hybrid {
+                        crate::entropy::finalize_hybrid_ac(
+                            &streams,
+                            contexts,
+                            &ctx.thread_pool,
+                            scratch,
+                            ans_refinement.unwrap(),
+                            seeds.map(|s| &s[pass]),
+                        )
+                    } else {
+                        crate::entropy::finalize_default_ac(
+                            &streams,
+                            contexts,
+                            ctx.speed,
+                            &ctx.thread_pool,
+                            scratch,
+                        )
+                    }
+                })
+                .collect()
+        };
+    if (counted_hybrid && !effort.ac_ctx_plan) || default_only {
+        let codes = counted_codes(pending, baseline.num_ac_contexts(), scratch, None);
         return (baseline, codes);
     }
 
@@ -150,6 +185,10 @@ pub(super) fn finalize_ac_entropy(
         );
         if proposed == baseline {
             remap_tokens(pending, &baseline, scratch);
+            if counted_hybrid {
+                let codes = counted_codes(pending, baseline.num_ac_contexts(), scratch, None);
+                return (baseline, codes);
+            }
             let codes = build_codes(pending, baseline.num_ac_contexts(), scratch);
             (baseline, codes)
         } else {
@@ -196,6 +235,15 @@ pub(super) fn finalize_ac_entropy(
         }
     };
 
+    if counted_hybrid {
+        let codes = counted_codes(
+            pending,
+            ac_plan.num_ac_contexts(),
+            scratch,
+            Some(&ac_code_per_pass),
+        );
+        return (ac_plan, codes);
+    }
     // Slow always considers splitting clusters collapsed by the prefix-cost
     // search. Fast uses the cheaper batch of moves at high quality.
     if let Some(refinement) = ans_refinement {
@@ -247,17 +295,47 @@ pub(super) fn encode_ac_sections(
     // (pass, group) = 2 + num_dc_groups + pass*num_groups + group_idx
     // (jxl-frame toc.rs:196-200): raw tokens via the shared plain code.
     let num_ac_sections = pending.len() * num_passes;
-    // rANS sections go two groups (of one pass) per task, so their serial
-    // coder chains interleave. Results return in the one-task-per-section
-    // order: task = group * num_passes + pass.
-    let num_pairs = num_groups.div_ceil(2);
-    let paired = ctx
+    // Match similarly sized rANS streams to keep the independent coder
+    // chains busy together. Start large tasks first. Keep pairs when
+    // triples would leave workers idle, or for higher-effort searches.
+    let threads = ctx.thread_pool.num_threads();
+    let fast = matches!(ctx.speed, crate::Speed::UltraFast | crate::Speed::Fastest);
+    let lanes = if fast && num_groups >= 3 * threads {
+        3
+    } else {
+        2
+    };
+    // Each pass uses one code for all its groups, including parallel batches.
+    let passes: Vec<_> = codes
+        .iter()
+        .enumerate()
+        .map(|(pass, code)| {
+            let mut indices: Vec<_> = (0..num_groups).collect();
+            if lanes == 3 {
+                indices.sort_unstable_by_key(|&i| {
+                    std::cmp::Reverse(pending[i].tokens[pass].as_slice().len())
+                });
+            }
+            let prepared = (num_groups > 1 && !code.use_prefix_code).then(|| {
+                crate::entropy::PreparedAnsCode::new(
+                    &code.context_map,
+                    &code.ans_symbols,
+                    &code.ans_reverse_maps,
+                    &code.hybrid_uint_configs,
+                )
+            });
+            (indices, prepared)
+        })
+        .collect();
+    let batches = num_groups.div_ceil(lanes);
+    let encoded = ctx
         .thread_pool
-        .steal_map(scratch, num_pairs * num_passes, |task, _scratch| {
-            let pair = task / num_passes;
+        .steal_map(scratch, batches * num_passes, |task, _scratch| {
+            let start = task / num_passes * lanes;
             let pass = task % num_passes;
             let code_ref = codes[pass].as_ref();
-            let groups = (2 * pair..(2 * pair + 2).min(num_groups)).collect::<Vec<_>>();
+            let (order, prepared) = &passes[pass];
+            let groups = &order[start..(start + lanes).min(num_groups)];
             let mut writers: Vec<BitWriter> = groups.iter().map(|_| BitWriter::new()).collect();
             if code_ref.use_prefix_code {
                 for (&i, w) in groups.iter().zip(writers.iter_mut()) {
@@ -268,34 +346,38 @@ pub(super) fn encode_ac_sections(
                 }
             } else {
                 // rANS: each group's tokens are encoded as one LIFO unit.
-                let code = crate::entropy::AnsWriteCode {
-                    context_map: code_ref.context_map,
-                    symbol_info: code_ref.ans_symbols,
-                    reverse_maps: code_ref.ans_reverse_maps,
-                    hybrid_uint_configs: code_ref.hybrid_uint_configs,
-                };
-                match writers.as_mut_slice() {
-                    [a, b] => crate::entropy::write_ans_tokens_pair(
+                match (writers.as_mut_slice(), prepared) {
+                    ([a, b, c], Some(code)) => crate::entropy::write_ans_group(
+                        [
+                            pending[groups[0]].tokens[pass].as_slice(),
+                            pending[groups[1]].tokens[pass].as_slice(),
+                            pending[groups[2]].tokens[pass].as_slice(),
+                        ],
+                        code,
+                        [a, b, c],
+                    ),
+                    ([a, b], Some(code)) => crate::entropy::write_ans_group(
                         [
                             pending[groups[0]].tokens[pass].as_slice(),
                             pending[groups[1]].tokens[pass].as_slice(),
                         ],
-                        &code,
+                        code,
                         [a, b],
                     ),
-                    [a] => crate::entropy::write_ans_tokens(
+                    ([a], _) => crate::entropy::write_ans_tokens(
                         pending[groups[0]].tokens[pass].as_slice(),
-                        code.context_map,
-                        code.symbol_info,
-                        code.reverse_maps,
-                        code.hybrid_uint_configs,
+                        code_ref.context_map,
+                        code_ref.ans_symbols,
+                        code_ref.ans_reverse_maps,
+                        code_ref.hybrid_uint_configs,
                         a,
                     ),
                     _ => unreachable!(),
                 }
             }
             groups
-                .into_iter()
+                .iter()
+                .copied()
                 .zip(writers)
                 .map(|(i, w)| {
                     let section_idx = 2 + num_dc_groups + pass * num_groups + pending[i].group_idx;
@@ -305,7 +387,7 @@ pub(super) fn encode_ac_sections(
         });
     let mut sections: Vec<Option<(usize, BitWriter)>> =
         (0..num_ac_sections).map(|_| None).collect();
-    for (task, section) in paired.into_iter().flatten() {
+    for (task, section) in encoded.into_iter().flatten() {
         sections[task] = Some(section);
     }
     sections

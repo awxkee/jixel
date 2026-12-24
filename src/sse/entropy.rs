@@ -32,8 +32,6 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use crate::entropy::ALPHABET_SIZE;
-
 #[inline]
 #[target_feature(enable = "sse4.1")]
 fn dirty_log2f_x4(d: __m128) -> __m128 {
@@ -79,8 +77,9 @@ fn cvtepu32_ps(v: __m128i) -> __m128 {
 /// # Safety
 /// The caller must ensure SSE4.1 is available.
 #[target_feature(enable = "sse4.1")]
-pub(crate) fn counts_bit_cost_sse41(counts: &[u32; ALPHABET_SIZE], total_count: u32) -> f32 {
+pub(crate) fn counts_bit_cost_sse41(counts: &[u32], total_count: u32) -> f32 {
     debug_assert_ne!(total_count, 0);
+    debug_assert!(counts.len().is_multiple_of(8));
     let log_total = _mm_set1_ps(crate::adaptive_quant::dirty_log2f(total_count as f32));
     let one = _mm_set1_ps(1.0);
     // One chain leaves enough room for the log polynomial and its constants in

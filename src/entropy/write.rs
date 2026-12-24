@@ -28,7 +28,7 @@
  */
 
 use super::ans::{
-    ANS_TAB_SIZE, AnsEncSymbolInfo, AnsHistogram, AnsTokenCodeRef, WIDE_TABLE_ENTRIES,
+    ANS_TAB_SIZE, AnsEncSymbolInfo, AnsHistogram, PreparedAnsCode, WIDE_TABLE_ENTRIES,
     build_symbol_info, build_symbol_info_wide, choose_use_prefix_code, encode_histogram,
     fast_ans_population_cost, normalize_counts_into, optimize_ans_histogram,
     refine_ans_histogram_precision,
@@ -45,6 +45,9 @@ use crate::entropy::{TokenSlice, f_log2};
 use crate::lz77_ac::{LZ77_MIN_LENGTH, LZ77_MIN_SYMBOL, lz77_length_encode};
 use crate::shared_sort::SharedSort;
 use crate::thread_pool::ThreadPool;
+
+mod symbol_rows;
+pub(crate) use symbol_rows::finalize_hybrid_ac;
 
 pub(crate) const ANS_ENABLED: bool = true;
 
@@ -190,9 +193,8 @@ fn hybrid_small_value_table() -> &'static [[[u8; 2]; HYBRID_SMALL_VALUES]; NUM_H
 /// Symbolize the sampled values under every candidate in one pass. A
 /// candidate whose alphabet overflows is invalid; its partial counts are
 /// never priced.
-fn count_hybrid_candidates(
-    values: &[u32],
-    sample_stride: usize,
+fn count_hybrid_frequencies(
+    values: impl Iterator<Item = (u32, u32)>,
     scratch: &mut HybridAnsSelectorScratch,
 ) {
     let table = hybrid_small_value_table();
@@ -201,10 +203,10 @@ fn count_hybrid_candidates(
     // into every candidate afterwards: integer counts, so the same totals
     // as symbolizing each value under each candidate.
     let mut small = [0u32; HYBRID_SMALL_VALUES];
-    for &value in values.iter().step_by(sample_stride) {
-        total += 1;
+    for (value, n) in values {
+        total += u64::from(n);
         if (value as usize) < HYBRID_SMALL_VALUES {
-            small[value as usize] += 1;
+            small[value as usize] += n;
         } else {
             for (candidate, ((counts, extra_bits), valid)) in HYBRID_CANDIDATES.iter().zip(
                 scratch
@@ -217,8 +219,8 @@ fn count_hybrid_candidates(
                 if symbol as usize >= ALPHABET_SIZE {
                     *valid = false;
                 } else {
-                    counts[symbol as usize] += 1;
-                    *extra_bits += u64::from(nbits);
+                    counts[symbol as usize] += n;
+                    *extra_bits += u64::from(nbits) * u64::from(n);
                 }
             }
         }
@@ -280,8 +282,18 @@ fn select_hybrid_config_ans_sampled(
         return HybridUintConfig::DEFAULT;
     }
     scratch.reset();
-    count_hybrid_candidates(values, sample_stride, scratch);
+    count_hybrid_frequencies(
+        values.iter().step_by(sample_stride).map(|&v| (v, 1)),
+        scratch,
+    );
+    select_hybrid_from_counts(stride, acceptance_ratio, scratch)
+}
 
+fn select_hybrid_from_counts(
+    stride: usize,
+    acceptance_ratio: f64,
+    scratch: &mut HybridAnsSelectorScratch,
+) -> HybridUintConfig {
     for (candidate_index, &config) in HYBRID_CANDIDATES.iter().enumerate() {
         if !scratch.valid[candidate_index] || scratch.totals[candidate_index] == 0 {
             continue;
@@ -438,37 +450,6 @@ impl HybridUintSamples {
         .collect()
     }
 
-    /// Search each literal limit on the same alphabet, with a separate
-    /// summed cost per limit. The maxima cover even the unsampled tokens.
-    pub(crate) fn select_free<const N: usize, const LIMITS: usize>(
-        &self,
-        incumbents: &[HybridUintConfig],
-        maxima: &[u32],
-        limits: [u32; LIMITS],
-        pool: Option<&ThreadPool>,
-        scratch: &mut CoderScratch,
-    ) -> [(Vec<HybridUintConfig>, f64); LIMITS] {
-        let one = |i: usize| {
-            select_free_config::<N, LIMITS>(
-                &self.values[i],
-                self.strides[i],
-                incumbents[i],
-                maxima[i],
-                limits,
-            )
-        };
-        let picked: Vec<_> = match pool {
-            Some(pool) if pool.num_threads() > 1 && self.values.len() >= 4 => {
-                pool.steal_map(scratch, self.values.len(), |i, _| one(i))
-            }
-            _ => (0..self.values.len()).map(one).collect(),
-        };
-        std::array::from_fn(|i| {
-            let bits = picked.iter().map(|row| row[i].1).sum();
-            (picked.iter().map(|row| row[i].0).collect(), bits)
-        })
-    }
-
     /// Search the remaining legal integer configurations on a bounded probe.
     /// Four proxy finalists and the incumbent receive the full table search;
     /// the caller then verifies the complete bundle on the original tokens.
@@ -528,6 +509,111 @@ impl HybridUintSamples {
     }
 }
 
+/// LZ streams with reusable residual statistics can keep sampled values
+/// as frequencies for both the initial and the free configuration search.
+pub(crate) enum LzSamples {
+    Tokens(HybridUintSamples),
+    Counts {
+        values: Vec<Vec<(u32, u32)>>,
+        strides: Vec<usize>,
+    },
+}
+
+impl LzSamples {
+    pub(crate) fn select(
+        &self,
+        thorough: bool,
+        min_symbol: u32,
+        pool: Option<&ThreadPool>,
+    ) -> Vec<HybridUintConfig> {
+        let (values, strides) = match self {
+            Self::Tokens(samples) => {
+                return match (thorough, pool) {
+                    (true, Some(p)) => samples.select_exhaustive_with_pool(
+                        min_symbol,
+                        p,
+                        &mut CoderScratch::lossless(),
+                    ),
+                    (true, None) => samples.select_exhaustive(min_symbol),
+                    (false, Some(p)) => {
+                        samples.select_with_pool(p, &mut CoderScratch::lossless(), 0.995)
+                    }
+                    (false, None) => samples.select(),
+                };
+            }
+            Self::Counts { values, strides } => (values, strides),
+        };
+        debug_assert!(!thorough);
+        let chunk = values
+            .len()
+            .div_ceil(pool.map_or(1, ThreadPool::num_threads) * 4)
+            .max(1);
+        let pick = |part: usize| {
+            let mut scratch = HybridAnsSelectorScratch::default();
+            let begin = part * chunk;
+            (begin..(begin + chunk).min(values.len()))
+                .map(|i| {
+                    if values[i].is_empty() {
+                        return HybridUintConfig::DEFAULT;
+                    }
+                    scratch.reset();
+                    count_hybrid_frequencies(values[i].iter().copied(), &mut scratch);
+                    select_hybrid_from_counts(strides[i], 0.995, &mut scratch)
+                })
+                .collect::<Vec<_>>()
+        };
+        let parts = values.len().div_ceil(chunk);
+        match pool {
+            Some(p) => p.map(parts, pick).into_iter().flatten().collect(),
+            None => (0..parts).flat_map(pick).collect(),
+        }
+    }
+
+    /// Search each literal limit on the same alphabet, with a separate
+    /// summed cost per limit. The maxima cover even the unsampled tokens.
+    pub(crate) fn select_free<const N: usize, const LIMITS: usize>(
+        &self,
+        incumbents: &[HybridUintConfig],
+        maxima: &[u32],
+        limits: [u32; LIMITS],
+        pool: Option<&ThreadPool>,
+        scratch: &mut CoderScratch,
+    ) -> [(Vec<HybridUintConfig>, f64); LIMITS] {
+        let one = |i: usize| match self {
+            Self::Tokens(samples) => select_free_config::<N, LIMITS>(
+                &samples.values[i],
+                samples.strides[i],
+                incumbents[i],
+                maxima[i],
+                limits,
+            ),
+            Self::Counts { values, strides } => {
+                if values[i].is_empty() {
+                    [(incumbents[i], 0.0); LIMITS]
+                } else {
+                    select_free_config_counted_of::<N, LIMITS>(
+                        &values[i],
+                        strides[i],
+                        incumbents[i],
+                        maxima[i],
+                        limits,
+                    )
+                }
+            }
+        };
+        let picked: Vec<_> = match pool {
+            Some(pool) if pool.num_threads() > 1 && incumbents.len() >= 4 => {
+                pool.steal_map(scratch, incumbents.len(), |i, _| one(i))
+            }
+            _ => (0..incumbents.len()).map(one).collect(),
+        };
+        std::array::from_fn(|i| {
+            let bits = picked.iter().map(|row| row[i].1).sum();
+            (picked.iter().map(|row| row[i].0).collect(), bits)
+        })
+    }
+}
+
 fn select_exhaustive_config(
     values: &[u32],
     stride: usize,
@@ -577,6 +663,21 @@ fn select_exhaustive_config(
         }
     }
     best
+}
+
+/// Price one fitted lossless ANS table, including its integer representation.
+/// As in the free search, the payload uses normalized symbol probabilities.
+/// Raw bits and the serialized table and configuration lengths are exact.
+pub(crate) fn fitted_ans_cost(counts: &[u32], raw: u64, config: HybridUintConfig) -> f64 {
+    let base = optimize_ans_histogram(counts);
+    let table = refine_ans_histogram_precision(counts, &base).unwrap_or(base);
+    super::ans::ans_data_bits(counts, &table.freqs)
+        + super::ans::ans_table_bits(&table)
+        + raw as f64
+        + hybrid_uint_config_bits(
+            config,
+            uint_config_split_width(counts.len().trailing_zeros()),
+        ) as f64
 }
 
 /// Exact-priced candidates of [`select_free_config`] beyond the incumbent.
@@ -1284,6 +1385,59 @@ where
     )
 }
 
+/// Reuse the default symbol counts for the static and learned DC trees.
+/// A missing price asks the caller to use the ordered token walk.
+/// `counted` supplies the number of leading streams already counted
+/// during predictor selection and their per-context symbol counts.
+pub(crate) fn optimize_dc_streams<'a>(
+    streams: impl Iterator<Item = &'a [Token]>,
+    num_contexts: usize,
+    counted: Option<(usize, Vec<Histogram>)>,
+    huffman_pool: &mut Vec<HuffmanNode>,
+    speed: crate::Speed,
+    pool: &ThreadPool,
+) -> (OwnedEntropyCode, Option<u64>) {
+    if speed.effort().huc_select {
+        let code = optimize_entropy_code_ac_streams(
+            streams,
+            num_contexts,
+            huffman_pool,
+            true,
+            speed,
+            Some(pool),
+        );
+        return (code, None);
+    }
+    let streams: Vec<_> = streams.map(TokenSlice::from).collect();
+    let contexts = if let Some((n, mut histograms)) = counted {
+        debug_assert_eq!(histograms.len(), num_contexts);
+        for tokens in &streams[n..] {
+            build_histograms(tokens, None, &mut histograms);
+        }
+        histograms
+    } else {
+        default_context_histograms(&streams, num_contexts, Some(pool))
+    };
+    let (code, counts) = ac_code_from_counts(
+        &streams,
+        std::borrow::Cow::Owned(contexts),
+        huffman_pool,
+        false,
+        AcClustering::prefix(speed),
+        0.995,
+        Some(pool),
+        false,
+    );
+    // Default ANS symbols cost at most 41 bits including the raw suffix.
+    // Each f32 ANS price (12 - log2(freq)) is a multiple of 2^-21:
+    // either the log or the result is at least 4. With at most 2^26
+    // tokens plus states (32 bits each), products and partial sums
+    // fit in the 53-bit f64 significand in either traversal order.
+    let terms = streams.iter().map(|s| s.len() as u64 + 1).sum::<u64>();
+    let bits = (terms <= 1 << 26).then(|| counted_payload_bits(&code, &counts, streams.len()));
+    (code, bits)
+}
+
 /// JPEG-recompression bundles: as `optimize_entropy_code_ac_streams` at Fast,
 /// but single-symbol contexts (a grayscale JPEG's all-zero chroma) are kept
 /// out of the prefix-cost seeding.
@@ -1385,7 +1539,7 @@ fn xlog2x(value: u32) -> f64 {
     value as f64 * f_log2(value as f64)
 }
 
-fn xlog2x_table() -> &'static [f64] {
+pub(crate) fn xlog2x_table() -> &'static [f64] {
     static TABLE: std::sync::OnceLock<Box<[f64]>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
         [0.0, 0.0]
@@ -1853,13 +2007,13 @@ impl AnsBundleRef<'_> {
         }
     }
 
-    fn token_code(&self) -> AnsTokenCodeRef<'_> {
-        AnsTokenCodeRef {
-            context_map: self.context_map,
-            symbol_info: self.symbols,
-            reverse_maps: self.reverse_maps,
-            hybrid_uint_configs: self.configs,
-        }
+    fn token_code(&self) -> PreparedAnsCode<'_> {
+        PreparedAnsCode::new(
+            self.context_map,
+            self.symbols,
+            self.reverse_maps,
+            self.configs,
+        )
     }
 }
 
@@ -1910,9 +2064,10 @@ fn exact_ans_bundle_bits(
         &mut scratch.huffman_pool,
         &mut header,
     );
-    let code = bundle.token_code();
+    let mut code = bundle.token_code();
     const MIN_PARALLEL_TOKENS: usize = 16_384;
     let total_tokens: usize = streams.iter().map(|stream| stream.len()).sum();
+    code.prepare_counts(total_tokens);
     // Keep similar stream lengths together so that little work remains
     // after the shortest stream ends. Single-threaded counts overlap three
     // state chains. Keep pairs for parallel counts to retain task granularity.
@@ -1949,8 +2104,8 @@ struct AnsIncumbent {
 #[cfg(test)]
 fn exact_ans_stream_bits_pair(
     streams: &[TokenSlice<'_>],
-    first: AnsTokenCodeRef<'_>,
-    second: AnsTokenCodeRef<'_>,
+    first: PreparedAnsCode<'_>,
+    second: PreparedAnsCode<'_>,
     thread_pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> (usize, usize) {
@@ -2224,7 +2379,7 @@ where
         refinement,
         thread_pool,
         scratch,
-        Some(InitialCounts::Clusters(prefix_counts)),
+        Some(prefix_counts),
     );
     if prefix_bits
         < coded_bits(
@@ -2298,6 +2453,31 @@ where
     );
     recounted.orig_context_map = code.orig_context_map.clone();
     Some(recounted)
+}
+
+/// Count-based AC comparisons read the selected distributions and header,
+/// but never the symbol lookup or reverse maps. Build those only after
+/// the final precision search.
+fn counted_ans_candidate(
+    histograms: &[Histogram],
+    context_map: Vec<u8>,
+    hybrid_uint_configs: Vec<HybridUintConfig>,
+) -> OwnedEntropyCode {
+    OwnedEntropyCode {
+        orig_num_contexts: context_map.len(),
+        context_map,
+        hybrid_uint_configs,
+        orig_context_map: None,
+        use_prefix_code: false,
+        ans_histograms: histograms
+            .iter()
+            .map(|h| optimize_ans_histogram(&h.counts))
+            .collect(),
+        prefix_codes: Vec::new(),
+        ans_pricing_freqs: Vec::new(),
+        ans_symbols: Vec::new(),
+        ans_reverse_maps: Vec::new(),
+    }
 }
 
 /// Tables for already clustered histograms, in the given coding mode.
@@ -2409,21 +2589,13 @@ fn counted_payload_bits(code: &OwnedEntropyCode, counts: &[Histogram], streams: 
     (bits + extra as f64) as u64
 }
 
-/// Counts already collected for the current streams. Fast AC keeps
-/// per-context counts, while the prefix race starts with the same
-/// cluster assignments and integer configurations as the ANS incumbent.
-enum InitialCounts<'a> {
-    Contexts(&'a [Histogram]),
-    Clusters(Vec<Histogram>),
-}
-
 fn refine_ans_bundle(
     code: &mut OwnedEntropyCode,
     streams: &[TokenSlice<'_>],
     refinement: AnsRefinement,
     thread_pool: &ThreadPool,
     scratch: &mut CoderScratch,
-    initial: Option<InitialCounts<'_>>,
+    initial_counts: Option<Vec<Histogram>>,
 ) -> (bool, Vec<Histogram>) {
     let exhaustive =
         cfg!(any(feature = "extraslow", test)) && matches!(refinement, AnsRefinement::ExtraSlow);
@@ -2437,14 +2609,9 @@ fn refine_ans_bundle(
     // The incumbent's exact bits carry from one acceptance step to the next
     // (each step either keeps the incumbent or makes its candidate the new
     // one), so every step prices only its candidate.
-    let mut incumbent = AnsIncumbent::default();
-    let initial_contexts = match initial {
-        Some(InitialCounts::Contexts(counts)) => Some(counts),
-        Some(InitialCounts::Clusters(counts)) => {
-            incumbent.counts = Some(counts);
-            None
-        }
-        None => None,
+    let mut incumbent = AnsIncumbent {
+        counts: initial_counts,
+        ..Default::default()
     };
     let counts_fit = streams.iter().map(|s| s.len() as u64).sum::<u64>() <= u64::from(u32::MAX);
     let mut changed = matches!(refinement, AnsRefinement::Slow)
@@ -2467,13 +2634,10 @@ fn refine_ans_bundle(
     } else if code.hybrid_uint_configs.len() <= 1 {
         None
     } else {
-        let contexts = if let Some(contexts) = initial_contexts {
-            contexts
-        } else {
-            counted = batch_context_counts(code, streams);
-            &counted
-        };
-        let proposal = propose_ans_cluster_batch(code, contexts);
+        counted = batch_context_counts(code, streams);
+        let contexts = counted.as_slice();
+        let counts = sum_context_counts(code, contexts);
+        let proposal = propose_ans_cluster_batch(code, contexts, counts);
         // Only infer presence from a u32 total when no context can wrap.
         // Larger bundles keep the original precision and presence scans.
         if counts_fit {
@@ -2922,7 +3086,7 @@ where
     I::Item: Into<TokenSlice<'a>>,
 {
     let streams: Vec<_> = streams.into_iter().map(Into::into).collect();
-    smooth_context_map_with_counts(code, &streams, pool, scratch, None)
+    smooth_context_map_with_counts(code, &streams, pool, scratch, None, None).is_some()
 }
 
 fn smooth_context_map_with_counts(
@@ -2931,7 +3095,8 @@ fn smooth_context_map_with_counts(
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
     initial: Option<&[Histogram]>,
-) -> bool {
+    neutral: Option<&symbol_rows::SymbolRows>,
+) -> Option<Vec<Histogram>> {
     /// The shortest path is linear in the clusters and so is its price table.
     const MAX_CLUSTERS: usize = 64;
     const ROUNDS: usize = 3;
@@ -2940,11 +3105,11 @@ fn smooth_context_map_with_counts(
         || num_contexts <= 1
         || !(2..=MAX_CLUSTERS).contains(&code.hybrid_uint_configs.len())
     {
-        return false;
+        return None;
     }
     let breaks = |map: &[u8]| map.windows(2).filter(|w| w[0] != w[1]).count();
     if breaks(&code.context_map) < code.hybrid_uint_configs.len() {
-        return false;
+        return None;
     }
     let mut group_configs: Vec<HybridUintConfig> = Vec::new();
     for &config in &code.hybrid_uint_configs {
@@ -2955,6 +3120,11 @@ fn smooth_context_map_with_counts(
     let rows = if let Some(initial) = initial {
         debug_assert_eq!(group_configs, [HybridUintConfig::DEFAULT]);
         vec![ContextRows::from_histograms(initial)]
+    } else if let Some(rows) = neutral {
+        group_configs
+            .iter()
+            .map(|&cfg| rows.projected(cfg))
+            .collect()
     } else {
         ContextRows::count(streams, num_contexts, &group_configs, pool, scratch)
     };
@@ -2962,7 +3132,7 @@ fn smooth_context_map_with_counts(
         .filter(|&context| !rows[0].row(context).is_empty())
         .collect();
     if used.is_empty() {
-        return false;
+        return None;
     }
 
     let num_clusters = code.hybrid_uint_configs.len();
@@ -3087,7 +3257,7 @@ fn smooth_context_map_with_counts(
         }
     }
     if map == code.context_map {
-        return false;
+        return None;
     }
 
     let header_bits = |code: &OwnedEntropyCode, scratch: &mut CoderScratch| {
@@ -3109,23 +3279,27 @@ fn smooth_context_map_with_counts(
         if counted.iter().any(|h| h.total_count == 0) {
             compact_ans_clusters(&mut counted, &mut map, &mut configs);
         }
-        let candidate = entropy_code_from_histograms(
-            &counted,
-            map,
-            configs,
-            code.orig_num_contexts,
-            code.use_prefix_code,
-            pool,
-            scratch,
-        );
+        let candidate = if initial.is_some() && !code.use_prefix_code {
+            counted_ans_candidate(&counted, map, configs)
+        } else {
+            entropy_code_from_histograms(
+                &counted,
+                map,
+                configs,
+                code.orig_num_contexts,
+                code.use_prefix_code,
+                pool,
+                scratch,
+            )
+        };
         let new_bits =
             header_bits(&candidate, scratch) + histogram_payload_bits(&candidate, &counted);
         if new_bits + 1.0 < old_bits {
             *code = candidate;
-            return true;
+            return Some(counted);
         }
     }
-    false
+    None
 }
 
 fn refine_ans_precisions(
@@ -3345,8 +3519,8 @@ fn sum_context_counts(code: &OwnedEntropyCode, contexts: &[Histogram]) -> Vec<Hi
 fn propose_ans_cluster_batch(
     code: &OwnedEntropyCode,
     contexts: &[Histogram],
+    mut histograms: Vec<Histogram>,
 ) -> Option<AnsClusterProposal> {
-    let mut histograms = sum_context_counts(code, contexts);
     let mut map = code.context_map.clone();
     let mut configs = code.hybrid_uint_configs.clone();
     // Pack descending frequency and ascending context ID so integer sorting
@@ -3431,6 +3605,9 @@ fn propose_ans_cluster_batch(
 enum AcClustering {
     /// Fixed coarse buckets, no distance search.
     Coarse,
+    /// UltraFast has a single DCT8 block context. The population chooses
+    /// the granularity of the initial grouping.
+    Dct8(u64),
     Prefix {
         isolate_single_symbol: bool,
         max_clusters: usize,
@@ -3476,6 +3653,7 @@ where
         hybrid_acceptance,
         pool,
     )
+    .0
 }
 
 // Iterator adapters only collect slice references; share the entropy setup.
@@ -3487,7 +3665,7 @@ fn optimize_entropy_code_ac_slices(
     clustering: AcClustering,
     hybrid_acceptance: f64,
     pool: Option<&ThreadPool>,
-) -> OwnedEntropyCode {
+) -> (OwnedEntropyCode, Vec<Histogram>) {
     let histograms = default_context_histograms(streams, num_contexts, pool);
     ac_code_from_counts(
         streams,
@@ -3497,7 +3675,132 @@ fn optimize_entropy_code_ac_slices(
         clustering,
         hybrid_acceptance,
         pool,
+        false,
     )
+}
+
+/// The batch only moves contexts between clusters with the same integer
+/// config. Raw bits and the number of ANS states stay fixed. Price the
+/// serialized headers and normalized counts, omitting the state-dependent
+/// rounding to 16-bit words. This avoids a reverse traversal per trial.
+fn refine_counted_clusters(
+    code: &mut OwnedEntropyCode,
+    streams: &[TokenSlice<'_>],
+    contexts: &[Histogram],
+    mut counts: Vec<Histogram>,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> Vec<Histogram> {
+    if code.hybrid_uint_configs.len() > 1
+        && let Some((proposal, map, configs)) =
+            propose_ans_cluster_batch(code, contexts, counts.clone())
+    {
+        let candidate = counted_ans_candidate(&proposal, map, configs);
+        let mut cost = |code: &OwnedEntropyCode, histograms: &[Histogram]| {
+            coded_bits(
+                code,
+                streams,
+                &mut scratch.huffman_pool,
+                Some(pool),
+                histograms,
+            )
+        };
+        if cost(&candidate, &proposal) < cost(code, &counts) {
+            *code = candidate;
+            counts = proposal;
+        }
+    }
+    fill_unused_contexts(code, streams, scratch, Some(contexts));
+    counts
+}
+
+fn refine_counted_precision(
+    code: &mut OwnedEntropyCode,
+    counts: &[Histogram],
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) {
+    let proposals = pool.steal_map(scratch, counts.len(), |i, _| {
+        refine_ans_histogram_precision(&counts[i].counts, &code.ans_histograms[i])
+    });
+    let changed = proposals.iter().any(Option::is_some);
+    for (table, proposal) in code.ans_histograms.iter_mut().zip(proposals) {
+        if let Some(better) = proposal {
+            *table = better;
+        }
+    }
+    if code.ans_symbols.is_empty() {
+        let ans = build_ans_storage_from_selected(
+            counts,
+            std::mem::take(&mut code.ans_histograms),
+            Some(pool),
+        );
+        code.ans_histograms = ans.histograms;
+        code.ans_symbols = ans.symbols;
+        code.ans_reverse_maps = ans.reverse_maps;
+        code.ans_pricing_freqs = ans.pricing_freqs;
+        if code.prefix_codes.is_empty() {
+            code.prefix_codes = build_huffman_codes(counts, &mut scratch.huffman_pool);
+        }
+    } else if changed {
+        (code.ans_symbols, code.ans_reverse_maps) = build_ans_symbol_tables(&code.ans_histograms);
+    }
+}
+
+const DCT8_CONTEXTS: usize =
+    crate::ac_context::K_NON_ZERO_BUCKETS + crate::ac_context::K_ZERO_DENSITY_CONTEXT_COUNT;
+
+/// Initial DCT8 grouping, trained by merging the two context histograms
+/// with the smallest increase in coding cost. Short streams pay more for
+/// signaling tables, so continue merging for smaller token populations.
+/// The per-image histograms, moves and context-map smoothing remain adaptive.
+fn dct8_seed(tokens: u64) -> [u8; DCT8_CONTEXTS] {
+    static FINE: [u8; DCT8_CONTEXTS] = [
+        0, 1, 2, 3, 4, 4, 5, 5, 6, 7, 7, 8, 8, 9, 9, 9, 10, 10, 10, 10, 11, 12, 12, 12, 13, 13, 13,
+        13, 13, 13, 13, 13, 0, 0, 0, 0, 0, 0, 14, 15, 16, 17, 18, 19, 18, 14, 14, 17, 18, 20, 18,
+        20, 18, 19, 21, 22, 21, 17, 23, 24, 19, 20, 19, 21, 21, 22, 18, 24, 23, 24, 23, 22, 25, 22,
+        23, 24, 19, 23, 23, 22, 16, 24, 19, 26, 23, 17, 19, 24, 21, 20, 19, 17, 21, 19, 18, 18, 27,
+        15, 14, 0, 28, 28, 29, 23, 30, 27, 30, 29, 29, 23, 31, 18, 25, 19, 27, 25, 25, 22, 25, 23,
+        18, 19, 27, 19, 27, 25, 25, 17, 16, 23, 18, 23, 18, 32, 33, 17, 18, 19, 27, 34, 25, 17, 25,
+        19, 27, 23, 25, 23, 25, 21, 18, 18, 27, 21, 18, 27, 30, 14, 30, 15, 15, 0, 35, 35, 35, 21,
+        36, 30, 29, 36, 37, 21, 36, 27, 31, 18, 30, 38, 31, 22, 33, 21, 30, 18, 30, 18, 30, 33, 31,
+        26, 36, 18, 30, 18, 30, 32, 38, 23, 30, 27, 30, 25, 31, 26, 25, 27, 39, 21, 25, 21, 30, 18,
+        30, 30, 39, 18, 30, 39, 39, 15, 28, 2, 15, 40, 0, 41, 42, 25, 37, 29, 43, 42, 42, 25, 37,
+        29, 44, 29, 44, 33, 37, 26, 33, 30, 44, 39, 44, 39, 44, 33, 37, 21, 36, 30, 44, 30, 29, 32,
+        38, 25, 29, 39, 44, 31, 29, 21, 31, 39, 44, 25, 16, 25, 29, 30, 29, 39, 44, 30, 29, 28, 43,
+        2, 2, 45, 0, 40, 45, 29, 42, 46, 47, 40, 40, 29, 42, 43, 46, 43, 46, 37, 37, 25, 36, 29,
+        43, 43, 46, 43, 46, 37, 35, 25, 37, 44, 43, 44, 43, 25, 31, 16, 44, 43, 46, 29, 44, 25, 16,
+        44, 46, 16, 44, 16, 43, 44, 43, 46, 47, 28, 43, 46, 47, 48, 0, 45, 48, 35, 40, 49, 50, 45,
+        48, 43, 40, 47, 49, 47, 49, 35, 51, 16, 37, 43, 47, 47, 49, 47, 49, 51, 51, 29, 35, 46, 47,
+        46, 47, 31, 29, 44, 46, 47, 49, 43, 46, 16, 44, 46, 49, 43, 46, 44, 46, 46, 47, 47, 4, 15,
+        2, 52, 0, 48, 52, 49, 48, 53, 54, 48, 54, 49, 48, 53, 53, 50, 53, 49, 50, 43, 51, 49, 50,
+        50, 53, 50, 53, 50, 50, 46, 49, 49, 50, 50, 50, 43, 46, 47, 49, 50, 53, 49, 49, 46, 46, 49,
+        53, 47, 49, 46, 46, 0, 5, 55, 0, 52, 55, 54, 54, 54, 52, 52, 52, 54, 54, 54, 54, 54, 54,
+        53, 54, 49, 50, 53, 54, 54, 54, 54, 54, 54, 54, 53, 50, 54, 54, 54, 54, 49, 4, 50, 54, 2,
+        54, 0, 5, 0, 5, 0, 0,
+    ];
+    static TO_24: [u8; 56] = [
+        0, 1, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8, 8, 9, 10, 11, 12, 9, 13, 13, 13, 12, 14, 14, 15, 12,
+        9, 2, 16, 11, 11, 17, 18, 15, 19, 18, 19, 15, 16, 20, 20, 19, 21, 2, 20, 21, 3, 22, 3, 22,
+        20, 23, 22, 23, 23,
+    ];
+    static TO_32: [u8; 56] = [
+        0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 10, 10, 10, 11, 12, 13, 14, 15, 16, 16, 17, 18, 19, 19,
+        20, 14, 11, 2, 21, 13, 13, 22, 23, 24, 25, 23, 25, 24, 21, 26, 26, 25, 27, 2, 26, 27, 3,
+        28, 3, 29, 26, 30, 29, 31, 30,
+    ];
+    static TO_40: [u8; 56] = [
+        0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 10, 11, 11, 12, 13, 14, 15, 16, 17, 17, 18, 19, 20, 20,
+        21, 15, 12, 2, 22, 23, 14, 24, 25, 26, 27, 25, 28, 26, 22, 29, 30, 31, 32, 33, 30, 32, 34,
+        35, 36, 37, 29, 38, 37, 39, 38,
+    ];
+    let remap = match tokens {
+        0..=98_304 => &TO_24,
+        98_305..=262_144 => &TO_32,
+        262_145..=524_288 => &TO_40,
+        _ => return FINE,
+    };
+    FINE.map(|cluster| remap[cluster as usize])
 }
 
 /// Without hybrid selection or a context-plan race the initial symbol
@@ -3510,12 +3813,19 @@ pub(crate) fn finalize_default_ac(
     scratch: &mut CoderScratch,
 ) -> OwnedEntropyCode {
     let contexts = default_context_histograms(streams, num_contexts, Some(pool));
+    let tokens = streams.iter().map(|s| s.len() as u64).sum::<u64>();
     let clustering = if speed.effort().ac_prefix_clustering {
         AcClustering::prefix(speed)
+    } else if speed == crate::Speed::UltraFast
+        && num_contexts == DCT8_CONTEXTS
+        && tokens <= u64::from(u32::MAX)
+    {
+        AcClustering::Dct8(tokens)
     } else {
         AcClustering::Coarse
     };
-    let mut code = ac_code_from_counts(
+    let cached = (tokens <= u64::from(u32::MAX)).then_some(contexts.as_slice());
+    let (mut code, counts) = ac_code_from_counts(
         streams,
         std::borrow::Cow::Borrowed(&contexts),
         &mut scratch.huffman_pool,
@@ -3523,21 +3833,32 @@ pub(crate) fn finalize_default_ac(
         clustering,
         0.995,
         Some(pool),
+        cached.is_some(),
     );
     // Keep the ordinary scans when the total could overflow a u32 count.
-    let cached = (streams.iter().map(|s| s.len() as u64).sum::<u64>() <= u64::from(u32::MAX))
-        .then_some(contexts.as_slice());
     if !code.use_prefix_code {
+        if let Some(contexts) = cached {
+            let mut counts =
+                refine_counted_clusters(&mut code, streams, contexts, counts, pool, scratch);
+            // Smoothing can replace the tables. Fit precision to the settled map.
+            if let Some(smoothed) =
+                smooth_context_map_with_counts(&mut code, streams, pool, scratch, cached, None)
+            {
+                counts = smoothed;
+            }
+            refine_counted_precision(&mut code, &counts, pool, scratch);
+            return code;
+        }
         refine_ans_bundle(
             &mut code,
             streams,
             AnsRefinement::Fast { recluster: false },
             pool,
             scratch,
-            cached.map(InitialCounts::Contexts),
+            None,
         );
     }
-    smooth_context_map_with_counts(&mut code, streams, pool, scratch, cached);
+    smooth_context_map_with_counts(&mut code, streams, pool, scratch, cached, None);
     code
 }
 
@@ -3571,7 +3892,8 @@ fn ac_code_from_counts(
     clustering: AcClustering,
     hybrid_acceptance: f64,
     pool: Option<&ThreadPool>,
-) -> OwnedEntropyCode {
+    defer_ans: bool,
+) -> (OwnedEntropyCode, Vec<Histogram>) {
     let num_contexts = contexts.len();
     let mut histograms;
     let mut context_map: Vec<u8> = Vec::new();
@@ -3593,8 +3915,14 @@ fn ac_code_from_counts(
         const NZ_CONTEXTS: usize = crate::ac_context::K_NON_ZERO_BUCKETS;
         let mut coarse = vec![Histogram::new(); COARSE_CLUSTERS];
         let mut coarse_map = vec![0usize; num_contexts];
+        let seed = match clustering {
+            AcClustering::Dct8(tokens) => Some(dct8_seed(tokens)),
+            _ => None,
+        };
         for (context, histogram) in contexts.iter().enumerate() {
-            let bucket = if context < NZ_CONTEXTS {
+            let bucket = if let Some(seed) = &seed {
+                seed[context] as usize
+            } else if context < NZ_CONTEXTS {
                 context * (COARSE_CLUSTERS / 2) / NZ_CONTEXTS
             } else {
                 let z_contexts = num_contexts - NZ_CONTEXTS;
@@ -3678,11 +4006,15 @@ fn ac_code_from_counts(
             .collect();
         ans.use_prefix_code = choose_use_prefix_code(&histograms, &selected_histograms, &depths);
         if !ans.use_prefix_code {
-            ans = build_ans_storage_from_selected(&histograms, selected_histograms, pool);
+            if defer_ans {
+                ans.histograms = selected_histograms;
+            } else {
+                ans = build_ans_storage_from_selected(&histograms, selected_histograms, pool);
+            }
         }
     }
 
-    OwnedEntropyCode {
+    let code = OwnedEntropyCode {
         context_map,
         prefix_codes,
         hybrid_uint_configs,
@@ -3693,7 +4025,8 @@ fn ac_code_from_counts(
         ans_pricing_freqs: ans.pricing_freqs,
         ans_symbols: ans.symbols,
         ans_reverse_maps: ans.reverse_maps,
-    }
+    };
+    (code, histograms)
 }
 
 pub(crate) fn build_entropy_code_no_cluster(
@@ -4178,6 +4511,23 @@ pub(crate) fn write_prefix_codes(
     }
 }
 
+// Long runs are common in the fixed AC context layout.
+#[inline]
+fn run_length(symbols: &[u8]) -> usize {
+    let value = symbols[0];
+    if symbols.get(1) != Some(&value) {
+        return 1;
+    }
+    let mut n = 2;
+    while symbols[n..].first_chunk::<8>() == Some(&[value; 8]) {
+        n += 8;
+    }
+    while symbols.get(n) == Some(&value) {
+        n += 1;
+    }
+    n
+}
+
 /// Move-to-front transform of a context map, libjxl `MoveToFrontTransform`.
 /// Long runs of one cluster become runs of symbol 0, which the prefix code then
 /// codes in a fraction of a bit — the difference between ~0.66 bits and ~0.15
@@ -4188,14 +4538,21 @@ fn move_to_front_transform(map: &[u8], out: &mut Vec<u8>) {
         return;
     };
     let mut mtf: Vec<u8> = (0..=max_value).collect();
-    for &value in map {
-        let index = mtf.iter().position(|&v| v == value).unwrap_or(0);
+    let mut pos = 0;
+    while pos < map.len() {
+        let value = map[pos];
+        let index = mtf.iter().position(|&v| v == value).unwrap();
         out.push(index as u8);
-        // Move the used symbol to the front.
         for i in (1..=index).rev() {
             mtf[i] = mtf[i - 1];
         }
         mtf[0] = value;
+        pos += 1;
+        // Repetitions are zeros after moving the first symbol.
+        if map.get(pos) == Some(&value) {
+            pos += run_length(&map[pos..]);
+            out.resize(pos, 0);
+        }
     }
 }
 
@@ -4246,25 +4603,27 @@ pub(crate) fn write_context_map(
     }
 
     // The entries in signaled order.
-    let mut entries: Vec<u8> = Vec::with_capacity(num_contexts);
-    match code.orig_context_map {
-        Some(orig) => entries.extend(
-            orig[..code.orig_num_contexts]
+    let ordered;
+    let entries = match code.orig_context_map {
+        Some(orig) => {
+            ordered = orig[..code.orig_num_contexts]
                 .iter()
-                .map(|&context| code.context_map[context as usize]),
-        ),
-        None => entries.extend_from_slice(code.context_map),
-    }
+                .map(|&context| code.context_map[context as usize])
+                .collect::<Vec<_>>();
+            &ordered[..]
+        }
+        None => code.context_map,
+    };
 
     let mut mtf = Vec::with_capacity(entries.len());
-    move_to_front_transform(&entries, &mut mtf);
+    move_to_front_transform(entries, &mut mtf);
 
     // Four candidate encodings: {raw, MTF} x {plain, run-length}. MTF turns runs
     // of one cluster into runs of symbol 0, but it also *breaks* the periodic
     // repeats that run-length coding feeds on, so the two are not additive and
     // the pair has to be chosen jointly. Measured on real AC maps: plain 546 B,
     // MTF 546 B, MTF+RLE 463 B, raw+RLE 437 B.
-    let raw_runs = run_length_symbols(&entries);
+    let raw_runs = run_length_symbols(entries);
     let mtf_runs = run_length_symbols(&mtf);
 
     // The order-0 estimates only rank the candidates; the pick is by exact
@@ -4274,15 +4633,27 @@ pub(crate) fn write_context_map(
     // 7449, where run-length coding takes ~240.
     static VARIANTS: [(bool, bool); 4] =
         [(false, false), (true, false), (false, true), (true, true)];
-    let estimates = [
-        context_map_cost(&entries),
-        context_map_cost(&mtf),
-        run_length_cost(&raw_runs),
-        run_length_cost(&mtf_runs),
-    ];
+    let raw_cost = run_length_cost(&raw_runs);
+    let mtf_cost = run_length_cost(&mtf_runs);
+    // Each plain estimate costs at least one bit per entry. Neither
+    // plain variant can reach the runner-up cutoff on a long, sparse map.
+    let has_runs = raw_runs.len() < entries.len() || mtf_runs.len() < entries.len();
+    const RUNNER_UP_RATIO: f64 = 1.2;
+    let small = entries.len() <= 256;
+    let skip_plain =
+        !small && has_runs && RUNNER_UP_RATIO * raw_cost.min(mtf_cost) < entries.len() as f64;
+    let estimates = if skip_plain {
+        [f64::INFINITY, f64::INFINITY, raw_cost, mtf_cost]
+    } else {
+        [
+            context_map_cost(entries),
+            context_map_cost(&mtf),
+            raw_cost,
+            mtf_cost,
+        ]
+    };
     // Without a single run the run-length codings only add the LZ77 header
     // (and would recurse into this function for their two-context map).
-    let has_runs = raw_runs.len() < entries.len() || mtf_runs.len() < entries.len();
     let mut order: Vec<usize> = if has_runs {
         vec![0, 1, 2, 3]
     } else {
@@ -4291,16 +4662,17 @@ pub(crate) fn write_context_map(
     order.shared_sort_by(|&a, &b| estimates[a].total_cmp(&estimates[b]).then(a.cmp(&b)));
     // Small maps are cheap enough to serialize every way; large ones try the
     // runner-up only when the estimates are close.
-    let small = entries.len() <= 256;
     let mut best: Option<BitWriter> = None;
     for (rank, &i) in order.iter().enumerate() {
-        if !small && (rank >= 2 || (rank == 1 && estimates[i] > 1.2 * estimates[order[0]])) {
+        if !small
+            && (rank >= 2 || (rank == 1 && estimates[i] > RUNNER_UP_RATIO * estimates[order[0]]))
+        {
             break;
         }
         let (use_mtf, use_lz77) = VARIANTS[i];
         let mut probe = BitWriter::new();
         write_context_map_body(
-            &entries,
+            entries,
             &mtf,
             &raw_runs,
             &mtf_runs,
@@ -4323,7 +4695,7 @@ pub(crate) fn write_context_map(
         if 3 + entries.len() * bits_per_entry < best.bits_written() {
             w.write(1, 1);
             w.write(2, bits_per_entry as u64);
-            for &e in &entries {
+            for &e in entries {
                 w.write(bits_per_entry, u64::from(e));
             }
             return;
@@ -4458,12 +4830,9 @@ fn run_length_symbols(symbols: &[u8]) -> Vec<RunSymbol> {
     let mut out: Vec<RunSymbol> = Vec::with_capacity(symbols.len());
     let mut i = 0usize;
     while i < symbols.len() {
-        let mut j = i;
-        while j + 1 < symbols.len() && symbols[j + 1] == symbols[i] {
-            j += 1;
-        }
+        let len = run_length(&symbols[i..]);
         out.push(RunSymbol::Literal(symbols[i]));
-        let extra = (j - i) as u32;
+        let extra = (len - 1) as u32;
         if extra >= LZ77_MIN_LENGTH {
             out.push(RunSymbol::Copy {
                 length_value: extra - LZ77_MIN_LENGTH,
@@ -4471,7 +4840,7 @@ fn run_length_symbols(symbols: &[u8]) -> Vec<RunSymbol> {
         } else {
             out.resize(out.len() + extra as usize, RunSymbol::Literal(symbols[i]));
         }
-        i = j + 1;
+        i += len;
     }
     out
 }
@@ -4590,6 +4959,111 @@ mod mode_choice_tests {
 #[cfg(test)]
 mod ans_refinement_tests {
     use super::*;
+
+    #[test]
+    fn default_dc_prices_match_ordered_token_walk() {
+        // Validate the binary precision bound for every possible ANS frequency.
+        for freq in 1..=ANS_TAB_SIZE {
+            let price = super::super::ANS_LOG_TAB_SIZE as f32
+                - crate::adaptive_quant::dirty_log2f(freq as f32);
+            assert_eq!((price * (1 << 21) as f32).fract(), 0.);
+        }
+        let pool = ThreadPool::new_lossless(1);
+        let tokens: Vec<_> = (0..32768u32)
+            .map(|i| {
+                let v = match i % 37 {
+                    0 => u32::MAX,
+                    1..=5 => i.wrapping_mul(369_273),
+                    _ => 0,
+                };
+                Token::new(i % 17, v)
+            })
+            .collect();
+        for speed in [crate::Speed::UltraFast, crate::Speed::Fastest] {
+            for len in [1, 51, tokens.len()] {
+                let pieces = || tokens[..len].chunks(4091).chain([&tokens[..0]]);
+                let (code, cost) =
+                    optimize_dc_streams(pieces(), 20, None, &mut Vec::new(), speed, &pool);
+                let first = pieces().next().unwrap();
+                let counts = default_context_histograms(&[first.into()], 20, None);
+                let (cached, cached_cost) = optimize_dc_streams(
+                    pieces(),
+                    20,
+                    Some((1, counts)),
+                    &mut Vec::new(),
+                    speed,
+                    &pool,
+                );
+                assert_eq!(cached.context_map, code.context_map);
+                assert_eq!(cached_cost, cost);
+                assert_eq!(cached.use_prefix_code, code.use_prefix_code);
+                assert_eq!(
+                    cost,
+                    Some(crate::entropy::estimate_ac_plain_bits(pieces(), &code))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dct8_seed_counts_and_nesting_at_boundaries() {
+        let mut previous = dct8_seed(0);
+        for (start, end, clusters) in [
+            (0, 98_304, 24),
+            (98_305, 262_144, 32),
+            (262_145, 524_288, 40),
+            (524_289, u64::from(u32::MAX), 56),
+        ] {
+            let seed = dct8_seed(start);
+            assert_eq!(seed, dct8_seed(end));
+            assert_eq!(
+                seed.len(),
+                crate::ac_context::AcCtxPlan::dct8_only().num_ac_contexts()
+            );
+            let mut parent = vec![None; clusters];
+            for (cluster, coarse) in seed.into_iter().zip(previous) {
+                let slot = &mut parent[usize::from(cluster)];
+                assert_eq!(*slot.get_or_insert(coarse), coarse);
+            }
+            assert!(parent.iter().all(Option::is_some));
+            previous = seed;
+        }
+    }
+
+    #[test]
+    fn default_ac_tables_match_final_context_populations() {
+        let mut scratch = CoderScratch::lossless();
+        let pool = ThreadPool::new_lossless(1);
+        let tokens: Vec<_> = (0..100_000u32)
+            .map(|i| {
+                // Skewed frequencies, unused contexts and values needing extra bits.
+                let value = match i % 11 {
+                    0 => i % 8192,
+                    1..=4 => i % 3,
+                    _ => 0,
+                };
+                Token::new(i % 473, value)
+            })
+            .collect();
+        let streams: Vec<_> = tokens.chunks(16_384).map(TokenSlice::from).collect();
+        let code = finalize_default_ac(&streams, 495, crate::Speed::UltraFast, &pool, &mut scratch);
+        assert!(!code.use_prefix_code);
+        let counts = clustered_histograms(
+            &streams,
+            &code.context_map,
+            &code.hybrid_uint_configs,
+            None,
+            &mut scratch,
+        );
+        // Rebuild from the original token stream under the accepted map. Any
+        // stale pre-smoothing population or reverse lookup changes this result.
+        let (expected, _, reverse) = build_ans_code_parts(&counts, true);
+        assert_eq!(code.ans_histograms.len(), expected.len());
+        for (actual, table) in code.ans_histograms.iter().zip(expected) {
+            assert_eq!(actual.freqs, table.freqs);
+        }
+        assert_eq!(code.ans_reverse_maps, reverse);
+    }
 
     #[test]
     fn joint_literal_limits_match_separate_searches() {
@@ -4927,7 +5401,7 @@ mod ans_refinement_tests {
                     refinement,
                     &pool,
                     &mut scratch,
-                    Some(InitialCounts::Clusters(initial)),
+                    Some(initial),
                 );
                 assert_eq!(changed, round == 0);
                 assert!(code.hybrid_uint_configs.len() > 1);
@@ -5145,6 +5619,23 @@ mod context_map_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn repeated_map_entries_match_individual_moves() {
+        let map: Vec<_> = (1..=130)
+            .flat_map(|i| std::iter::repeat_n((i % 17) as u8, i))
+            .collect();
+        let mut table: Vec<u8> = (0..17).collect();
+        let mut encoded = Vec::new();
+        move_to_front_transform(&map, &mut encoded);
+        assert_eq!(encoded.len(), map.len());
+        for (&value, &index) in map.iter().zip(&encoded) {
+            assert_eq!(table.remove(index as usize), value);
+            table.insert(0, value);
+        }
+        assert_eq!(decode(&run_length_symbols(&encoded)), encoded);
+        assert_eq!(decode(&run_length_symbols(&map)), map);
     }
 
     #[test]

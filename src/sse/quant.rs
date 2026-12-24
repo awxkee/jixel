@@ -61,6 +61,84 @@ pub(crate) fn dequantize_y_sse41(
     }
 }
 
+#[inline]
+#[target_feature(enable = "sse4.1")]
+fn quantize_ac_vector(
+    qmv: __m128,
+    qs: __m128,
+    inv: __m128,
+    threshold: __m128,
+) -> (__m128i, __m128i) {
+    let sign = _mm_set1_ps(-0.0);
+    let val = _mm_mul_ps(_mm_mul_ps(qmv, qs), inv);
+    let abs = _mm_andnot_ps(sign, val);
+    let keep = _mm_cmpge_ps(abs, threshold);
+    let truncated = _mm_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(val);
+    let frac = _mm_sub_ps(val, truncated);
+    let abs_frac = _mm_andnot_ps(sign, frac);
+    let ge_half = _mm_cmpge_ps(abs_frac, _mm_set1_ps(0.5));
+    let signed_one = _mm_or_ps(_mm_set1_ps(1.0), _mm_and_ps(val, sign));
+    let q = _mm_cvttps_epi32(_mm_add_ps(truncated, _mm_and_ps(signed_one, ge_half)));
+    let mask = _mm_castps_si128(keep);
+    (_mm_and_si128(mask, q), mask)
+}
+
+#[cfg(not(target_feature = "fma"))]
+#[target_feature(enable = "sse4.1")]
+pub(crate) fn quantize_dct8_sse41(
+    p: &crate::group::Dct8Quantizer<'_>,
+    block: &[[f32; 64]; 3],
+    qac: f32,
+    factors: [f32; 3],
+    out: &mut [[i32; 64]; 3],
+) -> [u8; 3] {
+    debug_assert!(p.thresholds.iter().flatten().all(|&t| t >= 0.5));
+    let mut counts = [_mm_setzero_si128(); 3];
+    let qs = p.multipliers.map(|m| _mm_set1_ps(qac * m));
+    let inv = _mm_set1_ps(1. / qac);
+    for band in 0..2 {
+        let thresholds = p
+            .thresholds
+            .map(|t| [_mm_set1_ps(t[2 * band]), _mm_set1_ps(t[2 * band + 1])]);
+        for row in 0..4 {
+            for half in 0..2 {
+                let i = band * 8 + row * 2 + half;
+                let j = i * 4;
+                // SAFETY: every offset addresses a full vector within a 64-element array.
+                unsafe {
+                    let mut quantize = |c: usize, v| {
+                        let w = _mm_loadu_ps(p.inv[c][j..].as_ptr());
+                        let (levels, keep) = quantize_ac_vector(w, qs[c], v, thresholds[c][half]);
+                        counts[c] = _mm_sub_epi32(counts[c], keep);
+                        levels
+                    };
+                    let y = quantize(1, _mm_loadu_ps(block[1][j..].as_ptr()));
+                    _mm_storeu_si128(out[1][j..].as_mut_ptr().cast(), y);
+                    let level =
+                        super::ac_strategy::sse_dequantized_level_f32(_mm_cvtepi32_ps(y), p.bias);
+                    let rec =
+                        _mm_mul_ps(_mm_mul_ps(level, _mm_loadu_ps(p.matrix[j..].as_ptr())), inv);
+                    let rec = if i == 0 {
+                        _mm_blend_ps::<1>(rec, _mm_setzero_ps())
+                    } else {
+                        rec
+                    };
+                    for c in [0, 2] {
+                        let input = _mm_loadu_ps(block[c][j..].as_ptr());
+                        let residual = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(-factors[c]), rec), input);
+                        _mm_storeu_si128(out[c][j..].as_mut_ptr().cast(), quantize(c, residual));
+                    }
+                }
+            }
+        }
+    }
+    [0, 1, 2].map(|c| {
+        let v = counts[c];
+        let pair = _mm_hadd_epi32(v, v);
+        _mm_cvtsi128_si32(_mm_hadd_epi32(pair, pair)) as u8 - u8::from(out[c][0] != 0)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "sse4.1")]
 pub(crate) fn quantize_block_ac_sse41(
@@ -93,8 +171,6 @@ pub(crate) fn quantize_block_ac_sse41(
 
     let half = width / 2;
     let qs = _mm_set1_ps(q_scaled);
-    let sign = _mm_set1_ps(-0.0);
-    let zero_i = _mm_setzero_si128();
 
     for (y, ((qm_row, in_row), out_row)) in qm
         .chunks_exact(width)
@@ -119,16 +195,7 @@ pub(crate) fn quantize_block_ac_sse41(
             let threshold = if x >= half { thr_hi } else { thr_lo };
             let qmv = unsafe { _mm_loadu_ps(qm4.as_ptr()) };
             let inv = unsafe { _mm_loadu_ps(in4.as_ptr()) };
-            let val = _mm_mul_ps(_mm_mul_ps(qmv, qs), inv);
-            let abs = _mm_andnot_ps(sign, val);
-            let keep = _mm_cmpge_ps(abs, _mm_set1_ps(threshold));
-            let truncated = _mm_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(val);
-            let frac = _mm_sub_ps(val, truncated);
-            let abs_frac = _mm_andnot_ps(sign, frac);
-            let ge_half = _mm_cmpge_ps(abs_frac, _mm_set1_ps(0.5));
-            let signed_one = _mm_or_ps(_mm_set1_ps(1.0), _mm_and_ps(val, sign));
-            let q = _mm_cvttps_epi32(_mm_add_ps(truncated, _mm_and_ps(signed_one, ge_half)));
-            let q = _mm_blendv_epi8(zero_i, q, _mm_castps_si128(keep));
+            let (q, _) = quantize_ac_vector(qmv, qs, inv, _mm_set1_ps(threshold));
             unsafe { _mm_storeu_si128(out4.as_mut_ptr().cast::<__m128i>(), q) };
         }
     }

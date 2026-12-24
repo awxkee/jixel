@@ -344,7 +344,73 @@ pub(crate) fn xyb_to_rgb_rows(m: &XybMatrix, input: [&[f32]; 3], output: [&mut [
     }
 }
 
-pub(crate) type ToXybBandFn = unsafe fn(&XybMatrix, [&[f32]; 3], [&mut [f32]; 3], usize);
+pub(crate) type Rgb8ToXybFn = unsafe fn(&XybMatrix, &[f32; 256], &[[u8; 3]], [&mut [f32]; 3]);
+
+/// The direct RGB8 kernels omit the negative clamp and the cube root's
+/// zero case. Check once per image that every opsin row starts with the
+/// positive bias and receives only nonnegative contributions.
+pub(crate) fn selected_rgb8_to_xyb(matrix: &XybMatrix, lut: &[f32; 256]) -> Option<Rgb8ToXybFn> {
+    if !matrix
+        .fwd
+        .iter()
+        .chain(lut)
+        .all(|&x| x.is_finite() && x >= 0.)
+    {
+        return None;
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        return Some(crate::avx::rgb8_to_xyb_avx2);
+    }
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
+    if std::is_x86_feature_detected!("sse4.1") {
+        return Some(crate::sse::rgb8_to_xyb_sse41);
+    }
+    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+    return Some(crate::neon::rgb8_to_xyb_neon);
+    #[cfg(not(all(target_arch = "aarch64", feature = "neon")))]
+    None
+}
+
+/// Decode one vector at a time. Pad the last vector so that it always
+/// uses the same cube-root seed and operation order as the full band.
+#[cfg(any(
+    all(target_arch = "x86_64", feature = "avx"),
+    all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
+    all(target_arch = "aarch64", feature = "neon")
+))]
+#[inline(always)]
+pub(crate) fn rgb8_to_xyb_band<const N: usize>(
+    lut: &[f32; 256],
+    src: &[[u8; 3]],
+    [x, y, b]: [&mut [f32]; 3],
+    convert: impl Fn([f32; N], [f32; N], [f32; N]) -> [[f32; N]; 3],
+) {
+    assert_eq!(src.len(), x.len());
+    assert_eq!(src.len(), y.len());
+    assert_eq!(src.len(), b.len());
+    let convert_pixels = |pixels: &[[u8; 3]; N]| {
+        let channel = |c: usize| pixels.map(|p| lut[usize::from(p[c])]);
+        convert(channel(0), channel(1), channel(2))
+    };
+    let (src, tail) = src.as_chunks::<N>();
+    let (x, xt) = x.as_chunks_mut::<N>();
+    let (y, yt) = y.as_chunks_mut::<N>();
+    let (b, bt) = b.as_chunks_mut::<N>();
+    for (((pixels, x), y), b) in src.iter().zip(x).zip(y).zip(b) {
+        [*x, *y, *b] = convert_pixels(pixels);
+    }
+    if !tail.is_empty() {
+        let mut pixels = [[0; 3]; N];
+        pixels[..tail.len()].copy_from_slice(tail);
+        for (dst, out) in [xt, yt, bt].into_iter().zip(convert_pixels(&pixels)) {
+            dst.copy_from_slice(&out[..tail.len()]);
+        }
+    }
+}
+
+pub(crate) type ToXybBandFn = unsafe fn(&XybMatrix, [&mut [f32]; 3]);
 
 fn select_to_xyb_band_fn() -> ToXybBandFn {
     #[cfg(all(target_arch = "x86_64", feature = "avx"))]
@@ -368,22 +434,16 @@ fn select_to_xyb_band_fn() -> ToXybBandFn {
     }
 }
 
-#[cfg(not(any(
-    all(target_arch = "aarch64", feature = "neon"),
-    all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm")
-)))]
-fn to_xyb_f32_band(m: &XybMatrix, input: [&[f32]; 3], output: [&mut [f32]; 3], _w: usize) {
-    let [rp, gp, bp] = input;
-    let [xp, yp, out_bp] = output;
-    for (((((r, g), b), x), y), out_b) in rp
-        .iter()
-        .zip(gp.iter())
-        .zip(bp.iter())
-        .zip(xp.iter_mut())
-        .zip(yp.iter_mut())
-        .zip(out_bp.iter_mut())
-    {
-        (*x, *y, *out_b) = rgb_to_xyb_pixel_f32(m, *r, *g, *b);
+#[cfg(any(
+    test,
+    not(any(
+        all(target_arch = "aarch64", feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm")
+    ))
+))]
+fn to_xyb_f32_band(m: &XybMatrix, [r, g, b]: [&mut [f32]; 3]) {
+    for ((r, g), b) in r.iter_mut().zip(g).zip(b) {
+        (*r, *g, *b) = rgb_to_xyb_pixel_f32(m, *r, *g, *b);
     }
 }
 
@@ -394,48 +454,8 @@ pub(crate) fn selected_to_xyb_band_fn() -> ToXybBandFn {
     *TO_XYB_BAND_FN.get_or_init(select_to_xyb_band_fn)
 }
 
-#[cfg(test)]
-pub(crate) fn to_xyb_with_fn(
-    f: ToXybBandFn,
-    m: &XybMatrix,
-    linear: &Image3F,
-    xyb: &mut Image3F,
-    pool: &ThreadPool,
-    scratch: &mut CoderScratch,
-) {
-    debug_assert_eq!(linear.xsize(), xyb.xsize());
-    debug_assert_eq!(linear.ysize(), xyb.ysize());
-
-    let w = linear.xsize();
-    let input = [
-        linear.plane_data(0),
-        linear.plane_data(1),
-        linear.plane_data(2),
-    ];
-    let mut offset = 0;
-    let mut jobs: Vec<_> = xyb
-        .row_bands_mut(pool.num_threads())
-        .into_iter()
-        .map(|output| {
-            let end = offset + output[0].len();
-            let input = [
-                &input[0][offset..end],
-                &input[1][offset..end],
-                &input[2][offset..end],
-            ];
-            offset = end;
-            Some((input, output))
-        })
-        .collect();
-
-    pool.steal_for_each_mut(scratch, &mut jobs, |_i, job, _scratch| {
-        let (input, output) = job.take().unwrap();
-        unsafe { f(m, input, output, w) };
-    });
-}
-
-/// Reuse the owned RGB planes for XYB. A worker stages one input row so the
-/// existing SIMD kernels read and write disjoint slices, including scalar tails.
+/// Each pixel depends only on its own RGB components, so SIMD vectors can
+/// cross row boundaries and only the final vector in a band needs a tail.
 pub(crate) fn to_xyb_in_place_with_fn(
     f: ToXybBandFn,
     m: &XybMatrix,
@@ -443,29 +463,15 @@ pub(crate) fn to_xyb_in_place_with_fn(
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) {
-    let w = image.xsize();
     let mut jobs: Vec<_> = image
         .row_bands_mut(pool.num_threads())
         .into_iter()
         .map(Some)
         .collect();
     pool.steal_for_each_mut(scratch, &mut jobs, |_i, job, _scratch| {
-        let [r, g, b] = job.take().unwrap();
-        let mut row = vec![0.0; 3 * w];
-        let (r_in, rest) = row.split_at_mut(w);
-        let (g_in, b_in) = rest.split_at_mut(w);
-        for ((r, g), b) in r
-            .chunks_exact_mut(w)
-            .zip(g.chunks_exact_mut(w))
-            .zip(b.chunks_exact_mut(w))
-        {
-            r_in.copy_from_slice(r);
-            g_in.copy_from_slice(g);
-            b_in.copy_from_slice(b);
-            // SAFETY: dispatch selects supported CPU features. The input row
-            // is staged separately from the three non-overlapping output rows.
-            unsafe { f(m, [r_in, g_in, b_in], [r, g, b], w) };
-        }
+        // SAFETY: dispatch selects supported CPU features. Each job has
+        // exclusive access to the three equally sized planes in its band.
+        unsafe { f(m, job.take().unwrap()) };
     });
 }
 
@@ -668,8 +674,86 @@ pub(crate) fn quantize_xyb_tile_colors(
 }
 
 #[cfg(test)]
+#[allow(dead_code)] // Used by the SIMD backends.
+pub(crate) fn check_cbrt_seed_bits<const N: usize>(seed: impl Fn([f32; N], bool) -> [f32; N]) {
+    // Exercise all low ten bits at zero, the normal/subnormal boundary,
+    // either side of 1.0 and the largest finite positive value.
+    for start in [0, 0x007f_fe00, 0x3f7f_fe00, 0x7f7f_fc00] {
+        for offset in (0..1024).step_by(N) {
+            let bits = std::array::from_fn(|i| start + (offset + i) as u32);
+            for scalar in [false, true] {
+                let expected = bits.map(|v| {
+                    let third = if scalar {
+                        v / 3
+                    } else {
+                        ((u64::from(v) * 341) >> 10) as u32
+                    };
+                    third + 709958130
+                });
+                let got = seed(bits.map(f32::from_bits), scalar);
+                assert_eq!(
+                    got.map(f32::to_bits),
+                    expected,
+                    "input {bits:x?}, scalar {scalar}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_rgb8_requires_positive_opsin_inputs() {
+        let mut matrix = XybMatrix::SPEC;
+        let mut lut = std::array::from_fn(|i| i as f32 / 255.);
+        matrix.fwd[2] = -0.1;
+        assert!(selected_rgb8_to_xyb(&matrix, &lut).is_none());
+        for x in [-1., f32::NAN, f32::INFINITY] {
+            lut[255] = x;
+            assert!(selected_rgb8_to_xyb(&XybMatrix::SPEC, &lut).is_none());
+        }
+    }
+
+    #[test]
+    fn direct_rgb8_matches_planar_xyb_across_vector_tails() {
+        let planar = selected_to_xyb_band_fn();
+        let mut custom = XybMatrix::SPEC;
+        custom.fwd[6..].copy_from_slice(&[0.1, 0.2, 0.7]);
+        let lut = std::array::from_fn(|i| i as f32 / 64.0);
+        let src: [[u8; 3]; 265] =
+            std::array::from_fn(|i| [i as u8, (i * 171 + 15) as u8, (i * 23 + 3) as u8]);
+        for matrix in [XybMatrix::SPEC, custom] {
+            let Some(convert) = selected_rgb8_to_xyb(&matrix, &lut) else {
+                return;
+            };
+            for n in (0..=16).chain(249..=264) {
+                let pixels = &src[1..1 + n];
+                let mut expected: [[f32; 266]; 3] = [[-9.; 266]; 3];
+                let mut actual = expected;
+                for (i, row) in expected.iter_mut().enumerate() {
+                    for (dst, rgb) in row[1..].iter_mut().zip(pixels) {
+                        *dst = lut[usize::from(rgb[i])];
+                    }
+                }
+                // SAFETY: runtime dispatch checks both target feature sets.
+                unsafe {
+                    planar(&matrix, expected.each_mut().map(|r| &mut r[1..1 + n]));
+                    convert(
+                        &matrix,
+                        &lut,
+                        pixels,
+                        actual.each_mut().map(|r| &mut r[1..1 + n]),
+                    );
+                }
+                for (a, b) in actual.as_flattened().iter().zip(expected.as_flattened()) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "length {n}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn refined_lattice_matches_scalar_across_vector_tails() {
@@ -878,30 +962,21 @@ mod tests {
         );
     }
 
-    unsafe fn scalar_band(m: &XybMatrix, input: [&[f32]; 3], output: [&mut [f32]; 3], _w: usize) {
-        let [r, g, b] = input;
-        let [x, y, out_b] = output;
-        for i in 0..r.len() {
-            (x[i], y[i], out_b[i]) = rgb_to_xyb_pixel_f32(m, r[i], g[i], b[i]);
-        }
-    }
-
     #[test]
-    fn out_of_place_conversion_preserves_linear_input() {
+    fn scalar_band_converts_each_pixel() {
         let mut linear = Image3F::new(3, 2);
         for i in 0..6 {
             linear.plane_row_mut(0, i / 3)[i % 3] = i as f32 / 7.0;
             linear.plane_row_mut(1, i / 3)[i % 3] = (i + 1) as f32 / 8.0;
             linear.plane_row_mut(2, i / 3)[i % 3] = (i + 2) as f32 / 9.0;
         }
-        let mut xyb = Image3F::new(3, 2);
-        let pool = ThreadPool::new(2);
+        let mut xyb = linear.clone();
+        let pool = ThreadPool::new(1);
         let mut scratch = CoderScratch::default();
 
-        to_xyb_with_fn(
-            scalar_band,
+        to_xyb_in_place_with_fn(
+            to_xyb_f32_band,
             &XybMatrix::SPEC,
-            &linear,
             &mut xyb,
             &pool,
             &mut scratch,
@@ -924,8 +999,14 @@ mod tests {
     }
 
     #[test]
-    fn in_place_conversion_matches_separate_planes_and_reuses_storage() {
-        for threads in [1, 4] {
+    fn in_place_conversion_matches_individual_rows_and_reuses_storage() {
+        // WASI has no worker threads. It still exercises SIMD tails.
+        let counts: &[usize] = if cfg!(target_family = "wasm") {
+            &[1]
+        } else {
+            &[1, 4]
+        };
+        for &threads in counts {
             let pool = ThreadPool::new(threads);
             let mut scratch = CoderScratch::default();
             for (w, h) in [(1, 1), (3, 7), (17, 3), (129, 19), (2049, 2)] {
@@ -936,16 +1017,12 @@ mod tests {
                         *v = ((i * 97 + c * 13) % 1031) as f32 / 255.0 - 0.5;
                     }
                 }
-                for f in [scalar_band as ToXybBandFn, selected_to_xyb_band_fn()] {
-                    let mut expected = Image3F::new(w, h);
-                    to_xyb_with_fn(
-                        f,
-                        &XybMatrix::SPEC,
-                        &linear,
-                        &mut expected,
-                        &pool,
-                        &mut scratch,
-                    );
+                for f in [to_xyb_f32_band as ToXybBandFn, selected_to_xyb_band_fn()] {
+                    let mut expected = linear.clone();
+                    // Compare band-wide conversion to one tail per row.
+                    for row in 0..h {
+                        unsafe { f(&XybMatrix::SPEC, expected.all_plane_rows_mut(row)) };
+                    }
                     let mut actual = linear.clone();
                     let pointers = [0, 1, 2].map(|c| actual.plane_data(c).as_ptr());
                     to_xyb_in_place_with_fn(f, &XybMatrix::SPEC, &mut actual, &pool, &mut scratch);

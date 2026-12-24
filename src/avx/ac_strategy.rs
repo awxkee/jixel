@@ -56,6 +56,28 @@ pub(crate) fn avx_dequantized_level_f32(q: __m256, bias: crate::group::DequantBi
     _mm256_and_ps(dq, nz)
 }
 
+// As on NEON, keep the rare large-level arithmetic out of the
+// specialized loops. The tables agree with these formulas on small lanes.
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+fn large_levels<const BIASED: bool, const SAVE_LEVELS: bool>(
+    q: __m256,
+    bias: &crate::group::DequantBias,
+) -> (__m256, __m256) {
+    let dq = if BIASED {
+        avx_dequantized_level_f32(q, *bias)
+    } else {
+        q
+    };
+    let lg = if SAVE_LEVELS {
+        _mm256_setzero_ps()
+    } else {
+        avx2_log2p1_f32(_mm256_andnot_ps(_mm256_set1_ps(-0.0), q))
+    };
+    (dq, lg)
+}
+
 /// # Safety
 /// Caller must ensure `avx2` and `fma` are available.
 #[allow(clippy::too_many_arguments)]
@@ -74,7 +96,14 @@ pub(crate) fn sse_and_rate_avx2<const BIASED: bool>(
     thr: &[f32; 4],
     scan_pos: &[u32],
 ) -> (f32, usize, f32, u32) {
-    sse_and_rate_avx2_impl::<BIASED, false>(
+    let score = match (width, height, half, cx, cy) {
+        (8, 8, 4, 1, 1) => sse_and_rate_avx2_impl::<BIASED, false, 1, 1>,
+        (16, 8, 8, 2, 1) => sse_and_rate_avx2_impl::<BIASED, false, 2, 1>,
+        (16, 16, 8, 2, 2) => sse_and_rate_avx2_impl::<BIASED, false, 2, 2>,
+        (32, 32, 16, 4, 4) => sse_and_rate_avx2_impl::<BIASED, false, 4, 4>,
+        _ => sse_and_rate_avx2_impl::<BIASED, false, 0, 0>,
+    };
+    score(
         coeff,
         inv_matrix,
         q_scaled,
@@ -93,7 +122,12 @@ pub(crate) fn sse_and_rate_avx2<const BIASED: bool>(
 
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma")]
-pub(crate) fn sse_and_rate_avx2_impl<const BIASED: bool, const SAVE_LEVELS: bool>(
+pub(crate) fn sse_and_rate_avx2_impl<
+    const BIASED: bool,
+    const SAVE_LEVELS: bool,
+    const X: usize,
+    const Y: usize,
+>(
     coeff: &[f32],
     inv_matrix: &[f32],
     q_scaled: f32,
@@ -108,6 +142,14 @@ pub(crate) fn sse_and_rate_avx2_impl<const BIASED: bool, const SAVE_LEVELS: bool
     scan_pos: &[u32],
     levels: &mut [i32],
 ) -> (f32, usize, f32, u32) {
+    // Specialize the threshold and LLF geometry of the four common
+    // coefficient scores. Zero selects the general path for other
+    // shapes and the level-saving quantizer.
+    let (width, height, half, cx, cy) = if X == 0 {
+        (width, height, half, cx, cy)
+    } else {
+        (8 * X, 8 * Y, 4 * X, X, Y)
+    };
     let n = width
         .checked_mul(height)
         .expect("coefficient size overflow");
@@ -142,7 +184,7 @@ pub(crate) fn sse_and_rate_avx2_impl<const BIASED: bool, const SAVE_LEVELS: bool
     // checks above cover the same range in scan_pos or levels.
     let split = width * (height / 2);
     let llf_end = width * cy.min(height);
-    let mut x = 0usize;
+    let mut next_x = 0usize;
     for (i, (coeff8, inv8)) in coeff[..n]
         .as_chunks::<8>()
         .0
@@ -151,6 +193,7 @@ pub(crate) fn sse_and_rate_avx2_impl<const BIASED: bool, const SAVE_LEVELS: bool
         .enumerate()
     {
         let offset = i * 8;
+        let x = if X == 0 { next_x } else { offset % width };
         let yfix = if offset >= split { 2 } else { 0 };
         let thr_lo = thr[yfix];
         let thr_hi = thr[yfix + 1];
@@ -200,25 +243,22 @@ pub(crate) fn sse_and_rate_avx2_impl<const BIASED: bool, const SAVE_LEVELS: bool
             let absq = _mm256_andnot_ps(sign, q);
             // Only levels outside the 16-entry tables need division
             // and the log polynomial.
-            let tables = SmallLevelTables::new(&bias);
             let index = SmallLevelIndex::new(absq);
-            let mut dq = if BIASED {
-                tables.dequantized(index, q)
+            let (dq, lg) = if _mm256_movemask_ps(_mm256_castsi256_ps(index.big)) != 0 {
+                large_levels::<BIASED, SAVE_LEVELS>(q, &bias)
             } else {
-                q
+                let tables = SmallLevelTables::new(&bias);
+                (
+                    if BIASED {
+                        tables.dequantized(index, q)
+                    } else {
+                        q
+                    },
+                    tables.log2p1(index),
+                )
             };
-            let mut lg = tables.log2p1(index);
-            if _mm256_movemask_ps(_mm256_castsi256_ps(index.big)) != 0 {
-                let big = _mm256_castsi256_ps(index.big);
-                if BIASED {
-                    dq = _mm256_blendv_ps(dq, avx_dequantized_level_f32(q, bias), big);
-                }
-                if !SAVE_LEVELS {
-                    lg = _mm256_blendv_ps(lg, avx2_log2p1_f32(absq), big);
-                }
-            }
             if !SAVE_LEVELS {
-                mag_acc = _mm256_add_ps(mag_acc, _mm256_and_ps(lg, rate_mask));
+                mag_acc = _mm256_add_ps(mag_acc, lg);
                 // Scan position of the nonzeros (masked lanes drop to
                 // zero, which is neutral: LLF slots are never nonzero).
                 let sv = unsafe { _mm256_loadu_si256(scan_pos.as_ptr().add(offset).cast()) };
@@ -237,7 +277,7 @@ pub(crate) fn sse_and_rate_avx2_impl<const BIASED: bool, const SAVE_LEVELS: bool
         if SAVE_LEVELS {
             unsafe { _mm256_storeu_si256(levels.as_mut_ptr().add(offset).cast(), quantized) };
         }
-        x = if x + 8 == width { 0 } else { x + 8 };
+        next_x = if x + 8 == width { 0 } else { x + 8 };
     }
 
     let v_max = _mm_max_epu32(
@@ -317,7 +357,7 @@ impl SmallLevelTables {
             ]
         };
         Self {
-            dequant: halves(&bias.small_levels),
+            dequant: halves(bias.small_levels.first_chunk().unwrap()),
             log2p1: halves(&LOG2P1_SMALL),
         }
     }

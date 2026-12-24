@@ -223,7 +223,7 @@ pub(in crate::lossless) fn tokenize_runs_with_wp(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tokenize_channel_with_wp(
+pub(in crate::lossless) fn tokenize_channel_with_wp(
     linear: &Image3Si,
     alpha: Option<&AlphaPlane>,
     xsize: usize,

@@ -60,6 +60,11 @@ const RDOQ_MAX_CHOICES: usize = 64 * RDOQ_MAX_STRIDE;
 const RDOQ_MAX_NZERO_DELTA: usize = 6;
 const RDOQ_BAND_STRIDE: usize = 2 * (2 * RDOQ_MAX_NZERO_DELTA + 2);
 
+#[inline]
+fn rdoq_keep_only(ideal: f32, rounded: i32) -> bool {
+    ideal.abs() > 2.5 && (ideal - rounded as f32).abs() < 0.25
+}
+
 /// Levels the trellis may pick for one coefficient. Without `restore` a level
 /// only keeps, steps toward zero or drops, so a coefficient the deadzone
 /// removed stays removed.
@@ -74,7 +79,7 @@ fn rdoq_candidates(ideal: f32, current: i32, restore: bool) -> ([i32; 5], usize)
         };
     }
     let rounded = ideal.fast_round() as i32;
-    if ideal.abs() > 2.5 && (ideal - rounded as f32).abs() < 0.25 {
+    if rdoq_keep_only(ideal, rounded) {
         return ([current; 5], 1);
     }
     // Most deadzone zeros also round to zero. In that case
@@ -470,7 +475,7 @@ pub(super) fn rdoq_block(
     let (window_cap, restore_len) = rdoq_window_len(covered_blocks);
     if search == RdoqSearch::Beam {
         let choices = scratch.choices(window_cap * (2 * RDOQ_BEAM_WIDTH));
-        rdoq_block_beam(
+        rdoq_block_beam::<true>(
             channel_weight,
             window_cap,
             restore_len,
@@ -593,19 +598,14 @@ fn rdoq_block_greedy(
     let available = size
         .checked_sub(covered_blocks)
         .expect("LLF positions fit in the block");
-    let window_len = window_cap.min(available);
-    let search_end = covered_blocks + window_len;
+    let mut window_len = window_cap.min(available);
     let base_window_len = (24 * covered_blocks).min(64).min(available);
     let block_ctx = fine_block_context(c, strategy_code, qf_hi);
     let histo_offset = fine_zero_density_contexts_offset(block_ctx);
     let log2_covered_blocks = covered_blocks.trailing_zeros() as usize;
     let context = |remaining: usize, k: usize, prev: usize| -> u32 {
         histo_offset
-            + if covered_blocks == 1 {
-                zero_density_context_8x8(remaining, k, prev) as u32
-            } else {
-                zero_density_context(remaining, k, covered_blocks, log2_covered_blocks, prev) as u32
-            }
+            + zero_density_context(remaining, k, covered_blocks, log2_covered_blocks, prev) as u32
     };
     let nzero_ctx = fine_non_zero_context(predicted as u32, block_ctx);
     let nonzero_at = |block: &[i32], k: usize| block[scan[k] as usize] != 0;
@@ -621,7 +621,18 @@ fn rdoq_block_greedy(
     if total == 0 {
         return;
     }
-    let mut remaining_after = (search_end..size).filter(|&k| nonzero_at(block, k)).count();
+    // The scan starts with LLF, so subtracting nonzeros in the window
+    // from the AC count gives the count in the fixed suffix. Once the
+    // last nonzero is found, the backward pass would skip every position
+    // after it. Sparse blocks only need to visit this short prefix.
+    let mut remaining_after = total;
+    for j in 0..window_len {
+        remaining_after -= usize::from(nonzero_at(block, covered_blocks + j));
+        if remaining_after == 0 {
+            window_len = j + 1;
+            break;
+        }
+    }
     let count_cost = |n: usize| lambda * prices.token_bits(Token::new(nzero_ctx, n as u32));
     let mut current_count_cost = count_cost(total);
     for window_index in (0..window_len).rev() {
@@ -634,10 +645,10 @@ fn rdoq_block_greedy(
             continue;
         }
         let ideal = source[idx] * inv_qm[idx] * q_scaled;
-        let (candidates, candidate_count) =
-            rdoq_candidates(ideal, current, window_index < restore_len);
+        let restore = window_index < restore_len;
+        let rounded = ideal.fast_round() as i32;
         let original_nz = usize::from(current != 0);
-        if candidate_count == 1 {
+        if restore && rdoq_keep_only(ideal, rounded) {
             remaining_after += original_nz;
             continue;
         }
@@ -673,9 +684,11 @@ fn rdoq_block_greedy(
         };
         // There are only two possible counts and one of them already
         // has a known price. Preserve the original addition order.
-        let alternative = 1 - original_nz;
-        let mut count_costs = [current_count_cost; 2];
-        count_costs[alternative] = count_cost(others + alternative);
+        let count_costs = if current == 0 {
+            [current_count_cost, count_cost(others + 1)]
+        } else {
+            [count_cost(others), current_count_cost]
+        };
         let nz_prev = if k == covered_blocks {
             initial_prev(others + 1)
         } else {
@@ -688,31 +701,51 @@ fn rdoq_block_greedy(
             lambda
         };
         let mut best = (f32::INFINITY, current);
-        for &level in &candidates[..candidate_count] {
-            let nonzero = usize::from(level != 0);
-            let (rate, token_bits) = if level != 0 {
-                (
-                    nz_rate,
-                    prices.token_bits(Token::new(nz_ctx, pack_signed(level))) + run_bits,
-                )
-            } else if remaining_after != 0 {
+        let zero_cost = || {
+            let bits = if remaining_after != 0 {
                 let prev = if k == covered_blocks {
                     initial_prev(others)
                 } else {
                     previous_nonzero
                 };
-                (
-                    lambda,
-                    prices.token_bits(Token::new(context(remaining_after, k, prev), 0)),
-                )
+                prices.token_bits(Token::new(context(remaining_after, k, prev), 0))
             } else {
-                (lambda, 0.0)
+                0.0
             };
-            let cost = distortion_weight * (ideal - bias.level(level)).powi(2)
-                + rate * token_bits
-                + count_costs[nonzero];
+            distortion_weight * ideal.powi(2) + lambda * bits + count_costs[0]
+        };
+        let mut consider = |level: i32, cost: f32| {
             if cost < best.0 {
                 best = (cost, level);
+            }
+        };
+        let nz_cost = |level: i32, recon: f32| {
+            let bits = prices.token_bits(Token::new(nz_ctx, pack_signed(level))) + run_bits;
+            distortion_weight * (ideal - recon).powi(2) + nz_rate * bits + count_costs[1]
+        };
+        // Spell out the two common rows of rdoq_candidates in their
+        // original order. Compare only after adding the count cost so
+        // an f32 tie keeps the first candidate.
+        if current == 0 && rounded == 0 {
+            consider(0, zero_cost());
+            consider(-1, nz_cost(-1, -bias.one));
+            consider(1, nz_cost(1, bias.one));
+        } else if current.unsigned_abs() == 1 && (!restore || rounded == current) {
+            consider(current, nz_cost(current, bias.one.copysign(current as f32)));
+            consider(0, zero_cost());
+            if restore {
+                let twice = 2 * current;
+                consider(twice, nz_cost(twice, bias.level(twice)));
+            }
+        } else {
+            let (candidates, candidate_count) = rdoq_candidates(ideal, current, restore);
+            for &level in &candidates[..candidate_count] {
+                let cost = if level == 0 {
+                    zero_cost()
+                } else {
+                    nz_cost(level, bias.level(level))
+                };
+                consider(level, cost);
             }
         }
         block[idx] = best.1;
@@ -795,7 +828,7 @@ fn beam_slots(
 /// `back` holds one choice per position, path and predecessor flag: the
 /// parent path above the candidate index.
 #[allow(clippy::too_many_arguments)]
-fn rdoq_block_beam(
+fn rdoq_block_beam<const DIRECT: bool>(
     channel_weight: f32,
     window_cap: usize,
     restore_len: usize,
@@ -893,11 +926,89 @@ fn rdoq_block_beam(
         let idx = scan[k] as usize;
         let current = block[idx];
         let ideal = source[idx] * inv_qm[idx] * q_scaled;
-        let (candidates, candidate_count) =
-            rdoq_candidates(ideal, current, window_index < restore_len);
         let distortion_weight = channel_weight
             * channel_scale
             * rdoq_distortion_weight(window_index.min(base_window_len), base_window_len, distance);
+
+        // Inside the restore window a zero rounding to zero has candidates
+        // [0, -1, 1]. The strict half-step test skips building that list.
+        // For counts [0, 1, 2], work by destination so each count needs
+        // only one density context for both unit levels and its zero.
+        if DIRECT
+            && paths == K
+            && path_remaining == [0, 1, 2]
+            && window_index < restore_len
+            && current == 0
+            && ideal.abs() < 0.5
+        {
+            let rate = lambda * restore_penalty;
+            let zero = distortion_weight * ideal.powi(2);
+            let minus = distortion_weight * (ideal + bias.one).powi(2);
+            let plus = distortion_weight * (ideal - bias.one).powi(2);
+            let mut costs = [[f32::INFINITY; 2]; K + 1];
+            let mut choices = [[0u8; 2]; K + 1];
+            // Count zero has only one predecessor and pays no token.
+            costs[0] = [zero + 0.0 + path_cost[0][0]; 2];
+            for i in 1..=K {
+                // Units from path i-1 arrive before path i's zero. Keep
+                // that order so the original first choice wins ties.
+                let parent = ((i - 1) as u8) << 4;
+                let ctx = context(i, k, 0);
+                let occupied = path_cost[i - 1][1];
+                let bits = prices
+                    .token_bits_pair(ctx, pack_signed(-1))
+                    .map(|v| rate * v);
+                update_rdoq_state_pair(
+                    minus,
+                    bits,
+                    occupied,
+                    parent | 1,
+                    &mut costs[i],
+                    &mut choices[i],
+                );
+                let bits = prices
+                    .token_bits_pair(ctx, pack_signed(1))
+                    .map(|v| rate * v);
+                update_rdoq_state_pair(
+                    plus,
+                    bits,
+                    occupied,
+                    parent | 2,
+                    &mut costs[i],
+                    &mut choices[i],
+                );
+                if i < K {
+                    let bits = prices.token_bits_pair(ctx, 0).map(|v| lambda * v);
+                    update_rdoq_state_pair(
+                        zero,
+                        bits,
+                        path_cost[i][0],
+                        (i as u8) << 4,
+                        &mut costs[i],
+                        &mut choices[i],
+                    );
+                }
+            }
+            // The stable ranking usually leaves both paths and counts
+            // in place. Compare with the same total order as beam_order.
+            // If a slot moves, let the general search handle this row
+            // from the original, still untouched frontier.
+            // NaN and +infinity cannot win a strict update. A -infinity
+            // would win the ranking, so require a finite first cost too.
+            let best = costs.map(|[x, y]| x.min(y));
+            if best[0].is_finite()
+                & best[0].total_cmp(&best[1]).is_le()
+                & best[1].total_cmp(&best[2]).is_le()
+                & best[2].total_cmp(&best[3]).is_le()
+            {
+                path_cost.copy_from_slice(&costs[..K]);
+                back[window_index * (2 * K)..][..2 * K]
+                    .copy_from_slice(choices[..K].as_flattened());
+                continue;
+            }
+        }
+        let (candidates, candidate_count) =
+            rdoq_candidates(ideal, current, window_index < restore_len);
         if candidate_count == 1 {
             // Every path extends by the same level: counts stay distinct and
             // no path is dropped.
@@ -1307,6 +1418,7 @@ fn rdoq_block_banded<const FACTORED: bool, const SINGLE_BLOCK: bool>(
             // for each exact count; counts in one bucket cannot be merged.
             let source_min = min_remaining.max(next_min);
             let source_max = max_remaining.min(next_max);
+            let unit_pair = candidate_count == 3 && candidates[..3] == [0, -1, 1];
             let zero_candidate = candidates[..candidate_count].iter().position(|&q| q == 0);
             let mut cached_context = u32::MAX;
             let mut local_cost = [[f32::INFINITY; 2]; 5];
@@ -1353,6 +1465,46 @@ fn rdoq_block_banded<const FACTORED: bool, const SINGLE_BLOCK: bool>(
                 } else {
                     context(remaining, k, 0)
                 };
+                let row = window_index * stride + state;
+                // SAFETY: window_index < window_len and state + 2 <= stride.
+                // The capacity check proves row + 2 <= choices.len(), with
+                // no overflowing multiplication. This pair is disjoint
+                // from current_pair: they borrow separate input arrays.
+                let choice_pair: &mut [u8; 2] =
+                    unsafe { choices.get_unchecked_mut(row..row + 2).try_into().unwrap() };
+                if unit_pair {
+                    // A deadzone zero that rounds to zero offers exactly
+                    // [0, -1, +1]. Price all three together and compare with
+                    // tails attached, preserving the source order -1, +1, 0
+                    // even when adding the tail rounds distinct costs equal.
+                    if ctx != cached_context {
+                        cached_context = ctx;
+                        if remaining == 0 {
+                            zero_local_cost = [candidate_distortion[0] + 0.0; 2];
+                        } else {
+                            let rate = lambda * restore_penalty;
+                            zero_local_cost = prices
+                                .token_bits_pair(ctx, 0)
+                                .map(|b| candidate_distortion[0] + lambda * b);
+                            local_cost[1] = prices
+                                .token_bits_pair(ctx, pack_signed(-1))
+                                .map(|b| candidate_distortion[1] + rate * b);
+                            local_cost[2] = prices
+                                .token_bits_pair(ctx, pack_signed(1))
+                                .map(|b| candidate_distortion[2] + rate * b);
+                        }
+                    }
+                    for prev in 0..2 {
+                        let minus = (local_cost[1][prev] + nz_tail).min(f32::INFINITY);
+                        let plus = local_cost[2][prev] + nz_tail;
+                        let zero = zero_local_cost[prev] + zero_tail;
+                        let (nz, choice) = if plus < minus { (plus, 2) } else { (minus, 1) };
+                        let (cost, pick) = if zero < nz { (zero, 0) } else { (nz, choice) };
+                        current_pair[prev] = cost;
+                        choice_pair[prev] = pick;
+                    }
+                    continue;
+                }
                 if ctx != cached_context {
                     cached_context = ctx;
                     nz_cost = [f32::INFINITY; 2];
@@ -1391,13 +1543,6 @@ fn rdoq_block_banded<const FACTORED: bool, const SINGLE_BLOCK: bool>(
                         }
                     }
                 }
-                let row = window_index * stride + state;
-                // SAFETY: window_index < window_len and state + 2 <= stride.
-                // The capacity check proves row + 2 <= choices.len(), with
-                // no overflowing multiplication. This pair is disjoint
-                // from current_pair: they borrow separate input arrays.
-                let choice_pair: &mut [u8; 2] =
-                    unsafe { choices.get_unchecked_mut(row..row + 2).try_into().unwrap() };
                 for prev in 0..2 {
                     // The original source-ascending loop sees nonzero edges before
                     // the zero edge into this destination, regardless of level order.
@@ -1619,6 +1764,67 @@ mod tests {
     }
 
     #[test]
+    fn beam_zero_rows_match_general_costs_and_ties() {
+        use crate::ac_context::K_NUM_FINE_AC_CONTEXTS;
+        use crate::entropy::{FrozenTokenPrices, Token, build_entropy_code_no_cluster};
+        let mut code = build_entropy_code_no_cluster(&[Token::new(0, 0)], 1, &mut Vec::new());
+        code.context_map = vec![0; K_NUM_FINE_AC_CONTEXTS];
+        let prices = FrozenTokenPrices::new(&code);
+        let orders = crate::coeff_order::CoeffOrders::natural();
+        let scan = orders.scan_for(0, 1);
+        let bias = super::DequantBias::DEFAULT[1];
+        for (weight, lambda) in [(0., 0.), (1., 0.), (1., 0.01)] {
+            for last in [0, 3, 9, 12, 19, 31] {
+                let mut incoming = [0; 64];
+                let mut source = [0.; 64];
+                for (i, &idx) in scan.iter().enumerate().take(21).skip(1) {
+                    source[idx as usize] = if last == 9 {
+                        let near = 0.5f32.next_down();
+                        [near, -near, 0.5, -0.5, 0.5f32.next_up()][i % 5]
+                    } else {
+                        [0.0, 0.49, -0.49][i % 3]
+                    };
+                }
+                if last != 0 {
+                    let idx = scan[last] as usize;
+                    incoming[idx] = 1;
+                    source[idx] = 1.;
+                }
+                macro_rules! run {
+                    ($direct:literal) => {{
+                        let mut levels = incoming;
+                        let mut back = [u8::MAX; 63 * 6];
+                        super::rdoq_block_beam::<$direct>(
+                            weight,
+                            63,
+                            20,
+                            &prices,
+                            scan,
+                            &source,
+                            &[1.; 64],
+                            1.,
+                            &mut levels,
+                            0,
+                            1,
+                            bias,
+                            32,
+                            1,
+                            1,
+                            2.,
+                            false,
+                            lambda,
+                            1.,
+                            &mut back,
+                        );
+                        (levels, back)
+                    }};
+                }
+                assert_eq!(run!(true), run!(false));
+            }
+        }
+    }
+
+    #[test]
     fn beam_order_matches_stable_ranking() {
         use super::{RDOQ_BEAM_WIDTH as K, beam_order};
 
@@ -1724,6 +1930,100 @@ mod tests {
                     )
                 };
                 assert_eq!(run(true), run(false), "shape {cx}x1, last {last}");
+            }
+        }
+    }
+
+    #[test]
+    fn unit_levels_break_ties_after_adding_the_suffix() {
+        use crate::dc_group_data::{STRATEGY_CODE_LUT, STRATEGY_DCT};
+        use crate::entropy::{FrozenTokenPrices, Token, build_entropy_code_no_cluster};
+
+        let tokens = [Token::new(0, 0), Token::new(0, 1), Token::new(0, 2)];
+        let mut code = build_entropy_code_no_cluster(&tokens, 1, &mut Vec::new());
+        code.context_map = vec![0; crate::ac_context::K_NUM_FINE_AC_CONTEXTS];
+        let prices = FrozenTokenPrices::new(&code);
+        let orders = crate::coeff_order::CoeffOrders::natural();
+        let strategy = STRATEGY_CODE_LUT[STRATEGY_DCT as usize];
+        let scan = orders.scan_for(strategy, 1);
+        // +1 is locally cheaper. A sufficiently costly forced zero makes
+        // both totals round to the same float, so the earlier -1 must win.
+        for (suffix, expected) in [(0.0, 2), (100_000.0, 1)] {
+            let mut source = [0.0; 64];
+            source[scan[1] as usize] = 0.2;
+            source[scan[2] as usize] = suffix;
+            for refine in [
+                super::rdoq_block_banded::<false, false>,
+                super::rdoq_block_banded::<true, true>,
+            ] {
+                let mut choices = [u8::MAX; 2 * super::RDOQ_BAND_STRIDE];
+                refine(
+                    1.0,
+                    2,
+                    1,
+                    false,
+                    &prices,
+                    scan,
+                    &source,
+                    &[1.0; 64],
+                    1.0,
+                    &mut [0; 64],
+                    strategy,
+                    1,
+                    super::DequantBias::DEFAULT[1],
+                    32,
+                    1,
+                    1,
+                    2.0,
+                    false,
+                    0.0,
+                    1.0,
+                    &mut choices,
+                    &mut [[f32::NAN; super::RDOQ_BAND_STRIDE]; 2],
+                    None,
+                );
+                // At count one, both predecessor flags have the same tie.
+                assert_eq!(&choices[2..4], &[expected; 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn greedy_unit_levels_keep_scan_order_and_ties() {
+        use crate::ac_context::K_NUM_FINE_AC_CONTEXTS;
+        use crate::entropy::{FrozenTokenPrices, Token, build_entropy_code_no_cluster};
+
+        let mut code = build_entropy_code_no_cluster(&[Token::new(0, 0)], 1, &mut Vec::new());
+        code.context_map = vec![0; K_NUM_FINE_AC_CONTEXTS];
+        let prices = FrozenTokenPrices::new(&code);
+        let orders = crate::coeff_order::CoeffOrders::natural();
+        let scan = orders.scan_for(0, 1);
+        let bias = super::DequantBias::DEFAULT[1];
+        for sign in [-1, 1] {
+            let mut source = [0.; 64];
+            let mut incoming = [0; 64];
+            let [first, second, last, trailing] = std::array::from_fn(|i| scan[i + 1] as usize);
+            incoming[first] = sign;
+            incoming[last] = -sign;
+            source[first] = 1.49 * sign as f32;
+            source[second] = -0.49 * sign as f32;
+            source[last] = -(sign as f32);
+            source[trailing] = 0.49;
+            for weight in [0., 1.] {
+                let mut block = incoming;
+                super::rdoq_block_greedy(
+                    weight, 63, 20, &prices, scan, &source, &[1.; 64], 1., &mut block, 0, 1, bias,
+                    32, 1, 1, 2., false, 0., 1.,
+                );
+                let mut expected = incoming;
+                // At zero weight every candidate ties. Otherwise the first
+                // moves to magnitude two and the interior zero is restored.
+                // The trailing zero is never eligible for restoration.
+                if weight != 0. {
+                    expected[first] = 2 * sign;
+                    expected[second] = -sign;
+                }
+                assert_eq!(block, expected);
             }
         }
     }

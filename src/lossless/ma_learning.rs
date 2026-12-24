@@ -47,8 +47,8 @@ use super::ma_source::{
 use super::tree::emit_learned_tree;
 use crate::coder_scratch::CoderScratch;
 use crate::ma_tree::{
-    LearnedTree, MaLearnParams, MaNode, MaSamples, NUM_MA_PREDS, NUM_STORED_PROPS, SharedTables,
-    deepen_ma_tree, learn_ma_tree, learn_ma_tree_in_place, learn_ma_tree_indexed,
+    LeafRanges, LearnedTree, MaLearnParams, MaNode, MaSamples, NUM_MA_PREDS, NUM_STORED_PROPS,
+    SharedTables, deepen_ma_tree, learn_ma_tree, learn_ma_tree_in_place, learn_ma_tree_indexed,
 };
 use crate::thread_pool::ThreadPool;
 use crate::weighted_predictor::WpParams;
@@ -82,24 +82,46 @@ fn unpack_signed(token: u32) -> i32 {
 /// leaf's residuals does not change its own entropy, but it centers the
 /// distribution, which lets ANS clustering merge leaves by shape rather than
 /// by bias and keeps small residuals inside the hybrid-uint's exact symbols.
-pub(super) fn leaf_offsets<'a, T: crate::ma_tree::MaProperty + 'a>(
+pub(super) fn leaf_offsets(
     tree: &LearnedTree,
     leaf_ctx: &[u32],
     num_ctx: u32,
-    samples: impl Iterator<Item = (&'a [T; NUM_STORED_PROPS], &'a [u8; NUM_MA_PREDS])>,
+    samples: &MaSamples,
+    step: usize,
+    ranges: Option<&LeafRanges>,
 ) -> Vec<i32> {
     const BINS: usize = 2 * MA_LEAF_OFFSET_LIMIT as usize + 1;
+    debug_assert_eq!(samples.len(), samples.tok.len());
     let mut hist = vec![[0u32; BINS]; num_ctx as usize];
-    let mut routed = 0u64;
-    for (props, tok) in samples {
-        let (node, pred) = tree.lookup(props);
-        routed += 1;
-        let symbol = tok[pred as usize] as u32;
+    let mut count = |node: usize, symbol: u8| {
+        let symbol = u32::from(symbol);
         if symbol < MA_LEAF_EXACT_SYMBOLS {
             let r = unpack_signed(symbol);
-            hist[leaf_ctx[node as usize] as usize][(r + MA_LEAF_OFFSET_LIMIT) as usize] += 1;
+            hist[leaf_ctx[node] as usize][(r + MA_LEAF_OFFSET_LIMIT) as usize] += 1;
         }
+    };
+    // Deepening leaves the samples partitioned by leaf. Keep the sampling
+    // phase relative to the entire array, even when a leaf starts off phase.
+    if let Some(ranges) = ranges
+        && u32::try_from(samples.len()).is_ok()
+    {
+        for (node, leaf) in tree.nodes.iter().enumerate() {
+            if let MaNode::Leaf { pred, .. } = *leaf {
+                let rows = ranges.rows(node);
+                for i in (rows.start.next_multiple_of(step)..rows.end).step_by(step) {
+                    count(node, samples.tok[i][pred as usize]);
+                }
+            }
+        }
+    } else {
+        crate::ma_tree::with_ma_properties!(&samples.props, |rows| {
+            for (props, tok) in rows.iter().zip(&samples.tok).step_by(step) {
+                let (node, pred) = tree.lookup(props);
+                count(node as usize, tok[pred as usize]);
+            }
+        });
     }
+    let routed = samples.len().div_ceil(step);
     let zeros: u64 = hist
         .iter()
         .map(|h| h[MA_LEAF_OFFSET_LIMIT as usize] as u64)
@@ -425,8 +447,8 @@ fn learn_ma_coarse(
         // The second trial needs the selected rows in their original order.
         learn_ma_tree(&samples, params, pool, scratch)
     } else {
-        // A score-only pass materialized precisely this selection. It
-        // cannot seed a later learn, so partition its rows directly.
+        // The compact ranking materialized precisely this selection.
+        // A later deepening takes fresh rows, so partition these in place.
         debug_assert_eq!(samples.len(), MA_COARSE_TARGET_SAMPLES);
         learn_ma_tree_in_place(&mut samples, params, pool, scratch)
     };
@@ -502,7 +524,7 @@ pub(super) fn finish_ma_learn(
         min_node: MA_SHARED_MIN_NODE_SAMPLES,
         max_bits_per_sample: MA_SHARED_MAX_BITS_PER_VALUE,
     });
-    let (deep_tree, samples) = deepen_ma_tree(
+    let (deep_tree, samples, ranges) = deepen_ma_tree(
         coarse.samples,
         params,
         coarse.candidate.tree.clone(),
@@ -515,7 +537,7 @@ pub(super) fn finish_ma_learn(
         return coarse.candidate;
     }
     if coarse.leaf_offsets {
-        deep.set_leaf_offsets(&samples, 4);
+        deep.set_leaf_offsets_with_ranges(&samples, 4, Some(&ranges));
     }
     if gated {
         return deep;
@@ -696,9 +718,9 @@ pub(super) enum LearnMode {
     CompareWp,
     /// Ranking with the coarse leaf cap. Keep all rows for reuse or WP ranking.
     RankAndKeep,
-    /// Only a full-resolution ranking can seed the final learn.
+    /// Keep the ranking rows only for a full-resolution sample.
     RankKeepStrideOne,
-    /// Only the score will be read.
+    /// Keep the candidate without the sample rows.
     RankOnly,
 }
 
@@ -716,10 +738,54 @@ pub(super) fn learn_ma_candidate(
     wp_params: WpParams,
     use_wp: bool,
     mode: LearnMode,
-    (target_samples, full_sample_limit): (usize, usize),
+    sampling: (usize, usize),
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> Option<CoarseLearn> {
+    let (samples, total_samples, stride) = sample_ma_source(
+        source, xsize, ysize, layout, wp_params, use_wp, mode, sampling, pool, scratch,
+    );
+    let mut stage = learn_ma_coarse(
+        source,
+        samples,
+        total_samples,
+        stride,
+        min_symbol,
+        use_wp,
+        mode,
+        pool,
+        scratch,
+    )?;
+    if !mode.keep_rows(stride) && !matches!(mode, LearnMode::CompareWp) {
+        stage.samples = MaSamples::with_capacity(0);
+    }
+    Some(stage)
+}
+
+impl LearnMode {
+    fn keep_rows(self, stride: usize) -> bool {
+        match self {
+            LearnMode::Full | LearnMode::RankAndKeep => true,
+            LearnMode::RankKeepStrideOne => stride == 1,
+            LearnMode::CompareWp | LearnMode::RankOnly => false,
+        }
+    }
+}
+
+/// Materialize the rows for a fresh learn or for deepening a ranked tree.
+#[allow(clippy::too_many_arguments)]
+fn sample_ma_source(
+    source: &MaSource<'_>,
+    xsize: usize,
+    ysize: usize,
+    layout: GroupLayout,
+    wp_params: WpParams,
+    use_wp: bool,
+    mode: LearnMode,
+    (target_samples, full_sample_limit): (usize, usize),
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> (MaSamples, usize, usize) {
     let gdim = layout.dim();
     let xsize_groups = xsize.div_ceil(gdim);
     let num_groups = xsize_groups * ysize.div_ceil(gdim);
@@ -829,11 +895,7 @@ pub(super) fn learn_ma_candidate(
         .map(|job| ma_channel_sample_count(job.w, job.h, job.stride))
         .collect();
     let total_samples = counts.iter().sum::<usize>();
-    let keep_rows = match mode {
-        LearnMode::Full | LearnMode::RankAndKeep => true,
-        LearnMode::RankKeepStrideOne => stride == 1,
-        LearnMode::CompareWp | LearnMode::RankOnly => false,
-    };
+    let keep_rows = mode.keep_rows(stride);
     // Match the indexed learner even on platforms where its usize product
     // or u32 ordinal could overflow. Use that path unchanged in those cases.
     let compact = !keep_rows
@@ -927,21 +989,7 @@ pub(super) fn learn_ma_candidate(
         samples.props = crate::ma_tree::MaProperties::Wide(Vec::new());
         samples.props = crate::ma_tree::MaProperties::Wide(vec![[0; NUM_STORED_PROPS]; stored]);
     }
-    let mut stage = learn_ma_coarse(
-        source,
-        samples,
-        total_samples,
-        stride,
-        min_symbol,
-        use_wp,
-        mode,
-        pool,
-        scratch,
-    )?;
-    if !keep_rows && !matches!(mode, LearnMode::CompareWp) {
-        stage.samples = MaSamples::with_capacity(0);
-    }
-    Some(stage)
+    (samples, total_samples, stride)
 }
 
 /// A ranking candidate whose 32-leaf coarse estimate trails the best coarse
@@ -1007,7 +1055,7 @@ pub(super) fn learn_best_layout(
                 scratch,
             )
         });
-        let Some(stage) = stage else {
+        let Some(mut stage) = stage else {
             continue;
         };
         let coarse_est = stage.candidate.est_real;
@@ -1023,6 +1071,24 @@ pub(super) fn learn_best_layout(
             continue;
         }
         best_coarse_est = best_coarse_est.min(coarse_est);
+        // A compact ranking retained the tree but discarded its rows.
+        // Only a surviving tree that deepens needs the full sample set.
+        if stage.deepen && stage.samples.len() == 0 {
+            let (samples, total, stride) = sample_ma_source(
+                source,
+                xsize,
+                ysize,
+                layout,
+                wp_params,
+                use_wp,
+                LearnMode::Full,
+                sampling,
+                pool,
+                scratch,
+            );
+            debug_assert_eq!((total, stride), (stage.total_samples, stage.stride));
+            stage.samples = samples;
+        }
         let cand = finish_ma_learn(
             speed,
             stage,
@@ -1053,6 +1119,83 @@ fn assert_same_stage(a: &CoarseLearn, b: &CoarseLearn) {
     assert_eq!(a.tree.flat_bits.to_bits(), b.tree.flat_bits.to_bits());
     assert_eq!(a.est_real.to_bits(), b.est_real.to_bits());
     assert_eq!(a.flat_real.to_bits(), b.flat_real.to_bits());
+}
+
+#[test]
+fn flat_cost_respects_channel_and_predictor_masks() {
+    use crate::ma_tree::{NUM_MA_PROPS, PRED_WEIGHTED, PRED_ZERO};
+    // Each channel has one symbol per predictor, so only raw bits cost.
+    // Left and Top exchange their two- and three-bit symbols across channels.
+    let mut samples = MaSamples::new();
+    for c in 0..2 {
+        let mut props = [0; NUM_MA_PROPS];
+        props[0] = c as i32;
+        let mut tok = [24; NUM_MA_PREDS];
+        tok[1 + c] = 16;
+        tok[2 - c] = 20;
+        tok[PRED_WEIGHTED] = 0;
+        samples.push(props, tok);
+    }
+    let pool = ThreadPool::new(1);
+    let mut scratch = CoderScratch::default();
+    let mut cost = |p| learn_ma_tree(&samples, p, &pool, &mut scratch).flat_bits;
+    let mut p = ma_learn_params(64, 1, 16, 1.0, true, false);
+    assert_eq!(cost(p), 0.0);
+    p.allow_wp = false;
+    assert_eq!(cost(p), 4.0);
+    p.allowed_preds = 1 << 1;
+    assert_eq!(cost(p), 5.0);
+    // Zero has no overlap with the flat mask, so the learner keeps its set.
+    p.allowed_preds = 1 << PRED_ZERO;
+    assert_eq!(cost(p), 8.0);
+}
+
+#[test]
+fn partitioned_offsets_match_routing_across_leaf_boundaries() {
+    // Four 257-row leaves put the first sample of each on a different phase.
+    let mut samples = MaSamples::new();
+    for i in 0..4 * 257 {
+        let mut props = [0; crate::ma_tree::NUM_MA_PROPS];
+        props[8] = i % 4;
+        samples.push(props, [props[8] as u8 + 1; NUM_MA_PREDS]);
+    }
+    let seed = LearnedTree {
+        nodes: vec![
+            MaNode::Split {
+                prop: 8,
+                val: 1,
+                gt: 1,
+                le: 2,
+            },
+            MaNode::Leaf { pred: 0, offset: 0 },
+            MaNode::Leaf { pred: 0, offset: 0 },
+        ],
+        est_bits: 0.0,
+        flat_bits: 0.0,
+    };
+    let mut params = ma_learn_params(64, 4, 16, 1.0, false, false);
+    params.prune_leaf_bits = 10.0;
+    let (tree, mut samples, ranges) = deepen_ma_tree(
+        samples,
+        params,
+        seed,
+        &ThreadPool::new(4),
+        &mut CoderScratch::default(),
+    );
+    let (_, ctx, n) = emit_learned_tree(&tree);
+    assert_eq!(n, 4);
+    // Give the globally selected rows a distinct residual after partitioning.
+    for (i, tok) in samples.tok.iter_mut().enumerate() {
+        let (node, pred) = tree.lookup(&samples.props.get(i));
+        assert!(ranges.rows(node as usize).contains(&i));
+        tok[pred as usize] = if i % 4 == 0 { 6 } else { 3 };
+    }
+    let expected = leaf_offsets(&tree, &ctx, n, &samples, 4, None);
+    assert_eq!(expected, [3; 4]);
+    assert_eq!(
+        leaf_offsets(&tree, &ctx, n, &samples, 4, Some(&ranges)),
+        expected
+    );
 }
 
 #[test]
@@ -1158,6 +1301,44 @@ fn score_only_ranking_matches_retained_multigroup_rows() {
         )
         .unwrap();
         assert_same_stage(&fresh, &reused);
+
+        // Both gates agreed above. Exercise the second stage explicitly
+        // even when this image would stop at the coarse tree.
+        let mut finish = |mut stage: CoarseLearn| {
+            stage.deepen = true;
+            let (_, candidate, coarse) = learn_best_layout(
+                crate::Speed::Slow,
+                &source,
+                w,
+                h,
+                &[GroupLayout::DEFAULT],
+                64,
+                WpParams::DEFAULT,
+                true,
+                f64::INFINITY,
+                f64::INFINITY,
+                false,
+                budget,
+                Some(stage),
+                &pool,
+                &mut scratch,
+            )
+            .unwrap();
+            (candidate, coarse.to_bits())
+        };
+        let (expected, expected_coarse) = finish(kept);
+        let (actual, actual_coarse) = finish(score);
+        assert_eq!(actual_coarse, expected_coarse);
+        assert_eq!(actual.tree.nodes, expected.tree.nodes);
+        assert_eq!(
+            actual.tree.est_bits.to_bits(),
+            expected.tree.est_bits.to_bits()
+        );
+        assert_eq!(
+            actual.tree.flat_bits.to_bits(),
+            expected.tree.flat_bits.to_bits()
+        );
+        assert_eq!(actual.leaf_offset, expected.leaf_offset);
     }
 }
 

@@ -143,15 +143,15 @@ pub(crate) type SseAndQuantizeFn = unsafe fn(
 fn select_sse_and_quantize_fn() -> SseAndQuantizeFn {
     #[cfg(all(target_arch = "x86_64", feature = "avx"))]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        return crate::avx::sse_and_rate_avx2_impl::<true, true>;
+        return crate::avx::sse_and_rate_avx2_impl::<true, true, 0, 0>;
     }
     #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
     if std::is_x86_feature_detected!("sse4.1") {
-        return crate::sse::sse_and_rate_sse_impl::<true, true>;
+        return crate::sse::sse_and_rate_sse_impl::<true, true, 0, 0>;
     }
     #[cfg(all(target_arch = "aarch64", feature = "neon"))]
     {
-        crate::neon::sse_and_rate_neon_impl::<true, true>
+        crate::neon::sse_and_rate_neon_impl::<true, true, 0, 0>
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm"))]
     {
@@ -187,14 +187,14 @@ fn fused_coefficient_scoring_preserves_distortion_and_coding_levels() {
     if std::is_x86_feature_detected!("sse4.1") {
         kernels.push((
             crate::sse::sse_and_rate_sse::<true>,
-            crate::sse::sse_and_rate_sse_impl::<true, true>,
+            crate::sse::sse_and_rate_sse_impl::<true, true, 0, 0>,
         ));
     }
     #[cfg(all(target_arch = "x86_64", feature = "avx"))]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
         kernels.push((
             crate::avx::sse_and_rate_avx2::<true>,
-            crate::avx::sse_and_rate_avx2_impl::<true, true>,
+            crate::avx::sse_and_rate_avx2_impl::<true, true, 0, 0>,
         ));
     }
     let quantize = crate::group::selected_quantize_block_ac_fn();
@@ -2045,16 +2045,13 @@ fn ssim_deficit_scalar_kernel<const FROM_ERROR: bool>(
             let base_orig = orig[y0 * stride + x0];
             let base_recon = sample(base_orig, recon[base_index]);
             let (mut sum_orig_delta, mut sum_recon_delta) = (0.0f32, 0.0f32);
-            for (orig_row, recon_row) in orig
-                .chunks(stride)
-                .zip(recon.chunks_exact(width))
-                .skip(y0)
-                .take(8)
-            {
-                for (&orig_value, &recon_value) in orig_row[x0..x0 + 8]
-                    .iter()
-                    .zip(recon_row[x0..x0 + 8].iter())
-                {
+            for row in 0..8 {
+                let y = y0 + row;
+                let i = y * stride + x0;
+                let j = y * width + x0;
+                let orig8: &[f32; 8] = orig[i..i + 8].try_into().unwrap();
+                let recon8: &[f32; 8] = recon[j..j + 8].try_into().unwrap();
+                for (&orig_value, &recon_value) in orig8.iter().zip(recon8.iter()) {
                     sum_orig_delta += orig_value - base_orig;
                     sum_recon_delta += sample(orig_value, recon_value) - base_recon;
                 }
@@ -2062,16 +2059,13 @@ fn ssim_deficit_scalar_kernel<const FROM_ERROR: bool>(
             let mean_orig = base_orig + sum_orig_delta * ONE_OVER_64;
             let mean_recon = base_recon + sum_recon_delta * ONE_OVER_64;
             let (mut var_orig, mut var_recon, mut covariance) = (0.0f32, 0.0f32, 0.0f32);
-            for (orig_row, recon_row) in orig
-                .chunks(stride)
-                .zip(recon.chunks_exact(width))
-                .skip(y0)
-                .take(8)
-            {
-                for (&orig_value, &recon_value) in orig_row[x0..x0 + 8]
-                    .iter()
-                    .zip(recon_row[x0..x0 + 8].iter())
-                {
+            for row in 0..8 {
+                let y = y0 + row;
+                let i = y * stride + x0;
+                let j = y * width + x0;
+                let orig8: &[f32; 8] = orig[i..i + 8].try_into().unwrap();
+                let recon8: &[f32; 8] = recon[j..j + 8].try_into().unwrap();
+                for (&orig_value, &recon_value) in orig8.iter().zip(recon8.iter()) {
                     let centered_orig = orig_value - mean_orig;
                     let centered_recon = sample(orig_value, recon_value) - mean_recon;
                     var_orig = fmla(centered_orig, centered_orig, var_orig);

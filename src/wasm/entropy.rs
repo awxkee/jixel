@@ -29,8 +29,6 @@
 
 use std::arch::wasm32::*;
 
-use crate::entropy::ALPHABET_SIZE;
-
 #[inline]
 #[target_feature(enable = "simd128")]
 fn dirty_log2f_x4(d: v128) -> v128 {
@@ -72,8 +70,9 @@ fn horizontal_sum_x4(value: v128) -> f32 {
 /// # Safety
 /// The caller must ensure SIMD128 is available.
 #[target_feature(enable = "simd128")]
-pub(crate) fn counts_bit_cost_wasm(counts: &[u32; ALPHABET_SIZE], total_count: u32) -> f32 {
+pub(crate) fn counts_bit_cost_wasm(counts: &[u32], total_count: u32) -> f32 {
     debug_assert_ne!(total_count, 0);
+    debug_assert!(counts.len().is_multiple_of(8));
     let log_total = f32x4_splat(crate::adaptive_quant::dirty_log2f(total_count as f32));
     let one = f32x4_splat(1.0);
     let mut cost0 = f32x4_splat(0.0);

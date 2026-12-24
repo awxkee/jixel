@@ -1822,6 +1822,55 @@ struct CoefficientScores<'a, 'b> {
 }
 
 impl CoefficientScores<'_, '_> {
+    // On the first grid, an odd row has neither vertical pairs nor
+    // squares from the aligned merge pass. All share the same CfL slopes.
+    fn score_row(
+        &self,
+        coder: &mut CoderScratch,
+        cache: &mut LayoutDpScratch,
+        costs: &mut SmallCosts,
+        row: usize,
+        transform: crate::dct::DctFn<64, 16, 2816>,
+    ) {
+        let sel = self.selection;
+        let p = sel.params;
+        let ctx = p.ctx;
+        let (bx, by) = (self.bx, self.by + row);
+        let (px, py) = (p.dc_group_px + bx * 8, p.dc_group_py + by * 8);
+        let coeffs: &mut [[f32; 4096]; 3] = &mut coder.strategy_coeffs;
+        for (i, dst) in coeffs.iter_mut().enumerate() {
+            let input = dct_input(p.opsin.plane(i), &mut coder.transform_gather[..], px, py);
+            transform(input, dst.first_chunk_mut::<2816>().unwrap());
+        }
+        let factor = cmap_factors(ctx.cfl_frame(), p.ytox_map, p.ytob_map, bx, by);
+        let [x, y, b] = coeffs;
+        apply_cfl(ctx, CflXyb { x, y, b }, 2816, factor);
+        let mut price = |strategy, dx, off: usize, w| {
+            let qac = region_qac(sel.quant_field, bx + dx, by, w, 2, p.scale, p.distance);
+            let (d, r) = fixed_dist_and_rate(
+                ctx,
+                strategy,
+                coeffs.each_ref().map(|c| &c[off..off + w * 128]),
+                qac,
+                p.qm_mult_x,
+                p.distance,
+                2,
+                w,
+            );
+            let cost = rd_cost(DistortionModel::Coefficient, p.distance, sel.meta_r, d, r);
+            if let Some(slot) = cache.coefficient_slot(bx + dx, by, strategy) {
+                *slot = cost;
+            }
+            cost
+        };
+        for dx in 0..8 {
+            costs.tall[8 * row + dx] = price(STRATEGY_DCT16X8, dx, 128 * dx, 1);
+        }
+        for dx in 0..7 {
+            costs.square[8 * row + dx] = price(STRATEGY_DCT16X16, dx, 1024 + 256 * dx, 2);
+        }
+    }
+
     fn score(&self, coder: &mut CoderScratch, cache: &mut LayoutDpScratch, p: Piece) -> f32 {
         let params = self.selection.params;
         let (x, y) = (self.bx + p.x as usize, self.by + p.y as usize);
@@ -1882,6 +1931,8 @@ const SMALL_STATES: usize = 1 << (SIDE + 1);
 /// at the current cell can reach the following cell, so its bit comes from
 /// the fixed mask and is shared by every state in the layer.
 struct SmallPlanner {
+    /// Allocate dense scratch lazily only for unaligned full tiles.
+    layers: Vec<[f32; 256]>,
     cost: Box<[f32; SMALL_STATES]>,
     next: Box<[f32; SMALL_STATES]>,
     /// States with a finite cost in `cost` / `next`, the first `active_len`
@@ -1898,6 +1949,7 @@ struct SmallPlanner {
 impl Default for SmallPlanner {
     fn default() -> Self {
         Self {
+            layers: Vec::new(),
             cost: heap_array(f32::INFINITY),
             next: heap_array(f32::INFINITY),
             active: heap_array(0),
@@ -1971,6 +2023,248 @@ impl SmallCosts {
         }
         live
     }
+}
+
+/// Fastest only places small pieces inside aligned 2x2 quads. Expand two
+/// columns at a time, keeping the same raster f32 sums and first-visit
+/// order as plan_small. Each pair of rows starts and ends with one state.
+/// Each fixed block covers whole quads. Skip these quads in both rows.
+/// Three bits per quad record its winning tiling, four quads at most.
+fn plan_aligned(
+    costs: &SmallCosts,
+    live: &[u8; SIDE * SIDE],
+    fixed: u64,
+    s: &mut SmallPlanner,
+    replace_below: f32,
+) -> f32 {
+    // Tiling codes 0..3 use one bit per horizontal pair, top first.
+    // Codes 4, 5, 6 use vertical pairs at right, left or both. Code 7
+    // represents one square. Each entry lists its four cells in raster order.
+    const TILING: [[u8; 4]; 8] = [
+        [SMALL_LEAF; 4],
+        [SMALL_WIDE, 0, SMALL_LEAF, SMALL_LEAF],
+        [SMALL_LEAF, SMALL_LEAF, SMALL_WIDE, 0],
+        [SMALL_WIDE, 0, SMALL_WIDE, 0],
+        [SMALL_LEAF, SMALL_TALL, SMALL_LEAF, 0],
+        [SMALL_TALL, SMALL_LEAF, 0, SMALL_LEAF],
+        [SMALL_TALL, SMALL_TALL, 0, 0],
+        [SMALL_SQUARE, 0, 0, 0],
+    ];
+    let mut score = [0.0f32; 256];
+    let mut path = [0u16; 256];
+    let mut rows = [0u16; 4];
+    for (row, result) in rows.iter_mut().enumerate() {
+        let mut n = 1;
+        path[0] = 0;
+        // For each prefix, the bottom cells can be empty, right, left,
+        // or both filled. Impossible states carry infinity.
+        for x in (0..8).step_by(2) {
+            let i = row * 16 + x;
+            if fixed & (1u64 << i) != 0 {
+                continue;
+            }
+            let live_cost =
+                |i: usize, bit: u8, c| if live[i] & bit != 0 { c } else { f32::INFINITY };
+            let left = live_cost(i, 2, costs.tall[i]);
+            let right = live_cost(i + 1, 2, costs.tall[i + 1]);
+            let wide = live_cost(i, 1, costs.wide[i]);
+            let square = live_cost(i, 4, costs.square[i]);
+            let shift = x / 2 * 3;
+            for j in (0..n).rev() {
+                let here = score[j];
+                let prev = path[j];
+                let a = here + costs.leaf[i];
+                let b = here + left;
+                let leaves = a + costs.leaf[i + 1];
+                let top = here + wide;
+                let talls = b + right;
+                let both = here + square;
+                let k = 4 * j;
+                score[k] = leaves.min(top);
+                score[k + 1] = a + right;
+                score[k + 2] = b + costs.leaf[i + 1];
+                score[k + 3] = talls.min(both);
+                path[k] = prev | (u16::from(top < leaves) << shift);
+                path[k + 1] = prev | (4 << shift);
+                path[k + 2] = prev | (5 << shift);
+                path[k + 3] = prev | ((6 + u16::from(both < talls)) << shift);
+            }
+            n *= 4;
+        }
+        // Merge prefixes with the same suffix. Keep the intermediate
+        // winner after the left cell. Adding the right leaf can round
+        // distinct costs together, so comparing only final totals can
+        // give a different plan. Empty successors are visited first.
+        for x in (0..8).step_by(2) {
+            let i = row * 16 + x + 8;
+            if fixed & (1u64 << i) != 0 {
+                continue;
+            }
+            n /= 4;
+            let wide = if live[i] & 1 != 0 {
+                costs.wide[i]
+            } else {
+                f32::INFINITY
+            };
+            let bottom = 2 << (x / 2 * 3);
+            for j in 0..n {
+                let mut empty = score[j] + costs.leaf[i];
+                let mut empty_path = path[j];
+                if score[j + 2 * n] < empty {
+                    empty = score[j + 2 * n];
+                    empty_path = path[j + 2 * n];
+                }
+                let mut full = score[j] + wide;
+                let mut full_path = path[j] | bottom;
+                if score[j + n] + costs.leaf[i] < full {
+                    full = score[j + n] + costs.leaf[i];
+                    full_path = path[j + n];
+                }
+                if score[j + 3 * n] < full {
+                    full = score[j + 3 * n];
+                    full_path = path[j + 3 * n];
+                }
+                empty += costs.leaf[i + 1];
+                score[j] = empty.min(full);
+                path[j] = if full < empty { full_path } else { empty_path };
+            }
+        }
+        *result = path[0];
+    }
+    let total = score[0];
+    if total.is_finite() && total < replace_below {
+        s.plan.clear();
+        for i in (0..64).rev() {
+            let k = (rows[i / 16] >> ((i / 2) % 4 * 3)) & 7;
+            let choice = TILING[k as usize][(i / 8 % 2) * 2 + i % 2];
+            if choice != SMALL_PREFILLED && fixed & (1 << i) == 0 {
+                s.plan.push((i, choice));
+            }
+        }
+    }
+    total
+}
+
+/// Dense cost layers for a full 8x8 tile. A square forces the next cell
+/// to be occupied, so jump across both cells and charge it only once.
+/// This leaves eight bits of pending occupancy, including the cell being
+/// visited. Fixed cells are zero-cost leaves with overlapping pieces disabled.
+///
+/// Only costs are needed going forward. Recover placements backwards from
+/// their exact sums. When more than one predecessor attained a winning
+/// cost, defer to the sparse planner's original discovery order.
+fn plan_dense(
+    costs: &SmallCosts,
+    live: &[u8; SIDE * SIDE],
+    fixed: u64,
+    s: &mut SmallPlanner,
+    replace_below: f32,
+) -> Option<f32> {
+    // All layer indices below encode eight pending occupancy bits.
+    const { assert!(SIDE == 8) };
+    let layers = &mut s.layers;
+    if layers.is_empty() {
+        layers.resize(65, [f32::INFINITY; 256]);
+        layers[0][0] = 0.;
+    }
+    let mut shapes = *live;
+    if fixed != 0 {
+        for (i, shape) in shapes.iter_mut().enumerate() {
+            let occupied = fixed >> i;
+            *shape &= u8::from(occupied & 0x003 == 0)
+                | (u8::from(occupied & 0x101 == 0) << 1)
+                | (u8::from(occupied & 0x303 == 0) << 2);
+        }
+    }
+    for i in 0..64 {
+        let shape = shapes[i];
+        let leaf = if fixed >> i & 1 == 0 {
+            costs.leaf[i]
+        } else {
+            0.
+        };
+        let tall = if shape & 2 != 0 {
+            costs.tall[i]
+        } else {
+            f32::INFINITY
+        };
+        let wide = if shape & 1 != 0 {
+            costs.wide[i]
+        } else {
+            f32::INFINITY
+        };
+        let (past, future) = layers.split_at_mut(i + 1);
+        let src = &past[i];
+        let dst = &mut future[0];
+        // The two low bits tell whether this cell and its right neighbor
+        // are occupied. Only a tall piece can set bit 7 in one step.
+        for j in 0..64 {
+            let d = 4 * j;
+            dst[2 * j] = src[d + 1].min(src[d] + leaf);
+            dst[2 * j + 1] = src[d + 3].min(src[d + 2] + leaf).min(src[d] + wide);
+            dst[128 + 2 * j] = src[d] + tall;
+            dst[129 + 2 * j] = src[d + 2] + tall;
+        }
+        // A square from the previous cell needs both low bits clear and
+        // sets both high bits after its two steps.
+        if i > 0 && shapes[i - 1] & 4 != 0 {
+            let prev = &past[i - 1];
+            for j in 0..64 {
+                dst[192 + j] = dst[192 + j].min(prev[4 * j] + costs.square[i - 1]);
+            }
+        }
+    }
+    let total = layers[64][0];
+    if !(total.is_finite() && total < replace_below) {
+        return Some(total);
+    }
+    let mut state = 0;
+    let mut plan = [(0usize, 0u8); 64];
+    let mut count = 0;
+    let mut remaining = 64;
+    while remaining > 0 {
+        let i = remaining - 1;
+        let base = (state << 1) & 255;
+        let src = &layers[i];
+        let val = layers[i + 1][state];
+        let (choice, prev) = if state < 128 {
+            let filled = src[base | 1] == val;
+            let leaf = src[base]
+                + if fixed >> i & 1 == 0 {
+                    costs.leaf[i]
+                } else {
+                    0.
+                }
+                == val;
+            let wide = shapes[i] & 1 != 0 && base & 2 != 0 && src[base ^ 2] + costs.wide[i] == val;
+            match (filled, leaf, wide) {
+                (true, false, false) => (SMALL_PREFILLED, base | 1),
+                (false, true, false) => (SMALL_LEAF, base),
+                (false, false, true) => (SMALL_WIDE, base ^ 2),
+                _ => return None,
+            }
+        } else {
+            let tall = shapes[i] & 2 != 0 && src[base] + costs.tall[i] == val;
+            let square = i > 0
+                && state >= 192
+                && shapes[i - 1] & 4 != 0
+                && layers[i - 1][(state - 192) * 4] + costs.square[i - 1] == val;
+            match (tall, square) {
+                (true, false) => (SMALL_TALL, base),
+                (false, true) => (SMALL_SQUARE, (state - 192) * 4),
+                _ => return None,
+            }
+        };
+        remaining = i - usize::from(choice == SMALL_SQUARE);
+        if choice != SMALL_PREFILLED && fixed >> remaining & 1 == 0 {
+            plan[count] = (remaining, choice);
+            count += 1;
+        }
+        state = prev;
+    }
+    s.plan.clear();
+    s.plan.extend_from_slice(&plan[..count]);
+    Some(total)
 }
 
 /// Returns the optimum. If it beats `replace_below`, save the placed pieces
@@ -2174,8 +2468,34 @@ fn search_tile_coefficient(
     let (wide_columns, tall_rows) = small_axes(
         map, scores.bx, scores.by, width, height, crossing, unaligned,
     );
+    let p = scores.selection.params;
+    // Only a full tile on its original grid has a single CfL slope
+    // pair and all seven squares legal. Partial tiles need padding.
+    let batch = if !crossing
+        && unaligned
+        && width == SIDE
+        && height == SIDE
+        && matches!(p.ctx.speed, crate::Speed::Fast | crate::Speed::Medium)
+        && p.prices.is_none()
+        && p.ctx.coding.is_xyb()
+        && p.dc_group_px + scores.bx * 8 + 64 <= p.opsin.xsize()
+        && p.dc_group_py + scores.by * 8 + 64 <= p.opsin.ysize()
+    {
+        crate::dct::dct16_row()
+    } else {
+        None
+    };
     let down = 1u64 << width;
     for (y, &tall) in tall_rows[..height].iter().enumerate() {
+        let grouped = if y % 2 == 1
+            && tall
+            && let Some(transform) = batch
+        {
+            scores.score_row(coder, cache, &mut costs, y, transform);
+            true
+        } else {
+            false
+        };
         for (x, &wide) in wide_columns[..width].iter().enumerate() {
             let i = y * width + x;
             let occupied = blocked >> i;
@@ -2189,16 +2509,21 @@ fn search_tile_coefficient(
             if right {
                 costs.wide[i] = price(STRATEGY_DCT8X16);
             }
-            if below {
+            if below && !grouped {
                 costs.tall[i] = price(STRATEGY_DCT16X8);
             }
-            if right && below && occupied & (down << 1) == 0 {
+            if right && below && !grouped && occupied & (down << 1) == 0 {
                 costs.square[i] = price(STRATEGY_DCT16X16);
             }
         }
     }
     // Incumbent blocks outside the candidate shapes (32-family) either all
     // stay, fixed, or all give way.
+    let mut aligned = !unaligned
+        && !crossing
+        && width == SIDE
+        && height == SIDE
+        && (scores.bx | scores.by).is_multiple_of(2);
     let mut fixed = 0u64;
     let mut fixed_cost = 0.0f32;
     let mut fixed_scores = [0.0f32; SIDE * SIDE];
@@ -2206,6 +2531,7 @@ fn search_tile_coefficient(
         if COEFFICIENT_STRATEGIES.contains(&p.strategy) {
             continue;
         }
+        aligned &= (p.x as usize | p.y as usize | p.width() | p.height()) & 1 == 0;
         fixed |= p.mask(width);
         let score = scores.score(coder, cache, p);
         fixed_scores[p.y as usize * width + p.x as usize] = score;
@@ -2214,19 +2540,28 @@ fn search_tile_coefficient(
     let mut layout = std::mem::take(&mut cache.layout);
     let live = costs.live_masks(width, height);
     let small = cache.small.get_or_insert_with(SmallPlanner::default);
-    let around = plan_small(
-        &costs,
-        &live,
-        fixed | blocked,
-        [width, height],
-        small,
-        f32::INFINITY,
-    ) + fixed_cost;
+    let mut plan = |fixed: u64, bound| {
+        if aligned {
+            plan_aligned(&costs, &live, fixed, small, bound)
+        } else {
+            // Mostly occupied or partial tiles benefit from sparse traversal.
+            if unaligned
+                && width == SIDE
+                && height == SIDE
+                && fixed.count_ones() <= 24
+                && let Some(total) = plan_dense(&costs, &live, fixed, small, bound)
+            {
+                return total;
+            }
+            plan_small(&costs, &live, fixed, [width, height], small, bound)
+        }
+    };
+    let around = plan(fixed | blocked, f32::INFINITY) + fixed_cost;
     layout.clear();
     let mut keep_fixed = true;
     let mut winner = around;
     if fixed != 0 {
-        let over = plan_small(&costs, &live, blocked, [width, height], small, around);
+        let over = plan(blocked, around);
         if over < around {
             winner = over;
             keep_fixed = false;
@@ -3104,6 +3439,106 @@ mod tests {
         }
         best
     }
+
+    #[test]
+    fn dense_planner_matches_sparse_states_and_preserves_ties() {
+        let mut sparse = SmallPlanner::default();
+        let mut dense = SmallPlanner::default();
+        let mut seed = 23u32;
+        let mut ties = 0;
+        let mut accepted = 0;
+        for trial in 0..192 {
+            let mut rnd = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                match trial % 3 {
+                    0 => (seed >> 30) as f32,
+                    1 => 1.0 + (seed >> 8) as f32 / (1u32 << 24) as f32,
+                    _ => f32::from_bits(0x3f800000 + (seed >> 27)),
+                }
+            };
+            let mut costs = SmallCosts {
+                leaf: std::array::from_fn(|_| rnd()),
+                wide: std::array::from_fn(|_| rnd() * 1.75),
+                tall: std::array::from_fn(|_| rnd() * 1.75),
+                square: std::array::from_fn(|_| rnd() * 3.),
+            };
+            let fixed = match trial % 4 {
+                0 => 0,
+                1 => 0x0f0f0f0f,
+                2 => 0x8181818181818181,
+                _ => u64::from(seed) & 0x55555555,
+            };
+            for (i, leaf) in costs.leaf.iter_mut().enumerate() {
+                if fixed >> i & 1 != 0 {
+                    *leaf = f32::INFINITY;
+                }
+            }
+            let live = costs.live_masks(8, 8);
+            let expected = plan_small(&costs, &live, fixed, [8, 8], &mut sparse, f32::INFINITY);
+            // A marker that can never appear in a returned plan.
+            let marker = [(0, SMALL_PREFILLED)];
+            dense.plan.clear();
+            dense.plan.extend_from_slice(&marker);
+            // A tied replacement bound must leave the incumbent intact.
+            let bounded = plan_dense(&costs, &live, fixed, &mut dense, expected);
+            assert_eq!(bounded.unwrap().to_bits(), expected.to_bits());
+            assert_eq!(dense.plan, marker);
+            if let Some(actual) = plan_dense(&costs, &live, fixed, &mut dense, f32::INFINITY) {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "trial {trial}");
+                assert_eq!(dense.plan, sparse.plan, "trial {trial}");
+                accepted += 1;
+            } else {
+                assert_eq!(dense.plan, marker);
+                ties += 1;
+            }
+        }
+        assert!(accepted > 0 && ties > 0);
+    }
+
+    #[test]
+    fn aligned_planner_matches_sparse_states_and_ties() {
+        let mut sparse = SmallPlanner::default();
+        let mut grouped = SmallPlanner::default();
+        let mut seed = 7u32;
+        for trial in 0..192 {
+            let mut rnd = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                match trial % 3 {
+                    0 => (seed >> 30) as f32,
+                    1 => 1.0 + (seed >> 8) as f32 / (1u32 << 24) as f32,
+                    _ => f32::from_bits(0x3f800000 + (seed >> 27)),
+                }
+            };
+            let mut costs = SmallCosts {
+                leaf: [f32::INFINITY; 64],
+                wide: [f32::INFINITY; 64],
+                tall: [f32::INFINITY; 64],
+                square: [f32::INFINITY; 64],
+            };
+            let mut fixed = 0;
+            for i in 0..64 {
+                costs.leaf[i] = rnd();
+                if i & 1 == 0 {
+                    costs.wide[i] = rnd() * 1.75;
+                }
+                if i & 8 == 0 {
+                    costs.tall[i] = rnd() * 1.75;
+                }
+                if i & 9 == 0 {
+                    costs.square[i] = rnd() * 3.0;
+                    if trial & 1 != 0 && rnd() < 1.25 {
+                        fixed |= 0x303u64 << i;
+                    }
+                }
+            }
+            let live = costs.live_masks(8, 8);
+            let expected = plan_small(&costs, &live, fixed, [8, 8], &mut sparse, f32::INFINITY);
+            let actual = plan_aligned(&costs, &live, fixed, &mut grouped, f32::INFINITY);
+            assert_eq!(actual.to_bits(), expected.to_bits(), "trial {trial}");
+            assert_eq!(grouped.plan, sparse.plan, "trial {trial}");
+        }
+    }
+
     #[test]
     fn small_planner_matches_exhaustive_tilings_around_fixed_cells() {
         let mut s = SmallPlanner::default();
@@ -3200,6 +3635,98 @@ mod tests {
 #[cfg(test)]
 mod protection_tests {
     use super::*;
+    #[test]
+    fn batched_scores_match_individual_prices_and_cache() {
+        for speed in [crate::Speed::Fast, crate::Speed::Medium] {
+            check_batched_scores_match_individual_prices_and_cache(speed);
+        }
+    }
+
+    fn check_batched_scores_match_individual_prices_and_cache(speed: crate::Speed) {
+        let Some(transform) = crate::dct::dct16_row() else {
+            return;
+        };
+        let ctx = EncodingContext::new(
+            speed,
+            crate::Arbiter::Ssimulacra2,
+            crate::xyb::XybMatrix::SPEC,
+            2.,
+            1,
+        );
+        let mut opsin = Image3F::new(145, 137);
+        for c in 0..3 {
+            for y in 0..137 {
+                for (x, v) in opsin.plane_row_mut(c, y).iter_mut().enumerate() {
+                    *v = ((x * 67 + y * 19 + c * 71 + x * y * 13) % 233) as f32 / 333.;
+                }
+            }
+        }
+        let mut quant = ImageB::new_fill(16, 16, 1);
+        for y in 0..16 {
+            for (x, q) in quant.row_mut(y).iter_mut().enumerate() {
+                *q = 1 + ((x * 11 + y * 5) % 23) as u8;
+            }
+        }
+        let mut factors = ImageSB::new_fill(2, 2, 0);
+        factors.row_mut(1)[1] = 12;
+        let sel = SelectionContext {
+            params: AcStrategyParams {
+                ctx: &ctx,
+                opsin: &opsin,
+                dc_group_px: 16,
+                dc_group_py: 8,
+                distance: 2.,
+                scale: 1. / 32.,
+                qm_mult_x: 1.25,
+                ytox_map: &factors,
+                ytob_map: &factors,
+                prices: None,
+            },
+            quant_field: &quant,
+            meta_r: META_R,
+            scope: SearchScope::SQUARES,
+        };
+        let scores = CoefficientScores {
+            selection: &sel,
+            bx: 8,
+            by: 8,
+            squares: &SquareCosts::default(),
+        };
+        let mut coder = CoderScratch::default();
+        let mut cache = LayoutDpScratch::default();
+        let mut reference = LayoutDpScratch::default();
+        let mut kept = ScoreStrips::default();
+        kept.restart_coefficients(16, 16);
+        cache.check_out(Some(&kept), 8);
+        let mut costs = SmallCosts {
+            leaf: [0.; 64],
+            wide: [0.; 64],
+            tall: [0.; 64],
+            square: [0.; 64],
+        };
+        for y in [1, 3, 5] {
+            scores.score_row(&mut coder, &mut cache, &mut costs, y, transform);
+            for (strategy, values, w) in [
+                (STRATEGY_DCT16X8, &costs.tall, 8),
+                (STRATEGY_DCT16X16, &costs.square, 7),
+            ] {
+                for x in 0..w {
+                    let p = Piece::new(x, y, strategy);
+                    let expected = scores.score(&mut coder, &mut reference, p).to_bits();
+                    assert_eq!(values[y * 8 + x].to_bits(), expected);
+                    assert_eq!(
+                        cache
+                            .coefficient_slot(8 + x, 8 + y, strategy)
+                            .unwrap()
+                            .to_bits(),
+                        expected
+                    );
+                }
+            }
+        }
+        cache.check_in(Some(&kept));
+    }
+
     #[test]
     fn coefficient_model_retiles_around_or_over_the_merge_search_blocks() {
         let ctx = EncodingContext::new(

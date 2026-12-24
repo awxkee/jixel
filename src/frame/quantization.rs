@@ -48,6 +48,22 @@ pub(crate) struct DistanceParams {
     pub(crate) dc_step: [f32; 3],
 }
 
+impl DistanceParams {
+    /// With masking disabled the pixel-dependent term in the quant field
+    /// has zero weight. Only use a constant when SIMD and scalar tails
+    /// agree on the final integer, including fused multiply-add rounding.
+    pub(super) fn flat_quant_code(&self) -> Option<u8> {
+        if crate::adaptive_quant::aq_dampen(self.distance) != 0.0 {
+            return None;
+        }
+        let scale = crate::adaptive_quant::K_AC_QUANT / self.distance;
+        let base = crate::adaptive_quant::aq_base_level(self.distance) * scale;
+        let inv_scale = 1.0 / self.scale;
+        let code = (base * inv_scale + 0.5) as i32;
+        (code == base.mul_add(inv_scale, 0.5) as i32).then_some(code.clamp(1, 255) as u8)
+    }
+}
+
 pub(crate) const X_QM_REFINE_MAX_DISTANCE: f32 = 0.299;
 const DC_REFINE_PEAK: f32 = 1.35;
 const DC_REFINE_HOLD: f32 = 3.0;

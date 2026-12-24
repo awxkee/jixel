@@ -40,8 +40,8 @@ pub(crate) use cost::{SqueezePredictorCost, choose_predictor_for_rows};
 pub(super) use cost::{choose_predictors_with_wp, choose_wp_params};
 pub(crate) use tokens::{channel_to_context, tokenize_plane_rows};
 pub(super) use tokens::{
-    tokenize_all, tokenize_channels_with_wp, tokenize_plane, tokenize_runs_with_wp,
-    tokenize_sample_rows,
+    tokenize_all, tokenize_channel_with_wp, tokenize_channels_with_wp, tokenize_plane,
+    tokenize_runs_with_wp, tokenize_sample_rows,
 };
 pub(super) use weighted::{WP_CONTEXT_BUCKETS, WP_CONTEXT_CUTOFFS, WpChannelContexts};
 

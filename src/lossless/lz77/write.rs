@@ -67,53 +67,10 @@ pub(in crate::lossless) fn write_lz_section_tail<T: LzTokenSource>(
     min_symbol: u32,
     w: &mut BitWriter,
 ) {
-    write_lz_section_streams::<T, false>(
-        std::iter::once(tokens),
-        tail,
-        distance_context,
-        code,
-        min_symbol,
-        w,
-    );
-}
-
-/// Write RGB's fixed-HybridUint literal section from the original channel
-/// buffers. All chunks belong to one rANS state, in channel order.
-pub(in crate::lossless) fn write_literal_ans_chunks(
-    chunks: &[&[Token]],
-    code: &EntropyCode<'_>,
-    w: &mut BitWriter,
-) {
-    debug_assert!(!code.use_prefix_code);
-    debug_assert!(
-        code.hybrid_uint_configs
-            .iter()
-            .all(|&config| config == crate::entropy::HybridUintConfig::DEFAULT)
-    );
-    write_lz_section_streams::<Token, true>(
-        chunks.iter().copied(),
-        ConstantTail::NONE,
-        0,
-        code,
-        code.lz_min_symbol,
-        w,
-    );
-}
-
-fn write_lz_section_streams<'a, T: LzTokenSource + 'a, const FIXED_LITERALS: bool>(
-    chunks: impl DoubleEndedIterator<Item = &'a [T]>,
-    tail: ConstantTail,
-    distance_context: u32,
-    code: &EntropyCode<'_>,
-    min_symbol: u32,
-    w: &mut BitWriter,
-) {
     let min_symbol = code.lz_min_symbol.max(min_symbol);
     if code.use_prefix_code {
-        for tokens in chunks {
-            for t in lz_tokens(tokens) {
-                write_lz_token(t, distance_context, code, min_symbol, w);
-            }
+        for t in lz_tokens(tokens) {
+            write_lz_token(t, distance_context, code, min_symbol, w);
         }
         if tail.count > 0 {
             let hist = code.context_map[tail.context as usize] as usize;
@@ -151,21 +108,85 @@ fn write_lz_section_streams<'a, T: LzTokenSource + 'a, const FIXED_LITERALS: boo
     };
 
     let pack_literal = |value, hist: usize| {
-        if FIXED_LITERALS {
-            crate::entropy::uint_encode(value)
-        } else {
-            crate::entropy::uint_encode_with_config(value, code.hybrid_uint_configs[hist])
-        }
+        crate::entropy::uint_encode_with_config(value, code.hybrid_uint_configs[hist])
     };
-    // rANS visits symbols in reverse. Prepend their complete fields to
-    // a fragment so the forward pass only has to copy packed bits.
-    let mut fragments = Vec::<u64>::new();
-    let mut pending = 0u64;
-    let mut used = 0u32;
-    let mut coder = crate::entropy::AnsCoder::new();
-    let mut put = |hist: usize, (sym, nbits, bits): (u32, u32, u32)| {
+    let mut section = AnsSection::new();
+    for _ in 0..tail_count {
+        section.put(code, tail_hist, (tail_sym, tail_nbits, tail_bits));
+    }
+    for t in lz_tokens(tokens).rev() {
+        let hist = code.context_map[t.context as usize] as usize;
+        if t.is_lz77() {
+            let dhist = code.context_map[distance_context as usize] as usize;
+            section.put(code, dhist, pack_literal(t.distance, dhist));
+            let (sym, nbits, bits) = lz77_length_encode(t.value);
+            section.put(code, hist, (min_symbol + sym, nbits, bits));
+        } else {
+            section.put(code, hist, pack_literal(t.value, hist));
+        }
+    }
+    section.finish(w);
+}
+
+/// Write RGB's fixed-HybridUint literal section from the original channel
+/// buffers. All chunks belong to one rANS state, in channel order.
+pub(in crate::lossless) fn write_literal_ans_chunks(
+    chunks: &[&[Token]],
+    code: &EntropyCode<'_>,
+    w: &mut BitWriter,
+) {
+    let literals = chunks.iter().rev().flat_map(|chunk| {
+        chunk
+            .iter()
+            .rev()
+            .map(|t| (t.context, crate::entropy::uint_encode(t.value)))
+    });
+    write_literal_ans(literals, code, w);
+}
+
+/// The caller supplies pre-symbolized literals in reverse stream order.
+pub(in crate::lossless) fn write_literal_ans(
+    reversed: impl Iterator<Item = (u32, (u32, u32, u32))>,
+    code: &EntropyCode<'_>,
+    w: &mut BitWriter,
+) {
+    debug_assert!(!code.use_prefix_code);
+    debug_assert!(
+        code.hybrid_uint_configs
+            .iter()
+            .all(|&config| config == crate::entropy::HybridUintConfig::DEFAULT)
+    );
+    let mut section = AnsSection::new();
+    for (context, field) in reversed {
+        let hist = code.context_map[context as usize] as usize;
+        section.put(code, hist, field);
+    }
+    section.finish(w);
+}
+
+// rANS visits symbols in reverse. Prepend their complete fields to a
+// fragment so the forward pass only has to copy packed bits.
+struct AnsSection {
+    fragments: Vec<u64>,
+    pending: u64,
+    used: u32,
+    coder: crate::entropy::AnsCoder,
+}
+
+impl AnsSection {
+    fn new() -> Self {
+        Self {
+            fragments: Vec::new(),
+            pending: 0,
+            used: 0,
+            coder: crate::entropy::AnsCoder::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn put(&mut self, code: &EntropyCode<'_>, hist: usize, (sym, nbits, bits): (u32, u32, u32)) {
         let start = hist * crate::entropy::ANS_TAB_SIZE as usize;
-        let word = coder.put_symbol(
+        let word = self.coder.put_symbol(
             &code.ans_symbols[hist][sym as usize],
             &code.ans_reverse_maps[start..start + crate::entropy::ANS_TAB_SIZE as usize],
         );
@@ -176,37 +197,25 @@ fn write_lz_section_streams<'a, T: LzTokenSource + 'a, const FIXED_LITERALS: boo
         };
         // A field has at most 31 raw bits and one 16-bit word. It can
         // cross at most one fragment boundary. Save the high bits first.
-        let room = BitWriter::MAX_BITS_PER_CALL as u32 - used;
+        let room = BitWriter::MAX_BITS_PER_CALL as u32 - self.used;
         if n > room {
             let rest = n - room;
-            fragments.push((pending << room) | (field >> rest));
-            pending = field & ((1 << rest) - 1);
-            used = rest;
+            self.fragments
+                .push((self.pending << room) | (field >> rest));
+            self.pending = field & ((1 << rest) - 1);
+            self.used = rest;
         } else {
-            pending = (pending << n) | field;
-            used += n;
-        }
-    };
-    for _ in 0..tail_count {
-        put(tail_hist, (tail_sym, tail_nbits, tail_bits));
-    }
-    for tokens in chunks.rev() {
-        for t in lz_tokens(tokens).rev() {
-            let hist = code.context_map[t.context as usize] as usize;
-            if !FIXED_LITERALS && t.is_lz77() {
-                let dhist = code.context_map[distance_context as usize] as usize;
-                put(dhist, pack_literal(t.distance, dhist));
-                let (sym, nbits, bits) = lz77_length_encode(t.value);
-                put(hist, (min_symbol + sym, nbits, bits));
-            } else {
-                put(hist, pack_literal(t.value, hist));
-            }
+            self.pending = (self.pending << n) | field;
+            self.used += n;
         }
     }
-    w.write(32, coder.state() as u64);
-    w.write(used as usize, pending);
-    for part in fragments.into_iter().rev() {
-        w.write(BitWriter::MAX_BITS_PER_CALL, part);
+
+    fn finish(self, w: &mut BitWriter) {
+        w.write(32, self.coder.state() as u64);
+        w.write(self.used as usize, self.pending);
+        for part in self.fragments.into_iter().rev() {
+            w.write(BitWriter::MAX_BITS_PER_CALL, part);
+        }
     }
 }
 

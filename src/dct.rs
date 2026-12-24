@@ -621,6 +621,15 @@ fn select_dct() -> DctFn<8, 8, 64> {
         }
     }
 
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "sse",
+        not(target_feature = "fma")
+    ))]
+    if std::is_x86_feature_detected!("sse4.1") {
+        return |input, output| unsafe { crate::sse::dct8x8_sse41(input, output) };
+    }
+
     #[cfg(not(any(
         all(target_arch = "aarch64", feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm")
@@ -812,6 +821,15 @@ fn select_dct_8x16() -> DctFn<16, 8, 128> {
         }
     }
 
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "sse",
+        not(target_feature = "fma")
+    ))]
+    if std::is_x86_feature_detected!("sse4.1") {
+        return |input, output| unsafe { crate::sse::dct8x16_sse41(input, output) };
+    }
+
     #[cfg(not(any(
         all(target_arch = "aarch64", feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm")
@@ -897,6 +915,15 @@ fn select_dct_16x8() -> DctFn<8, 16, 128> {
         }
     }
 
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "sse",
+        not(target_feature = "fma")
+    ))]
+    if std::is_x86_feature_detected!("sse4.1") {
+        return |input, output| unsafe { crate::sse::dct16x8_sse41(input, output) };
+    }
+
     #[cfg(not(any(
         all(target_arch = "aarch64", feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm")
@@ -975,6 +1002,124 @@ pub(crate) fn dc_from_dct8x16(coeffs: &[f32; 128], dc: &mut [f32; 2]) {
     dc[1] = s0 - s1;
 }
 
+/// On a 64×16 strip, return eight 16×8 rectangles (1024 coefficients)
+/// followed by the seven 16×16 squares at consecutive eight-pixel origins.
+#[inline]
+pub(crate) fn dct16_row() -> Option<DctFn<64, 16, 2816>> {
+    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+    {
+        Some(|input, output| unsafe { crate::neon::dct16_row_neon(input, output) })
+    }
+    #[cfg(not(all(target_arch = "aarch64", feature = "neon")))]
+    {
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return Some(|input, output| unsafe { crate::avx::dct16_row_avx2(input, output) });
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            feature = "sse",
+            not(target_feature = "fma")
+        ))]
+        if std::is_x86_feature_detected!("sse4.1") {
+            return Some(|input, output| unsafe { crate::sse::dct16_row_sse41(input, output) });
+        }
+        None
+    }
+}
+
+#[test]
+fn dct16_row_matches_every_independent_transform() {
+    let Some(batch) = dct16_row() else {
+        return;
+    };
+    let mut seed = 2371u32;
+    for stride in [64, 65, 79, 101, 257] {
+        let mut pixels = vec![0.; 15 * stride + 65];
+        for trial in 0..32 {
+            for p in &mut pixels {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *p = match trial {
+                    0 => f32::from_bits(seed & 0x80000000),
+                    1 => f32::from_bits(seed & 0x807fffff),
+                    _ => seed as i32 as f32 * 1e-9,
+                };
+            }
+            let pixels = &pixels[1..];
+            let mut actual = [f32::NAN; 2816];
+            batch(DctInput::new(pixels, stride), &mut actual);
+            let (rects, squares) = actual.split_at(1024);
+            for (i, rect) in rects.as_chunks::<128>().0.iter().enumerate() {
+                let mut expected = [0.; 128];
+                selected_dct16x8()(DctInput::new(&pixels[i * 8..], stride), &mut expected);
+                assert_eq!(rect.map(f32::to_bits), expected.map(f32::to_bits));
+            }
+            for (i, square) in squares.as_chunks::<256>().0.iter().enumerate() {
+                let mut expected = [0.; 256];
+                selected_dct16x16()(DctInput::new(&pixels[i * 8..], stride), &mut expected);
+                assert_eq!(square.map(f32::to_bits), expected.map(f32::to_bits));
+            }
+        }
+    }
+}
+
+/// First the 16x16 square, then its left and right 16x8 transforms.
+/// Unsupported backends keep evaluating each shape separately.
+#[inline]
+pub(crate) fn dct16_with_halves() -> Option<DctFn<16, 16, 512>> {
+    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+    {
+        Some(|input, output| unsafe { crate::neon::dct16x16_neon(input, output) })
+    }
+    #[cfg(not(all(target_arch = "aarch64", feature = "neon")))]
+    {
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return Some(|input, output| unsafe { crate::avx::dct16x16_avx2(input, output) });
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            feature = "sse",
+            not(target_feature = "fma")
+        ))]
+        if std::is_x86_feature_detected!("sse4.1") {
+            return Some(|input, output| unsafe { crate::sse::dct16_pair_sse41(input, output) });
+        }
+        None
+    }
+}
+
+#[test]
+fn paired_dct16_matches_three_independent_transforms() {
+    let Some(pair) = dct16_with_halves() else {
+        return;
+    };
+    let mut seed = 151u32;
+    for stride in [16, 17, 31, 64, 127] {
+        let mut pixels = vec![0.; 15 * stride + 16];
+        for _ in 0..32 {
+            for p in &mut pixels {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *p = seed as i32 as f32 * 1e-9;
+            }
+            let mut actual = [0.; 512];
+            let input = DctInput::new(&pixels, stride);
+            pair(input, &mut actual);
+            let mut expected = [0.; 512];
+            selected_dct16x16()(input, (&mut expected[..256]).try_into().unwrap());
+            for side in 0..2 {
+                selected_dct16x8()(
+                    DctInput::new(&pixels[side * 8..], stride),
+                    (&mut expected[256 + 128 * side..384 + 128 * side])
+                        .try_into()
+                        .unwrap(),
+                );
+            }
+            assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+        }
+    }
+}
+
 static DCT_METHOD_16X16: OnceLock<DctFn<16, 16, 256>> = OnceLock::new();
 
 fn select_dct_16x16() -> DctFn<16, 16, 256> {
@@ -1000,6 +1145,15 @@ fn select_dct_16x16() -> DctFn<16, 16, 256> {
                 crate::avx::dct16x16_avx2(input, output);
             };
         }
+    }
+
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "sse",
+        not(target_feature = "fma")
+    ))]
+    if std::is_x86_feature_detected!("sse4.1") {
+        return |input, output| unsafe { crate::sse::dct16x16_sse41(input, output) };
     }
 
     #[cfg(not(any(
@@ -1938,6 +2092,15 @@ fn select_dct_32x32() -> DctFn<32, 32, 1024> {
                 crate::avx::dct32x32_avx2(input, output);
             };
         }
+    }
+
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "sse",
+        not(target_feature = "fma")
+    ))]
+    if std::is_x86_feature_detected!("sse4.1") {
+        return |input, output| unsafe { crate::sse::dct32x32_sse41(input, output) };
     }
 
     #[cfg(not(any(
@@ -2924,6 +3087,54 @@ mod tests {
         );
     }
 
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "sse",
+        not(target_feature = "fma")
+    ))]
+    #[test]
+    fn sse41_strips_match_scalar_bits() {
+        if !std::is_x86_feature_detected!("sse4.1") {
+            return;
+        }
+        let mut seed = 0x53_32_32_41u32;
+        for stride in [32, 33, 37, 64, 97] {
+            for _ in 0..8 {
+                let data: Vec<f32> = (0..32 * stride + 1)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        seed as i32 as f32 * 1e-9
+                    })
+                    .collect();
+                macro_rules! check {
+                    ($offset:expr,$size:literal,$scalar:ident,$simd:ident) => {{
+                        let input = DctInput::new(&data[$offset..], stride);
+                        let mut expected = [0.0; $size];
+                        $scalar(input, &mut expected);
+                        let mut actual = [0.0; $size];
+                        unsafe { crate::sse::$simd(input, &mut actual) };
+                        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+                        expected
+                    }};
+                }
+                check!(1, 1024, dct32x32_scalar_input, dct32x32_sse41);
+                check!(1, 64, dct8x8_scalar_input, dct8x8_sse41);
+                check!(1, 128, dct8x16_scalar_input, dct8x16_sse41);
+                let big = check!(1, 256, dct16x16_scalar_input, dct16x16_sse41);
+                let left = check!(1, 128, dct16x8_scalar_input, dct16x8_sse41);
+                let right = check!(9, 128, dct16x8_scalar_input, dct16x8_sse41);
+                let mut pair = [0.0; 512];
+                unsafe {
+                    crate::sse::dct16_pair_sse41(DctInput::new(&data[1..], stride), &mut pair)
+                };
+                let expected = big.iter().chain(&left).chain(&right);
+                for (actual, want) in pair.iter().zip(expected) {
+                    assert_eq!(actual.to_bits(), want.to_bits());
+                }
+            }
+        }
+    }
+
     #[test]
     fn dct32x8_dispatch_matches_scalar_with_strided_input() {
         let mut state = 0x32_08_08_32u32;
@@ -3054,6 +3265,31 @@ mod tests {
         dct32x64_scalar_input(DctInput::from_flat(&wide), &mut coeffs);
         dc_from_dct32x64(&coeffs, &mut dc);
         assert!(dc.iter().all(|value| (*value - 1.5).abs() < 2e-4));
+    }
+
+    #[test]
+    fn dct32_tiles_preserve_all_frequencies_on_strided_input() {
+        // Asymmetric impulses straddle the four- and eight-column tile edges.
+        // Padding is poisoned and the final row has no padding.
+        let mut flat = [0.0; 1024];
+        for x in [0, 3, 4, 7, 8, 15, 16, 23, 24, 31] {
+            flat[((x * 11 + 7) % 32) * 32 + x] = (x + 1) as f32 / 32.0;
+        }
+        let mut strided = [f32::NAN; 31 * 47 + 32];
+        for (dst, src) in strided.chunks_mut(47).zip(flat.as_chunks::<32>().0) {
+            dst[..32].copy_from_slice(src);
+        }
+        let mut actual = [0.0; 1024];
+        let mut packed = [0.0; 1024];
+        let mut reference = [0.0; 1024];
+        selected_dct32x32()(DctInput::new(&strided, 47), &mut actual);
+        selected_dct32x32()(DctInput::from_flat(&flat), &mut packed);
+        dct32x32_scalar_input(DctInput::from_flat(&flat), &mut reference);
+        for i in 0..1024 {
+            assert_eq!(actual[i].to_bits(), packed[i].to_bits());
+            // The scalar and selected SIMD butterflies may differ in FMA use.
+            assert!((actual[i] - reference[i]).abs() < 1e-6, "index {i}");
+        }
     }
 
     #[test]

@@ -54,9 +54,13 @@ fn zero_vectors_keep_half_steps_in_every_lane() {
 
     let bias = crate::group::DequantBias::DEFAULT[0];
     // One nonzero residual makes the reduction exact for any vector width.
-    // With zero lambda, a level of +/-1 wins at the half-step.
+    // With zero lambda, test the exact transitions from zero to a unit
+    // level and from a unit level to the general cost.
     for (batch, single) in backends() {
-        for x in [0.5f32.next_down(), 0.5, 0.5f32.next_up()] {
+        for x in [0.5f32, 1.5]
+            .into_iter()
+            .flat_map(|v| [v.next_down(), v, v.next_up()])
+        {
             for lane in 0..8 {
                 let m = [0.0; 64];
                 let mut s = [-0.0; 64];

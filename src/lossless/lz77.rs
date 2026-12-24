@@ -40,17 +40,17 @@ mod window_tests;
 mod write;
 
 pub(super) use entropy::{
-    FastPrefix, StreamEstimates, build_lz_pixel_code_tails, build_lz_pixel_code_tails_with,
-    estimate_coded_bits, estimate_literal_and_run_bits, estimate_literal_and_run_bits_single,
-    estimate_parsed_streams_bits, estimate_streams_bits,
+    FastPrefix, StreamEstimates, build_learned_pixel_code, build_lz_pixel_code_tails,
+    build_lz_pixel_code_tails_with, estimate_coded_bits, estimate_literal_and_run_bits,
+    estimate_literal_and_run_bits_single, estimate_parsed_streams_bits, estimate_streams_bits,
 };
 pub(crate) use entropy::{build_lz_pixel_code, build_lz_pixel_code_ans, lz77_literals};
 pub(super) use priced::{
     LiteralPrices, MatchPrices, PRICED_MAX_PROBES, lz77_compress_optimal, lz77_compress_priced,
 };
 pub(super) use write::{
-    write_literal_ans_chunks, write_local_tree_lz77, write_local_tree_lz77_offsets,
-    write_lz_section_tail, write_lz_token,
+    write_literal_ans, write_literal_ans_chunks, write_local_tree_lz77,
+    write_local_tree_lz77_offsets, write_lz_section_tail, write_lz_token,
 };
 pub(crate) use write::{write_lz_section, write_tree_lz77};
 

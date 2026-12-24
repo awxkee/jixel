@@ -338,9 +338,15 @@ fn neon_kernels<'a, const BIASED: bool>(
 ) -> ReconKernels<'a> {
     ReconKernels {
         quantize: if input.quantization.mode == crate::inflated_cost::ReconMode::Fixed {
-            recon_quantize_neon::<BIASED, true>
+            match (input.transform.blocks_x, input.transform.blocks_y) {
+                (1, 1) => recon_quantize_neon::<BIASED, true, 1, 1>,
+                (2, 1) => recon_quantize_neon::<BIASED, true, 2, 1>,
+                (2, 2) => recon_quantize_neon::<BIASED, true, 2, 2>,
+                (4, 4) => recon_quantize_neon::<BIASED, true, 4, 4>,
+                _ => recon_quantize_neon::<BIASED, true, 0, 0>,
+            }
         } else {
-            recon_quantize_neon::<BIASED, false>
+            recon_quantize_neon::<BIASED, false, 0, 0>
         },
         ssim: ssim_deficit_neon::<true>,
         error,
@@ -353,29 +359,22 @@ fn recon_dist_and_rate_neon_impl<const BIASED: bool>(
     input: &ReconDistInput<'_>,
     error: &ReconErrorKernels,
 ) -> ReconCost {
-    recon_dist_and_rate_with_kernels(
-        scratch,
-        input,
-        &ReconKernels {
-            quantize: if input.quantization.mode == crate::inflated_cost::ReconMode::Fixed {
-                recon_quantize_neon::<BIASED, true>
-            } else {
-                recon_quantize_neon::<BIASED, false>
-            },
-            ssim: ssim_deficit_neon::<true>,
-            error,
-        },
-    )
+    recon_dist_and_rate_with_kernels(scratch, input, &neon_kernels::<BIASED>(input, error))
 }
 
 /// The biased, rate-free coefficient error of `recon_quantize_scalar`, bit
 /// for bit (the coefficient model's luma error before rebasing CfL).
 pub(crate) const RECON_QUANTIZE_ERROR_NEON: crate::inflated_cost::ReconQuantizeFn =
-    recon_quantize_neon::<true, false>;
+    recon_quantize_neon::<true, false, 0, 0>;
 
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "neon")]
-fn recon_quantize_neon<const BIASED: bool, const COMPUTE_RATE: bool>(
+fn recon_quantize_neon<
+    const BIASED: bool,
+    const COMPUTE_RATE: bool,
+    const X: usize,
+    const Y: usize,
+>(
     coeff: &[f32],
     inv: &[f32],
     matrix: &[f32],
@@ -393,6 +392,11 @@ fn recon_quantize_neon<const BIASED: bool, const COMPUTE_RATE: bool>(
     levels: &mut [i32],
 ) -> f32 {
     use super::ac_strategy::{SmallLevelIndex, SmallLevelTables};
+    let (width, height, half, cx, cy) = if X == 0 {
+        (width, height, half, cx, cy)
+    } else {
+        (8 * X, 8 * Y, 4 * X, X, Y)
+    };
     let n = width
         .checked_mul(height)
         .expect("coefficient size overflow");
@@ -480,106 +484,123 @@ fn recon_quantize_neon<const BIASED: bool, const COMPUTE_RATE: bool>(
         }
         return 0.0;
     }
-    for (y, (((coeff_row, inv_row), matrix_row), error_row)) in coeff
-        .chunks_exact(width)
-        .zip(inv.chunks_exact(width))
-        .zip(matrix.chunks_exact(width))
-        .zip(coeff_error.chunks_exact_mut(width))
-        .take(height)
+    // Walk complete groups of eight in the original order. The common
+    // dimensions make the quadrant and low-frequency masks constant.
+    let split = width * (height / 2);
+    let llf_end = width * cy.min(height);
+    let mut next_x = 0;
+    // A magnitude contributes a nonzero integer iff it meets both
+    // the deadzone and half a step, since ties round away from zero.
+    let nonzero_thresholds = thresholds.map(|t| if t < 0.5 { 0.5 } else { t });
+    let tables = SmallLevelTables::new(&bias);
+    for (i, (((coeff8, inv8), matrix8), error8)) in coeff[..n]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(inv[..n].as_chunks::<8>().0)
+        .zip(matrix[..n].as_chunks::<8>().0)
+        .zip(coeff_error[..n].as_chunks_mut::<8>().0)
         .enumerate()
     {
-        let yfix = if y >= height / 2 { 2 } else { 0 };
-        let llf_row = y < cy;
-        for (chunk_x, (((coeff8, inv8), matrix8), error8)) in coeff_row
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .zip(inv_row.as_chunks::<8>().0.iter())
-            .zip(matrix_row.as_chunks::<8>().0.iter())
-            .zip(error_row.as_chunks_mut::<8>().0.iter_mut())
-            .enumerate()
-        {
-            let x = chunk_x * 8;
-            let thr0 = vdupq_n_f32(thresholds[yfix + usize::from(x >= half)]);
-            let thr1 = vdupq_n_f32(thresholds[yfix + usize::from(x + 4 >= half)]);
-            let c0 = unsafe { vld1q_f32(coeff8.as_ptr()) };
-            let c1 = unsafe { vld1q_f32(coeff8.as_ptr().add(4)) };
-            let i0 = unsafe { vld1q_f32(inv8.as_ptr()) };
-            let i1 = unsafe { vld1q_f32(inv8.as_ptr().add(4)) };
-            let scaled0 = vmulq_f32(vmulq_f32(i0, scale), c0);
-            let scaled1 = vmulq_f32(vmulq_f32(i1, scale), c1);
-            let keep0 = vcgeq_f32(vabsq_f32(scaled0), thr0);
-            let keep1 = vcgeq_f32(vabsq_f32(scaled1), thr1);
-            // Ties-away rounding, matching the real quantizer (vcvtaq/fast_round).
-            let q0 =
-                vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vrndaq_f32(scaled0)), keep0));
-            let q1 =
-                vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vrndaq_f32(scaled1)), keep1));
+        let offset = i * 8;
+        let x = if X == 0 { next_x } else { offset % width };
+        next_x = if x + 8 == width { 0 } else { x + 8 };
+        let yfix = if offset >= split { 2 } else { 0 };
+        let llf_row = offset < llf_end;
+
+        let quadrant0 = yfix + usize::from(x >= half);
+        let quadrant1 = yfix + usize::from(x + 4 >= half);
+        let thr0 = vdupq_n_f32(nonzero_thresholds[quadrant0]);
+        let thr1 = vdupq_n_f32(nonzero_thresholds[quadrant1]);
+        let c0 = unsafe { vld1q_f32(coeff8.as_ptr()) };
+        let c1 = unsafe { vld1q_f32(coeff8.as_ptr().add(4)) };
+        let i0 = unsafe { vld1q_f32(inv8.as_ptr()) };
+        let i1 = unsafe { vld1q_f32(inv8.as_ptr().add(4)) };
+        let scaled0 = vmulq_f32(vmulq_f32(i0, scale), c0);
+        let scaled1 = vmulq_f32(vmulq_f32(i1, scale), c1);
+        let (active0, active1) = if llf_row && x < cx {
+            let cxv = vdupq_n_u32(cx as u32);
+            let lane_x = vaddq_u32(vdupq_n_u32(x as u32), lanes);
+            (
+                vcgeq_u32(lane_x, cxv),
+                vcgeq_u32(vaddq_u32(lane_x, vdupq_n_u32(4)), cxv),
+            )
+        } else {
+            (all, all)
+        };
+        let rate0 = vandq_u32(vcageq_f32(scaled0, thr0), active0);
+        let rate1 = vandq_u32(vcageq_f32(scaled1, thr1), active1);
+        // Unbiased reconstruction must preserve a rounded -0.0 when
+        // the deadzone includes zero. Biased reconstruction maps it to +0.0.
+        let (keep0, keep1) = if BIASED {
+            (rate0, rate1)
+        } else {
+            (
+                vandq_u32(
+                    vcgeq_f32(vabsq_f32(scaled0), vdupq_n_f32(thresholds[quadrant0])),
+                    active0,
+                ),
+                vandq_u32(
+                    vcgeq_f32(vabsq_f32(scaled1), vdupq_n_f32(thresholds[quadrant1])),
+                    active1,
+                ),
+            )
+        };
+        let m0 = unsafe { vld1q_f32(matrix8.as_ptr()) };
+        let m1 = unsafe { vld1q_f32(matrix8.as_ptr().add(4)) };
+        // An empty pair has only its reconstruction error. In a
+        // comparison mask each set lane is -1, so a horizontal sum
+        // of up to four lanes is zero only when all lanes are clear.
+        let (e0, e1) = if vaddvq_u32(vorrq_u32(keep0, keep1)) != 0 {
+            let q0 = vbslq_f32(keep0, vrndaq_f32(scaled0), zero);
+            let q1 = vbslq_f32(keep1, vrndaq_f32(scaled1), zero);
             let absq0 = vabsq_f32(q0);
             let absq1 = vabsq_f32(q1);
-            let (active0, active1) = if llf_row && x < cx {
-                let cxv = vdupq_n_u32(cx as u32);
-                let lane_x = vaddq_u32(vdupq_n_u32(x as u32), lanes);
-                (
-                    vcgeq_u32(lane_x, cxv),
-                    vcgeq_u32(vaddq_u32(lane_x, vdupq_n_u32(4)), cxv),
-                )
+            let (dq0, dq1, lg0, lg1) = if vaddvq_u32(vcgeq_f32(
+                vmaxq_f32(absq0, absq1),
+                vdupq_n_f32(crate::group::SMALL_LEVELS as f32),
+            )) != 0
+            {
+                super::ac_strategy::large_levels::<BIASED, false>(q0, q1, &bias)
             } else {
-                (all, all)
-            };
-            let rate0 = vandq_u32(vcgtq_f32(absq0, zero), active0);
-            let rate1 = vandq_u32(vcgtq_f32(absq1, zero), active1);
-            let m0 = unsafe { vld1q_f32(matrix8.as_ptr()) };
-            let m1 = unsafe { vld1q_f32(matrix8.as_ptr().add(4)) };
-            // Most pairs are all zeros: one lane-max per pair skips the
-            // dequantization and the rate for those (masked LLF lanes
-            // contribute nothing either way). The magnitude rate of a
-            // nonzero pair comes from the 16-entry table by the integer
-            // level, with the polynomial only for a level of 16 or more.
-            let (e0, e1) = if vmaxvq_u32(vorrq_u32(rate0, rate1)) != 0 {
-                let tables = SmallLevelTables::new(&bias);
                 let lk0 = SmallLevelIndex::new(absq0);
                 let lk1 = SmallLevelIndex::new(absq1);
-                let mut lg0 = tables.log2p1(lk0);
-                let mut lg1 = tables.log2p1(lk1);
-                if vmaxvq_u32(vorrq_u32(lk0.big, lk1.big)) != 0 {
-                    lg0 = vbslq_f32(lk0.big, neon_log2p1_f32(absq0), lg0);
-                    lg1 = vbslq_f32(lk1.big, neon_log2p1_f32(absq1), lg1);
-                }
-                // Lane-local sums in the one-vector order, reduced once.
-                nonzero_acc = vaddq_u32(nonzero_acc, vshrq_n_u32::<31>(rate0));
-                nonzero_acc = vaddq_u32(nonzero_acc, vshrq_n_u32::<31>(rate1));
-                magnitude_bits = vaddq_f32(magnitude_bits, vbslq_f32(rate0, lg0, zero));
-                magnitude_bits = vaddq_f32(magnitude_bits, vbslq_f32(rate1, lg1, zero));
-                let sv = unsafe { scan_pos.as_ptr().add(y * width + x) };
-                let sv0 = unsafe { vld1q_u32(sv) };
-                let sv1 = unsafe { vld1q_u32(sv.add(4)) };
-                scan_acc = vmaxq_u32(scan_acc, vandq_u32(sv0, rate0));
-                scan_acc = vmaxq_u32(scan_acc, vandq_u32(sv1, rate1));
-                let dq0 = if BIASED {
-                    super::ac_strategy::neon_dequantized_level_f32(q0, bias)
-                } else {
-                    q0
-                };
-                let dq1 = if BIASED {
-                    super::ac_strategy::neon_dequantized_level_f32(q1, bias)
-                } else {
-                    q1
-                };
-                (vsubq_f32(scaled0, dq0), vsubq_f32(scaled1, dq1))
-            } else if BIASED {
-                // The biased level of every lane is +0 here: scaled - 0 = scaled.
-                (scaled0, scaled1)
-            } else {
-                // A level may be -0 here, which scaled - q folds to +0.
-                (vsubq_f32(scaled0, q0), vsubq_f32(scaled1, q1))
+                (
+                    if BIASED {
+                        tables.dequantized(lk0, q0)
+                    } else {
+                        q0
+                    },
+                    if BIASED {
+                        tables.dequantized(lk1, q1)
+                    } else {
+                        q1
+                    },
+                    tables.log2p1(lk0),
+                    tables.log2p1(lk1),
+                )
             };
-            // Back to the coefficient domain by the forward matrix (no division).
-            let error0 = vmulq_f32(e0, vmulq_f32(m0, inv_scale));
-            let error1 = vmulq_f32(e1, vmulq_f32(m1, inv_scale));
-            unsafe { vst1q_f32(error8.as_mut_ptr(), vbslq_f32(active0, error0, zero)) };
-            unsafe { vst1q_f32(error8.as_mut_ptr().add(4), vbslq_f32(active1, error1, zero)) };
-        }
+            // Lane-local sums in the one-vector order, reduced once.
+            nonzero_acc = vsubq_u32(nonzero_acc, rate0);
+            nonzero_acc = vsubq_u32(nonzero_acc, rate1);
+            magnitude_bits = vaddq_f32(magnitude_bits, lg0);
+            magnitude_bits = vaddq_f32(magnitude_bits, lg1);
+            // SAFETY: each chunk spans eight elements, and the length
+            // check above covers the same range in scan_pos.
+            let sv = unsafe { scan_pos.as_ptr().add(offset) };
+            let sv0 = unsafe { vld1q_u32(sv) };
+            let sv1 = unsafe { vld1q_u32(sv.add(4)) };
+            scan_acc = vmaxq_u32(scan_acc, vandq_u32(sv0, rate0));
+            scan_acc = vmaxq_u32(scan_acc, vandq_u32(sv1, rate1));
+            (vsubq_f32(scaled0, dq0), vsubq_f32(scaled1, dq1))
+        } else {
+            (scaled0, scaled1)
+        };
+        // Back to the coefficient domain by the forward matrix (no division).
+        let error0 = vmulq_f32(e0, vmulq_f32(m0, inv_scale));
+        let error1 = vmulq_f32(e1, vmulq_f32(m1, inv_scale));
+        unsafe { vst1q_f32(error8.as_mut_ptr(), vbslq_f32(active0, error0, zero)) };
+        unsafe { vst1q_f32(error8.as_mut_ptr().add(4), vbslq_f32(active1, error1, zero)) };
     }
     let nonzero = vaddvq_u32(nonzero_acc) as usize;
     let header = vgetq_lane_f32::<0>(neon_log2p1_f32(vsetq_lane_f32::<0>(
@@ -603,89 +624,133 @@ pub(crate) fn ssim_deficit_neon<const FROM_ERROR: bool>(
     width: usize,
     height: usize,
 ) -> f32 {
+    if width.is_multiple_of(16) {
+        return ssim_windows::<FROM_ERROR, 2>(orig, stride, recon, width, height);
+    }
+    ssim_windows::<FROM_ERROR, 1>(orig, stride, recon, width, height)
+}
+
+// Interleave two independent windows to overlap the mean and variance
+// dependency chains. Keep each window's lane sums and the final raster
+// reduction in the same order. Odd window counts use the single path.
+#[target_feature(enable = "neon")]
+fn ssim_windows<const FROM_ERROR: bool, const N: usize>(
+    orig: &[f32],
+    stride: usize,
+    recon: &[f32],
+    width: usize,
+    height: usize,
+) -> f32 {
     validate_ssim_inputs(orig, stride, recon, width, height);
+    assert!(width.is_multiple_of(8 * N));
     const C1: f32 = 1e-4;
     const C2: f32 = 9e-4;
     const INV_64: f32 = 1.0 / 64.0;
     let mut deficit = 0.0f32;
     for wy in 0..height / 8 {
-        for wx in 0..width / 8 {
-            let (x0, y0) = (wx * 8, wy * 8);
-            let base_index = y0 * width + x0;
-            let base_o = orig[y0 * stride + x0];
-            let base_r = if FROM_ERROR {
-                base_o - recon[base_index]
-            } else {
-                recon[base_index]
-            };
-            let base_ov = vdupq_n_f32(base_o);
-            let base_rv = vdupq_n_f32(base_r);
-            let (mut sum_o, mut sum_r) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-            for (orig_row, recon_row) in orig
-                .chunks(stride)
-                .zip(recon.chunks_exact(width))
-                .skip(y0)
-                .take(8)
-            {
-                let orig8 = &orig_row.as_chunks::<8>().0[wx];
-                let recon8 = &recon_row.as_chunks::<8>().0[wx];
-                for (orig4, recon4) in orig8
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(recon8.as_chunks::<4>().0)
-                {
-                    let original = unsafe { vld1q_f32(orig4.as_ptr()) };
-                    let other = unsafe { vld1q_f32(recon4.as_ptr()) };
-                    let decoded = if FROM_ERROR {
-                        vsubq_f32(original, other)
-                    } else {
-                        other
-                    };
-                    sum_o = vaddq_f32(sum_o, vsubq_f32(original, base_ov));
-                    sum_r = vaddq_f32(sum_r, vsubq_f32(decoded, base_rv));
+        for wx in 0..width / (8 * N) {
+            let (x0, y0) = (wx * (N * 8), wy * 8);
+
+            let mut base_o = [0.; N];
+            let mut base_r = [0.; N];
+            let zero = [vdupq_n_f32(0.); N];
+            let mut base_ov = zero;
+            let mut base_rv = zero;
+            for w in 0..N {
+                let x0 = x0 + w * 8;
+                let base_index = y0 * width + x0;
+                base_o[w] = orig[y0 * stride + x0];
+                base_r[w] = if FROM_ERROR {
+                    base_o[w] - recon[base_index]
+                } else {
+                    recon[base_index]
+                };
+                base_ov[w] = vdupq_n_f32(base_o[w]);
+                base_rv[w] = vdupq_n_f32(base_r[w]);
+            }
+            let mut sum_o = zero;
+            let mut sum_r = zero;
+            for row in 0..8 {
+                for w in 0..N {
+                    let x0 = x0 + w * 8;
+                    let y = y0 + row;
+                    let i = y * stride + x0;
+                    let j = y * width + x0;
+                    // SAFETY: validate_ssim_inputs covers all eight samples on
+                    // every row in this window, including the last source row.
+                    let orig8 = unsafe { &*orig.as_ptr().add(i).cast::<[f32; 8]>() };
+                    let recon8 = unsafe { &*recon.as_ptr().add(j).cast::<[f32; 8]>() };
+                    for (orig4, recon4) in orig8
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(recon8.as_chunks::<4>().0)
+                    {
+                        let original = unsafe { vld1q_f32(orig4.as_ptr()) };
+                        let other = unsafe { vld1q_f32(recon4.as_ptr()) };
+                        let decoded = if FROM_ERROR {
+                            vsubq_f32(original, other)
+                        } else {
+                            other
+                        };
+                        sum_o[w] = vaddq_f32(sum_o[w], vsubq_f32(original, base_ov[w]));
+                        sum_r[w] = vaddq_f32(sum_r[w], vsubq_f32(decoded, base_rv[w]));
+                    }
                 }
             }
-            let mean_o = f32::mul_add(vaddvq_f32(sum_o), INV_64, base_o);
-            let mean_r = f32::mul_add(vaddvq_f32(sum_r), INV_64, base_r);
-            let mean_ov = vdupq_n_f32(mean_o);
-            let mean_rv = vdupq_n_f32(mean_r);
-            let (mut var_o, mut var_r, mut cov) =
-                (vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-            for (orig_row, recon_row) in orig
-                .chunks(stride)
-                .zip(recon.chunks_exact(width))
-                .skip(y0)
-                .take(8)
-            {
-                let orig8 = &orig_row.as_chunks::<8>().0[wx];
-                let recon8 = &recon_row.as_chunks::<8>().0[wx];
-                for (orig4, recon4) in orig8
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(recon8.as_chunks::<4>().0)
-                {
-                    let original = unsafe { vld1q_f32(orig4.as_ptr()) };
-                    let other = unsafe { vld1q_f32(recon4.as_ptr()) };
-                    let decoded = if FROM_ERROR {
-                        vsubq_f32(original, other)
-                    } else {
-                        other
-                    };
-                    let o = vsubq_f32(original, mean_ov);
-                    let r = vsubq_f32(decoded, mean_rv);
-                    var_o = vfmaq_f32(var_o, o, o);
-                    var_r = vfmaq_f32(var_r, r, r);
-                    cov = vfmaq_f32(cov, o, r);
+            let mut mean_o = [0.; N];
+            let mut mean_r = [0.; N];
+            let mut mean_ov = zero;
+            let mut mean_rv = zero;
+            for w in 0..N {
+                mean_o[w] = f32::mul_add(vaddvq_f32(sum_o[w]), INV_64, base_o[w]);
+                mean_r[w] = f32::mul_add(vaddvq_f32(sum_r[w]), INV_64, base_r[w]);
+                mean_ov[w] = vdupq_n_f32(mean_o[w]);
+                mean_rv[w] = vdupq_n_f32(mean_r[w]);
+            }
+            let mut var_o = zero;
+            let mut var_r = zero;
+            let mut cov = zero;
+            for row in 0..8 {
+                for w in 0..N {
+                    let x0 = x0 + w * 8;
+                    let y = y0 + row;
+                    let i = y * stride + x0;
+                    let j = y * width + x0;
+                    // SAFETY: validate_ssim_inputs covers all eight samples on
+                    // every row in this window, including the last source row.
+                    let orig8 = unsafe { &*orig.as_ptr().add(i).cast::<[f32; 8]>() };
+                    let recon8 = unsafe { &*recon.as_ptr().add(j).cast::<[f32; 8]>() };
+                    for (orig4, recon4) in orig8
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(recon8.as_chunks::<4>().0)
+                    {
+                        let original = unsafe { vld1q_f32(orig4.as_ptr()) };
+                        let other = unsafe { vld1q_f32(recon4.as_ptr()) };
+                        let decoded = if FROM_ERROR {
+                            vsubq_f32(original, other)
+                        } else {
+                            other
+                        };
+                        let o = vsubq_f32(original, mean_ov[w]);
+                        let r = vsubq_f32(decoded, mean_rv[w]);
+                        var_o[w] = vfmaq_f32(var_o[w], o, o);
+                        var_r[w] = vfmaq_f32(var_r[w], r, r);
+                        cov[w] = vfmaq_f32(cov[w], o, r);
+                    }
                 }
             }
-            let vo = vaddvq_f32(var_o) * INV_64;
-            let vr = vaddvq_f32(var_r) * INV_64;
-            let covariance = vaddvq_f32(cov) * INV_64;
-            let luminance = (2.0 * mean_o * mean_r + C1) / (mean_o * mean_o + mean_r * mean_r + C1);
-            let structure = (2.0 * covariance + C2) / (vo + vr + C2);
-            deficit += (1.0 - luminance * structure) * 64.0;
+            for w in 0..N {
+                let vo = vaddvq_f32(var_o[w]) * INV_64;
+                let vr = vaddvq_f32(var_r[w]) * INV_64;
+                let covariance = vaddvq_f32(cov[w]) * INV_64;
+                let luminance = (2.0 * mean_o[w] * mean_r[w] + C1)
+                    / (mean_o[w] * mean_o[w] + mean_r[w] * mean_r[w] + C1);
+                let structure = (2.0 * covariance + C2) / (vo + vr + C2);
+                deficit += (1.0 - luminance * structure) * 64.0;
+            }
         }
     }
     deficit
@@ -706,6 +771,95 @@ mod tests {
         ReconDistInput, ReconErrorKernels, ReconQuantization, ReconScoring, ReconSource,
         ReconTransform, rate_log2_lut, recon_dist_and_rate_scalar, ssim_deficit_scalar,
     };
+
+    #[test]
+    fn fixed_rate_geometry_preserves_levels_and_rate() {
+        use super::recon_quantize_neon;
+        use crate::inflated_cost::{ReconQuantizeFn, recon_quantize_scalar};
+        let kernels: [(usize, usize, ReconQuantizeFn); 4] = [
+            (1, 1, recon_quantize_neon::<true, true, 1, 1>),
+            (2, 1, recon_quantize_neon::<true, true, 2, 1>),
+            (2, 2, recon_quantize_neon::<true, true, 2, 2>),
+            (4, 4, recon_quantize_neon::<true, true, 4, 4>),
+        ];
+        let samples = [
+            0.0, -0.0, 0.49999997, 0.5, -0.5, 0.625, 1.5, -2.5, 15.49, -15.5, 16.0, 509.5,
+        ];
+        for (cx, cy, specialized) in kernels {
+            let (w, h) = (cx * 8, cy * 8);
+            let scan = crate::coeff_order::scan_pos_lut(w, h);
+            let ones = vec![1.0; w * h];
+            for shift in 0..samples.len() {
+                let coeff: Vec<_> = (0..w * h)
+                    .map(|i| {
+                        if i / 8 % 3 == 1 {
+                            -0.0
+                        } else {
+                            samples[(i + shift) % samples.len()]
+                        }
+                    })
+                    .collect();
+                let score = |kernel: ReconQuantizeFn| {
+                    let mut errors = vec![f32::NAN; w * h];
+                    // SAFETY: NEON is available and all arrays span the selected geometry.
+                    let rate = unsafe {
+                        kernel(
+                            &coeff,
+                            &ones,
+                            &ones,
+                            1.0,
+                            crate::group::DequantBias::DEFAULT[shift % 3],
+                            &[0.0, 0.49, 0.5, 0.625],
+                            w,
+                            h,
+                            w / 2,
+                            cx,
+                            cy,
+                            &mut errors,
+                            rate_log2_lut(),
+                            scan,
+                            &mut [],
+                        )
+                    };
+                    (
+                        rate.to_bits(),
+                        errors.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                    )
+                };
+                let actual = score(specialized);
+                assert_eq!(actual, score(recon_quantize_neon::<true, true, 0, 0>));
+                assert_eq!(actual.1, score(recon_quantize_scalar::<true, false>).1);
+                assert_eq!(
+                    score(recon_quantize_neon::<false, true, 0, 0>).1,
+                    score(recon_quantize_scalar::<false, false>).1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paired_windows_match_single_window_sums() {
+        let width = 32;
+        let stride = 37;
+        let height = 16;
+        let orig: Vec<_> = (0..stride * height)
+            .map(|v| ((v * 103) % 197) as f32 / 177.)
+            .collect();
+        let other: Vec<_> = (0..width * height)
+            .map(|v| ((v * 47) % 233) as f32 / 333.)
+            .collect();
+        // SAFETY: NEON is available on AArch64.
+        unsafe {
+            assert_eq!(
+                super::ssim_windows::<true, 1>(&orig, stride, &other, width, height).to_bits(),
+                ssim_deficit_neon::<true>(&orig, stride, &other, width, height).to_bits(),
+            );
+            assert_eq!(
+                super::ssim_windows::<false, 1>(&orig, stride, &other, width, height).to_bits(),
+                ssim_deficit_neon::<false>(&orig, stride, &other, width, height).to_bits(),
+            );
+        }
+    }
 
     #[test]
     fn strided_ssim_matches_reconstruction() {

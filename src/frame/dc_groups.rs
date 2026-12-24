@@ -63,8 +63,35 @@ pub(super) fn assemble_source_dc(
     image
 }
 
-/// Set up one DC group (quant field, AC strategy, CfL, sub-8 gate); its AC
-/// groups are encoded separately. Returns the data and its group-grid dims.
+/// The field covers only blocks that intersect the image, including
+/// partial edge blocks. Chroma protection still applies to a flat field.
+fn fill_group_quant_field(
+    ctx: &EncodingContext,
+    scratch: &mut CoderScratch,
+    opsin: &Image3F,
+    distp: &DistanceParams,
+    x0: usize,
+    y0: usize,
+    field: &mut crate::image::ImageB,
+) {
+    if let Some(code) = distp.flat_quant_code() {
+        field.as_mut_slice().fill(code);
+    } else {
+        (ctx.fill_quant_field)(
+            &mut scratch.aq_map,
+            ctx.aq_source.get().unwrap_or(opsin),
+            field,
+            x0,
+            y0,
+            distp.distance,
+            1.0 / distp.scale,
+        );
+    }
+    if ctx.speed.effort().chroma_policy && (ctx.x_heavy() || ctx.b_heavy()) {
+        crate::adaptive_quant::apply_chroma_hf_protection(opsin, field, x0, y0, distp.distance);
+    }
+}
+
 /// DC group with the real AQ field and CfL map on a DCT8-only layout: the
 /// quantizer edge-spline selection judges proposals on before the one full
 /// layout search runs on the changed source.
@@ -88,24 +115,15 @@ pub(super) fn provisional_dc_group(
         .min(dim.ysize.saturating_sub(y0))
         .div_ceil(K_BLOCK_DIM);
     let mut dc_data = DcGroupData::new(xblocks, yblocks)?;
-    (ctx.fill_quant_field)(
-        &mut scratch.aq_map,
-        ctx.aq_source.get().unwrap_or(opsin),
-        &mut dc_data.raw_quant_field,
+    fill_group_quant_field(
+        ctx,
+        scratch,
+        opsin,
+        distp,
         x0,
         y0,
-        distp.distance,
-        1.0 / distp.scale,
+        &mut dc_data.raw_quant_field,
     );
-    if ctx.speed.effort().chroma_policy && (ctx.x_heavy() || ctx.b_heavy()) {
-        crate::adaptive_quant::apply_chroma_hf_protection(
-            opsin,
-            &mut dc_data.raw_quant_field,
-            x0,
-            y0,
-            distp.distance,
-        );
-    }
     crate::color_correlation::fill_cmap(
         ctx,
         scratch,
@@ -124,6 +142,8 @@ pub(super) fn provisional_dc_group(
     Ok(dc_data)
 }
 
+/// Set up one DC group (quant field, AC strategy, CfL, sub-8 gate); its AC
+/// groups are encoded separately. Returns the data and its group-grid dims.
 pub(super) fn setup_dc_group(
     ctx: &EncodingContext,
     scratch: &mut CoderScratch,
@@ -146,43 +166,48 @@ pub(super) fn setup_dc_group(
 
     let mut dc_data = DcGroupData::new(dc_group_xsize_blocks, dc_group_ysize_blocks)?;
 
-    (ctx.fill_quant_field)(
-        &mut scratch.aq_map,
-        ctx.aq_source.get().unwrap_or(opsin),
-        &mut dc_data.raw_quant_field,
-        dc_group_x0,
-        dc_group_y0,
-        distp.distance,
-        1.0 / distp.scale,
-    );
-
-    if ctx.speed.effort().chroma_policy && (ctx.x_heavy() || ctx.b_heavy()) {
-        crate::adaptive_quant::apply_chroma_hf_protection(
-            opsin,
-            &mut dc_data.raw_quant_field,
-            dc_group_x0,
-            dc_group_y0,
-            distp.distance,
-        );
-    }
-
-    // Compute the per-tile CfL slopes before strategy selection so candidate
-    // costs use the same Y-to-X/Y-to-B subtraction as final coefficient coding.
-    crate::color_correlation::fill_cmap(
+    fill_group_quant_field(
         ctx,
         scratch,
         opsin,
-        dc_group_x0 / K_BLOCK_DIM,
-        dc_group_y0 / K_BLOCK_DIM,
-        dc_group_xsize_blocks,
-        dc_group_ysize_blocks,
+        distp,
+        dc_group_x0,
+        dc_group_y0,
+        &mut dc_data.raw_quant_field,
+    );
+
+    let dct8_scores = crate::ac_strategy::fit_and_score_dct8(
+        ctx,
+        scratch,
+        opsin,
+        dc_group_x0,
+        dc_group_y0,
         &dc_data.raw_quant_field,
         distp.scale,
         &mut dc_data.ytox_map,
         &mut dc_data.ytob_map,
         distp.distance,
         distp.x_qm_scale,
+        num_threads,
     );
+    if dct8_scores.is_empty() && !crate::color_correlation::defer_cmap(ctx) {
+        // A layout search needs the same slopes as final coefficient coding.
+        crate::color_correlation::fill_cmap(
+            ctx,
+            scratch,
+            opsin,
+            dc_group_x0 / K_BLOCK_DIM,
+            dc_group_y0 / K_BLOCK_DIM,
+            dc_group_xsize_blocks,
+            dc_group_ysize_blocks,
+            &dc_data.raw_quant_field,
+            distp.scale,
+            &mut dc_data.ytox_map,
+            &mut dc_data.ytob_map,
+            distp.distance,
+            distp.x_qm_scale,
+        );
+    }
     let mut fine_rollbacks = Vec::new();
     let mut fine_fallbacks = Vec::new();
     dc_data.block_quant_field = Some(dc_data.raw_quant_field.clone());
@@ -203,7 +228,9 @@ pub(super) fn setup_dc_group(
         &mut fine_fallbacks,
         &mut dc_data.dp_regions,
         num_threads,
+        &dct8_scores,
     );
+    drop(dct8_scores);
     // A fine mosaic that split an otherwise-retained merge must repay its own
     // exact metadata delta. Keep this separate from the legacy sub-8 gate so
     // unrelated fine-block gains cannot subsidize a weak mosaic decision.
@@ -323,6 +350,50 @@ pub(super) fn merge_quant_dc(dc: &mut DcGroupData, gx: usize, gy: usize, local: 
         for ly in 0..ghb {
             let src = local.plane_row(c, ly);
             dc.quant_dc.plane_row_mut(c, oy + ly)[ox..ox + gwb].copy_from_slice(&src[..gwb]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_group_quant_matches_full_field_with_chroma_protection() {
+        let ctx = EncodingContext::new(
+            crate::Speed::Medium,
+            crate::Arbiter::Ssimulacra2,
+            crate::xyb::XybMatrix::SPEC,
+            1.75,
+            1,
+        );
+        ctx.set_x_heavy(true);
+        let mut opsin = Image3F::new(141, 75);
+        for y in 0..opsin.ysize() {
+            opsin.plane_row_mut(1, y).fill(0.5);
+            for (x, v) in opsin.plane_row_mut(0, y).iter_mut().enumerate() {
+                *v = if (x + y) % 2 == 0 { 0.15 } else { -0.15 };
+            }
+        }
+        let mut scratch = CoderScratch::default();
+        let mut full = crate::adaptive_quant::AqMapScratch::default();
+        let mut got = crate::image::ImageB::new(17, 9);
+        let mut want = crate::image::ImageB::new(17, 9);
+        // Interior vectors and a partial final row and column.
+        for d in [1.75, 1.75f32.next_up(), 2.0, 4.0, 1.75f32.next_down(), 1.0] {
+            let params = super::super::quantization::compute_distance_params(d);
+            assert_eq!(params.flat_quant_code().is_some(), d >= 1.75);
+            fill_group_quant_field(&ctx, &mut scratch, &opsin, &params, 8, 8, &mut got);
+            (ctx.fill_quant_field)(&mut full, &opsin, &mut want, 8, 8, d, 1.0 / params.scale);
+            if let Some(code) = params.flat_quant_code() {
+                assert!(scratch.aq_map.secondary.is_empty());
+                assert!(want.as_slice().iter().all(|&q| q == code));
+            }
+            crate::adaptive_quant::apply_chroma_hf_protection(&opsin, &mut want, 8, 8, d);
+            if d == 1.75 {
+                assert!(want.row(0)[0] > params.flat_quant_code().unwrap());
+            }
+            assert_eq!(got.as_slice(), want.as_slice(), "distance {d}");
         }
     }
 }

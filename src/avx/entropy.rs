@@ -29,8 +29,6 @@
 
 use std::arch::x86_64::*;
 
-use crate::entropy::ALPHABET_SIZE;
-
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 fn dirty_log2f_x8<const EXACT_DIV: bool>(d: __m256) -> __m256 {
@@ -126,8 +124,9 @@ pub(crate) fn entropy_of_hist_avx2(hist: &[u64], total: u64) -> f32 {
 /// # Safety
 /// The caller must ensure AVX2 and FMA are available.
 #[target_feature(enable = "avx2,fma")]
-pub(crate) fn counts_bit_cost_avx2(counts: &[u32; ALPHABET_SIZE], total_count: u32) -> f32 {
+pub(crate) fn counts_bit_cost_avx2(counts: &[u32], total_count: u32) -> f32 {
     debug_assert_ne!(total_count, 0);
+    debug_assert!(counts.len().is_multiple_of(8));
     let log_total = _mm256_set1_ps(crate::adaptive_quant::dirty_log2f(total_count as f32));
     let one = _mm256_set1_ps(1.0);
     // The log reduction consumes most of the 16-register YMM file. Keeping a

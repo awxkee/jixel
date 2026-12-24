@@ -90,24 +90,36 @@ fn tiles(
 ) -> (Vec<Tile>, usize, usize) {
     let (tw, th) = (width.div_ceil(TILE), height.div_ceil(TILE));
     let mut kinds = vec![Tile::Page; tw * th];
-    // Only the threshold matters. Keep a half-full table at most and
-    // stop at the 64th distinct RGB value, regardless of fill coverage.
-    const SLOTS: usize = 2 * RICH_COLORS;
-    const { assert!(SLOTS.is_power_of_two()) };
+    // Only the first 64 distinct colors matter. Use the spare high
+    // byte of each RGB key to identify the current tile, so the larger
+    // table only needs to be cleared when the byte wraps.
+    const SLOTS: usize = 1024;
+    const { assert!(SLOTS.is_power_of_two() && SLOTS >= RICH_COLORS) };
+    let mut keys = [0u32; SLOTS];
+    let mut tag = 0u32;
     for (ty, row) in kinds.chunks_exact_mut(tw).enumerate() {
         let rows = ty * TILE..((ty + 1) * TILE).min(height);
         'tiles: for (tx, tile) in row.iter_mut().enumerate() {
             let columns = tx * TILE..((tx + 1) * TILE).min(width);
-            // RGB keys occupy 24 bits, so the sentinel cannot collide.
-            let mut keys = [u32::MAX; SLOTS];
+            tag = tag.wrapping_add(1 << 24);
+            if tag == 0 {
+                keys.fill(0);
+                tag = 1 << 24;
+            }
             let mut distinct = 0;
             for y in rows.clone() {
-                for &pixel in &pixels[y * width..][columns.clone()] {
-                    let color = key(pixel);
+                let row = &pixels[y * width..][columns.clone()];
+                // A repeated row adds no colors. Count fill coverage
+                // separately below, including every repeated pixel.
+                if y > rows.start && row == &pixels[(y - 1) * width..][columns.clone()] {
+                    continue;
+                }
+                for &pixel in row {
+                    let color = key(pixel) | tag;
                     let mut slot =
                         (color.wrapping_mul(0x9e37_79b9) >> (32 - SLOTS.ilog2())) as usize;
                     while keys[slot] != color {
-                        if keys[slot] == u32::MAX {
+                        if keys[slot] >> 24 != tag >> 24 {
                             keys[slot] = color;
                             distinct += 1;
                             if distinct == RICH_COLORS {
@@ -438,13 +450,25 @@ mod tests {
     }
 
     #[test]
+    fn tile_tags_restart_before_reusing_the_first_tag() {
+        // The 256th tile reuses the first tag. Stale entries would
+        // leave the repeated pattern below the rich-color threshold.
+        let width = TILE * 256;
+        let pixels: Vec<_> = (0..width * TILE)
+            .map(|i| noise((i % TILE + i / width * TILE) % RICH_COLORS))
+            .collect();
+        let (kinds, _, _) = tiles(&pixels, None, width, TILE);
+        assert!(kinds.iter().all(|&k| k == Tile::Rich));
+    }
+
+    #[test]
     fn tile_threshold_matches_sorted_colors() {
         // The first tile contains 63 or 64 distinct colors, the second
         // is clipped. Force collisions, including wraparound, and cover
         // the fill threshold exactly and one pixel below it.
         let mut colors = vec![[255; 3]];
         for v in 0..0xff_ffffu32 {
-            if v.wrapping_mul(0x9e37_79b9) >> 25 == 127 {
+            if (v | (1 << 24)).wrapping_mul(0x9e37_79b9) >> 22 == 1023 {
                 colors.push([(v >> 16) as u8, (v >> 8) as u8, v as u8]);
                 if colors.len() == RICH_COLORS {
                     break;

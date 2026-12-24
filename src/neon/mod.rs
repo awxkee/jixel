@@ -71,12 +71,12 @@ pub(crate) use dc_ops::{
 pub(crate) use dct::{
     dc_from_dct8x32_neon, dc_from_dct16x32_neon, dc_from_dct32x16_neon, dc_from_dct32x32_neon,
     dc_from_dct32x64_neon, dc_from_dct64x32_neon, dc_from_dct64x64_neon, dct2x2_8x8_neon,
-    dct4x4_neon, dct4x8_neon, dct8x4_neon, dct8x8_neon, dct8x16_neon, dct8x32_neon, dct16x8_neon,
-    dct16x16_neon, dct16x32_neon, dct32x8_neon, dct32x16_neon, dct32x32_neon, dct32x64_neon,
-    dct64x32_neon, dct64x64_neon, identity8x8_neon, inv_dct2x2_8x8_neon, inv_dct8x8_neon,
-    inv_dct8x16_neon, inv_dct8x32_neon, inv_dct16x8_neon, inv_dct16x16_neon, inv_dct16x32_neon,
-    inv_dct32x8_neon, inv_dct32x16_neon, inv_dct32x32_neon, inv_dct32x64_neon, inv_dct64x32_neon,
-    inv_dct64x64_neon, inv_identity8x8_neon,
+    dct4x4_neon, dct4x8_neon, dct8x4_neon, dct8x8_neon, dct8x16_neon, dct8x32_neon, dct16_row_neon,
+    dct16x8_neon, dct16x16_neon, dct16x32_neon, dct32x8_neon, dct32x16_neon, dct32x32_neon,
+    dct32x64_neon, dct64x32_neon, dct64x64_neon, identity8x8_neon, inv_dct2x2_8x8_neon,
+    inv_dct8x8_neon, inv_dct8x16_neon, inv_dct8x32_neon, inv_dct16x8_neon, inv_dct16x16_neon,
+    inv_dct16x32_neon, inv_dct32x8_neon, inv_dct32x16_neon, inv_dct32x32_neon, inv_dct32x64_neon,
+    inv_dct64x32_neon, inv_dct64x64_neon, inv_identity8x8_neon,
 };
 #[cfg(feature = "extraslow")]
 pub(crate) use dct::{
@@ -105,13 +105,13 @@ pub(crate) use modular::{
 pub(crate) use noise::{noise_laplacian_stats_neon, noise_shrink_neon, noise_texture_score_neon};
 pub(crate) use quant::{
     dequantize_y_neon, quantize_block_ac_neon, quantize_dc_cfl_i32_neon, quantize_dc_cfl_neon,
-    quantize_dc_i32_neon, quantize_dc_neon,
+    quantize_dc_i32_neon, quantize_dc_neon, quantize_dct8_neon,
 };
 pub(crate) use quantize_xyb::{
     quantize_xyb_channels_neon, quantize_xyb_tile_colors_neon, round_lattice_pow2_neon,
 };
 pub(crate) use xyb::xyb_lattice_neon;
-pub(crate) use xyb::{to_linear_rows_neon, to_xyb_neon_band};
+pub(crate) use xyb::{rgb8_to_xyb_neon, to_linear_rows_neon, to_xyb_neon_band};
 pub(crate) use yellow_opsin::sampled_b_gradient_ratio_neon;
 pub(crate) use ytob::{accumulate_ytob_weights_neon, fill_ytob_residuals_neon, fill_ytob_row_neon};
 

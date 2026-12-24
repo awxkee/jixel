@@ -90,6 +90,7 @@ pub(crate) struct CvJudge {
     dc: Arc<Image3F>,
     lambda_bits: f32,
     cp: CvvdpCheckpoint,
+    cp_valid: bool,
     base: f32,
 }
 
@@ -101,6 +102,7 @@ impl CvJudge {
             dc,
             lambda_bits,
             cp: CvvdpCheckpoint::default(),
+            cp_valid: false,
             base,
         }
     }
@@ -121,6 +123,7 @@ pub(crate) struct CoefPolisher {
     epoch: usize,
     base_d: f32,
     cp: Ssimulacra2Checkpoint,
+    cp_valid: bool,
     delta_coef: Vec<f32>,
     delta_pix: Vec<f32>,
     /// Forward luma updates and inactive planes add a canonical +0. Preserve
@@ -597,6 +600,7 @@ impl CoefPolisher {
             epoch: POLISH_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
             base_d,
             cp: Ssimulacra2Checkpoint::default(),
+            cp_valid: false,
             delta_coef: Vec::new(),
             delta_pix: Vec::new(),
             may_have_negative_zero: [false; 3],
@@ -723,6 +727,15 @@ impl CoefPolisher {
         })
     }
 
+    /// Trials overwrite the same rectangle and roll back to the same accepted
+    /// state. Each judge only needs to save it once per block or commit.
+    fn invalidate_checkpoints(&mut self) {
+        self.cp_valid = false;
+        if let Some(cv) = &mut self.cv {
+            cv.cp_valid = false;
+        }
+    }
+
     /// SSIMULACRA2 objective change of `m` alone. With `keep`, an improving
     /// update stays in the state until `commit` or `discard_ss2`.
     fn judge_ss2(
@@ -735,12 +748,15 @@ impl CoefPolisher {
     ) -> f32 {
         self.plane_deltas(ctx, b, m);
         self.apply_plane_deltas(b, 1.0);
-        let (base_d, lambda) = (self.base_d, self.lambda_bits);
-        let CoefPolisher {
-            recon, state, cp, ..
-        } = self;
-        state.update_region_checkpointed(recon, (rect.x0, rect.y0), rect, cp);
-        let j = state.deficit() - base_d + lambda * m.dbits;
+        let origin = (rect.x0, rect.y0);
+        if self.cp_valid {
+            self.state.update_region(&self.recon, origin, rect);
+        } else {
+            self.state
+                .update_region_checkpointed(&self.recon, origin, rect, &mut self.cp);
+            self.cp_valid = true;
+        }
+        let j = self.state.deficit() - self.base_d + self.lambda_bits * m.dbits;
         if keep && j < SS2_ACCEPT {
             let pixels = self.snapshot();
             self.kept_ss2 = Some(pixels);
@@ -773,13 +789,14 @@ impl CoefPolisher {
         self.apply_plane_deltas(b, 1.0);
         let CoefPolisher { recon, cv, .. } = self;
         let cv = cv.as_mut().expect("judge");
-        let d = cv.judge.update_region_checkpointed(
-            recon,
-            (rect.x0, rect.y0),
-            &cv.dc,
-            rect,
-            &mut cv.cp,
-        );
+        let origin = (rect.x0, rect.y0);
+        let d = if cv.cp_valid {
+            cv.judge.update_region(recon, origin, &cv.dc, rect)
+        } else {
+            cv.cp_valid = true;
+            cv.judge
+                .update_region_checkpointed(recon, origin, &cv.dc, rect, &mut cv.cp)
+        };
         let j = d - cv.base + cv.lambda_bits * m.dbits;
         // Every caller commits a move this judge does not refuse.
         if j >= 0.0 {
@@ -838,6 +855,7 @@ impl CoefPolisher {
             };
         }
         self.spare.extend(kept.map(|(_, pixels)| pixels));
+        self.invalidate_checkpoints();
     }
 
     /// A layout visits each transform once. Its pixels start at the shared
@@ -846,6 +864,7 @@ impl CoefPolisher {
         let (plane, lx0, ly0) = capture;
         let (width, height) = (rect.x1 - rect.x0, rect.y1 - rect.y0);
         debug_assert!(self.kept_ss2.is_none() && self.kept_cv.is_none());
+        self.invalidate_checkpoints();
         self.recon.resize(width, height);
         self.may_have_negative_zero = [true; 3];
         let mut changed = false;
@@ -1199,6 +1218,91 @@ mod tests {
         }
     }
 
+    fn delta_block(orders: &crate::coeff_order::CoeffOrders) -> PolishBlock<'_> {
+        PolishBlock {
+            raw_strategy: 0,
+            cx: 1,
+            cy: 1,
+            size: 64,
+            px0: 16,
+            py0: 16,
+            pw: 8,
+            ph: 8,
+            lambda: 1.0,
+            channels: std::array::from_fn(|c| PolishChannel {
+                source: &[0.0; 64],
+                inv_qm: &[1.0; 64],
+                q_scaled: 128.0,
+                bias: DequantBias::DEFAULT[c],
+                weight: 1.0,
+                scan: orders.scan_for(0, c),
+                histo_offset: 0,
+                nzero_ctx: 0,
+            }),
+            cfl: [0.5, 1.0, -0.25],
+        }
+    }
+
+    #[test]
+    fn repeated_trials_match_fresh_checkpoints_across_commits_and_blocks() {
+        let ctx = EncodingContext::default();
+        let mut recon = Image3F::new(65, 49);
+        for y in 0..recon.ysize() {
+            recon.plane_row_mut(1, y).fill(0.4);
+        }
+        let recon = Arc::new(recon);
+        let reference = crate::ssimulacra2::Ssimulacra2Reference::new(&recon).unwrap();
+        let dc = Arc::new(Image3F::new(9, 7));
+        let make = || {
+            let mut cv = CvvdpArbiter::new(&recon).unwrap();
+            cv.reset(&recon, &dc);
+            CoefPolisher::new(
+                recon.clone(),
+                reference.state(&recon),
+                1.0,
+                Some(CvJudge::new(cv, dc.clone(), 1.0)),
+                ctx.add_scaled,
+            )
+        };
+        let (mut reused, mut fresh) = (make(), make());
+        let orders = crate::coeff_order::CoeffOrders::natural();
+        let mut block = delta_block(&orders);
+        for x in [16, 64] {
+            block.px0 = x;
+            let rect = reused.rect(&block);
+            for p in [&mut reused, &mut fresh] {
+                p.start_block(rect, (&recon, rect.x0, rect.y0));
+                assert!(!p.cp_valid && !p.cv.as_ref().unwrap().cp_valid);
+            }
+            for idx in 1..=5 {
+                // Force the middle trial to commit and the others to roll back.
+                let commit = idx == 3;
+                let m = PolishMove {
+                    c: 1,
+                    idx,
+                    to: 1,
+                    dbits: if commit { -1000.0 } else { 1000.0 },
+                    ..PolishMove::default()
+                };
+                fresh.invalidate_checkpoints();
+                let trial = |p: &mut CoefPolisher| {
+                    let ss2 = p.judge_ss2(&ctx, &block, rect, &m, commit);
+                    let cv = p.judge_cv(&ctx, &block, rect, &m).unwrap();
+                    assert!(p.cp_valid && p.cv.as_ref().unwrap().cp_valid);
+                    assert_eq!(cv < 0.0, commit);
+                    if commit {
+                        p.apply_plane_deltas(&block, 1.0);
+                        p.accept_judged(rect);
+                        assert!(!p.cp_valid && !p.cv.as_ref().unwrap().cp_valid);
+                    }
+                    let d = p.cv.as_ref().unwrap().judge.deficit();
+                    [ss2, cv, p.state.deficit(), d].map(f32::to_bits)
+                };
+                assert_eq!(trial(&mut reused), trial(&mut fresh));
+            }
+        }
+    }
+
     #[test]
     fn verification_without_cv_prepares_the_selected_delta_for_acceptance() {
         let ctx = EncodingContext::new(
@@ -1213,31 +1317,8 @@ mod tests {
             recon.plane_row_mut(1, y).fill(0.4);
         }
         let reference = crate::ssimulacra2::Ssimulacra2Reference::new(&recon).unwrap();
-        let source = [0.0; 64];
-        let inv_qm = [1.0; 64];
         let orders = crate::coeff_order::CoeffOrders::natural();
-        let block = PolishBlock {
-            raw_strategy: 0,
-            cx: 1,
-            cy: 1,
-            size: 64,
-            px0: 16,
-            py0: 16,
-            pw: 8,
-            ph: 8,
-            lambda: 1.0,
-            channels: std::array::from_fn(|c| PolishChannel {
-                source: &source,
-                inv_qm: &inv_qm,
-                q_scaled: 128.0,
-                bias: DequantBias::DEFAULT[c],
-                weight: 1.0,
-                scan: orders.scan_for(0, c),
-                histo_offset: 0,
-                nzero_ctx: 0,
-            }),
-            cfl: [0.5, 1.0, -0.25],
-        };
+        let block = delta_block(&orders);
         let recon = Arc::new(recon);
         for c in 0..3 {
             let mut p = CoefPolisher::new(

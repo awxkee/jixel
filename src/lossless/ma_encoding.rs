@@ -34,7 +34,7 @@ use super::frame::keep_smaller_writer;
 use super::groups::group_lz_threads;
 use super::header::{write_frame_header_modular_kind, write_patch_dictionary, write_toc_entry};
 use super::lz77::{
-    ConstantTail, build_lz_pixel_code_tails, estimate_coded_bits, write_lz_section_tail,
+    ConstantTail, build_learned_pixel_code, estimate_coded_bits, write_lz_section_tail,
     write_tree_lz77,
 };
 use super::ma_local::{LOCAL_TREE_MAX_BITS_PER_VALUE, write_local_tree_sections};
@@ -72,7 +72,7 @@ macro_rules! with_raw_streams {
 /// saving over the flat path.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_learned_tree_frame(
-    speed: crate::Speed,
+    settings: super::LosslessSettings,
     source: &MaSource<'_>,
     has_alpha: bool,
     frame_kind: ModularFrameKind<'_>,
@@ -88,6 +88,7 @@ pub(super) fn write_learned_tree_frame(
     tree_search: TreeSearch,
     writer: &mut BitWriter,
 ) -> f64 {
+    let speed = settings.speed;
     let gdim = layout.dim();
     let xsize_groups = xsize.div_ceil(gdim);
     let ysize_groups = ysize.div_ceil(gdim);
@@ -170,7 +171,7 @@ pub(super) fn write_learned_tree_frame(
                         let stream = streams.into_iter().next().expect("one stream");
                         write_learned_single_variant(
                             frame_kind,
-                            speed,
+                            settings,
                             &stream,
                             tail,
                             source,
@@ -188,7 +189,7 @@ pub(super) fn write_learned_tree_frame(
                         let stream = streams.into_iter().next().expect("one stream");
                         write_learned_single_variant(
                             frame_kind,
-                            speed,
+                            settings,
                             &stream,
                             tail,
                             source,
@@ -327,7 +328,7 @@ pub(super) fn write_learned_tree_frame(
                 TreeStreams::Literals(streams) => {
                     write_learned_grouped_variant(
                         frame_kind,
-                        speed,
+                        settings,
                         &streams,
                         &tails,
                         source,
@@ -347,7 +348,7 @@ pub(super) fn write_learned_tree_frame(
                 TreeStreams::Lz(streams) => {
                     write_learned_grouped_variant(
                         frame_kind,
-                        speed,
+                        settings,
                         &streams,
                         &tails,
                         source,
@@ -501,7 +502,7 @@ pub(super) fn tokenize_ma_rect(
 #[allow(clippy::too_many_arguments)]
 fn write_learned_single_variant<T: lz77::LzTokenSource>(
     frame_kind: ModularFrameKind<'_>,
-    speed: crate::Speed,
+    settings: super::LosslessSettings,
     stream: &[T],
     tail: ConstantTail,
     source: &MaSource<'_>,
@@ -516,15 +517,13 @@ fn write_learned_single_variant<T: lz77::LzTokenSource>(
 ) {
     let num_ctx = cand.num_ctx;
     let distance_ctx = num_ctx;
-    let code = build_lz_pixel_code_tails(
-        speed.effort().lz_exhaustive_entropy(),
+    let code = build_learned_pixel_code(
+        settings,
         &[stream],
         &[tail],
         num_ctx as usize,
         min_symbol,
-        true,
-        true,
-        Some(pool),
+        pool,
         &mut scratch.lz_entropy,
         &mut scratch.huffman_pool,
     );
@@ -559,7 +558,7 @@ fn write_learned_single_variant<T: lz77::LzTokenSource>(
 #[allow(clippy::too_many_arguments)]
 fn write_learned_grouped_variant<T: lz77::LzTokenSource>(
     frame_kind: ModularFrameKind<'_>,
-    speed: crate::Speed,
+    settings: super::LosslessSettings,
     streams: &[Vec<T>],
     tails: &[ConstantTail],
     source: &MaSource<'_>,
@@ -579,15 +578,13 @@ fn write_learned_grouped_variant<T: lz77::LzTokenSource>(
     let distance_ctx = num_ctx;
     let num_sections = 1 + num_dc_groups + 1 + num_ac_groups;
     let slices: Vec<&[T]> = streams.iter().map(Vec::as_slice).collect();
-    let code = build_lz_pixel_code_tails(
-        speed.effort().lz_exhaustive_entropy(),
+    let code = build_learned_pixel_code(
+        settings,
         &slices,
         tails,
         num_ctx as usize,
         min_symbol,
-        true,
-        true,
-        Some(pool),
+        pool,
         &mut scratch.lz_entropy,
         &mut scratch.huffman_pool,
     );

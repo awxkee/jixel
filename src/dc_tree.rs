@@ -337,6 +337,18 @@ impl BoxHist {
     }
 }
 
+// Bits per token reserved for comparing two estimates. All nonzero
+// counts and N/n lie in [1, 2^64], hence their logs are at most 64.
+// Even allowing 1e-12 absolute error per log (including u64 conversion
+// and division, well above f_log2's measured 0.5 ulp), weighting by n
+// and summing gives at most 1e-12 * N of log error. Summing 128 positive
+// terms adds about 128 * 2^-53 * 64 * N at worst. The subtraction, up to
+// 29 raw bits per token and gain arithmetic leave ample room below 1e-8
+// * N for both the estimate and the original ratio-log expression.
+// Children partition N, so this same allowance covers the difference
+// between two split gains, even if their errors have opposite signs.
+const SCREEN_EPS: f64 = 1.0e-8;
+
 /// Same guard rails as the per-leaf predictor selection: a leaf only serves
 /// the gradient predictor on a populated, decisive win.
 const MIN_LEAF_POPULATION: u64 = 256;
@@ -360,14 +372,58 @@ struct LearnBox {
 /// Leaf cost under the better predictor, honoring the margin rules.
 fn leaf_cost(stats: &PrefixHistograms, b: &LearnBox) -> (f64, bool, u64) {
     let wp = BoxHist::gather(stats, 0, b);
-    let grad = BoxHist::gather(stats, 1, b);
-    let (wp_cost, grad_cost) = (wp.cost(), grad.cost());
-    let use_grad = wp.total >= MIN_LEAF_POPULATION && grad_cost < wp_cost * PREDICTOR_MARGIN;
+    let wp_cost = wp.cost();
+    if wp.total < MIN_LEAF_POPULATION {
+        return (wp_cost, false, wp.total);
+    }
+    let grad_cost = BoxHist::gather(stats, 1, b).cost();
+    let use_grad = grad_cost < wp_cost * PREDICTOR_MARGIN;
     (
         if use_grad { grad_cost } else { wp_cost },
         use_grad,
         wp.total,
     )
+}
+
+// N log N − sum(n log n) equals Shannon entropy in real arithmetic.
+// Single-channel leaves can read counts straight from the prefix pair.
+fn estimate_arm(stats: &PrefixHistograms, arm: usize, b: &LearnBox, table: &[f64]) -> (f64, u64) {
+    let xlogx = |n: u64| {
+        if n < table.len() as u64 {
+            table[n as usize]
+        } else {
+            n as f64 * f_log2(n as f64)
+        }
+    };
+    if b.ch.len() == 1 {
+        let (hi, lo) = stats.range(arm * NUM_CHANNELS + b.ch.start, &b.bins);
+        let total = hi.total - lo.total;
+        let sum: f64 = hi.counts[..hi.symbols]
+            .iter()
+            .zip(&lo.counts)
+            .map(|(&a, &b)| xlogx(a - b))
+            .sum();
+        return (xlogx(total) - sum + (hi.extra - lo.extra) as f64, total);
+    }
+    let hist = BoxHist::gather(stats, arm, b);
+    let sum: f64 = hist.counts[..hist.symbols].iter().map(|&n| xlogx(n)).sum();
+    (xlogx(hist.total) - sum + hist.extra as f64, hist.total)
+}
+
+fn estimate_leaf(stats: &PrefixHistograms, b: &LearnBox, table: &[f64]) -> f64 {
+    let (cost, total) = estimate_arm(stats, 0, b, table);
+    if total < MIN_LEAF_POPULATION {
+        return cost;
+    }
+    let (grad, _) = estimate_arm(stats, 1, b, table);
+    // On a possible predictor tie either choice may affect the split.
+    if (grad - cost * PREDICTOR_MARGIN).abs() <= total as f64 * SCREEN_EPS {
+        leaf_cost(stats, b).0
+    } else if grad < cost * PREDICTOR_MARGIN {
+        grad
+    } else {
+        cost
+    }
 }
 
 fn learn_subtree(stats: &PrefixHistograms, b: LearnBox, leaves_left: &mut usize) -> Node {
@@ -387,10 +443,20 @@ fn learn_subtree(stats: &PrefixHistograms, b: LearnBox, leaves_left: &mut usize)
         return leaf(use_grad);
     }
 
-    let mut best: Option<(f64, u32, i32, LearnBox, LearnBox)> = None;
-    let mut consider = |gain: f64, prop: u32, sv: i32, gt: LearnBox, le: LearnBox| {
-        if gain > 0.0 && best.as_ref().is_none_or(|b| gain > b.0) {
-            best = Some((gain, prop, sv, gt, le));
+    let table = crate::entropy::xlog2x_table();
+    // At most two channel cuts and 64 error quantiles. Keep each
+    // potential winner until the final score bound is known.
+    let mut candidates = Vec::with_capacity(NUM_CHANNELS - 1 + 64);
+    let mut best = 0.0f64;
+    let slack = population as f64 * SCREEN_EPS;
+    let mut consider = |prop: u32, sv: i32, gt: LearnBox, le: LearnBox| {
+        let gain = base_cost
+            - estimate_leaf(stats, &gt, table)
+            - estimate_leaf(stats, &le, table)
+            - SPLIT_COST_BITS * SPLIT_GAIN_MARGIN;
+        if gain + slack >= best {
+            best = best.max(gain);
+            candidates.push((gain, prop, sv, gt, le));
         }
     };
 
@@ -404,36 +470,35 @@ fn learn_subtree(stats: &PrefixHistograms, b: LearnBox, leaves_left: &mut usize)
             ch: b.ch.start..cut + 1,
             bins: b.bins.clone(),
         };
-        let gain = base_cost
-            - leaf_cost(stats, &gt).0
-            - leaf_cost(stats, &le).0
-            - SPLIT_COST_BITS * SPLIT_GAIN_MARGIN;
-        consider(gain, 0, cut as i32, gt, le);
+        consider(0, cut as i32, gt, le);
     }
 
     // Error splits (property 15) on a population-quantile candidate grid.
     // Boundary B means "> splitval" side = bins >= B, so splitval = B - 513.
-    let mut cum = Vec::with_capacity(b.bins.len());
-    for bin in b.bins.clone() {
-        let n: u64 =
-            b.ch.clone()
-                .map(|ch| {
-                    let (high, low) = stats.range(ch, &(b.bins.start..bin + 1));
-                    high.total - low.total
-                })
-                .sum();
-        cum.push(n);
-    }
-    let mut candidates: Vec<usize> = (1..=64u64)
-        .map(|q| {
-            let target = population * q / 65;
-            b.bins.start + cum.partition_point(|&c| c <= target)
-        })
-        .filter(|&boundary| boundary > b.bins.start && boundary < b.bins.end)
-        .collect();
-    candidates.sort_unstable();
-    candidates.dedup();
-    for boundary in candidates {
+    // Quantiles are ordered. Once a bin covers a target it also covers
+    // the following targets strictly below the same cumulative count.
+    let mut consumed = 0u64;
+    let mut bins = b.bins.clone();
+    for q in 1..=64u64 {
+        let target = population * q / 65;
+        if consumed > target {
+            continue;
+        }
+        let Some(boundary) = bins.find(|&bin| {
+            consumed =
+                b.ch.clone()
+                    .map(|ch| {
+                        let (high, low) = stats.range(ch, &(b.bins.start..bin + 1));
+                        high.total - low.total
+                    })
+                    .sum();
+            consumed > target
+        }) else {
+            break;
+        };
+        if boundary == b.bins.start {
+            continue;
+        }
         let gt = LearnBox {
             ch: b.ch.clone(),
             bins: boundary..b.bins.end,
@@ -442,11 +507,26 @@ fn learn_subtree(stats: &PrefixHistograms, b: LearnBox, leaves_left: &mut usize)
             ch: b.ch.clone(),
             bins: b.bins.start..boundary,
         };
+        consider(15, boundary as i32 - 513, gt, le);
+    }
+
+    // The running estimate can only rise. An estimate within slack of
+    // the final maximum must therefore have survived the first pass.
+    // Include the unsplit gain of zero and replay survivors in candidate
+    // order with the original ratio-log cost and strict tie rule.
+    let cutoff = best - slack;
+    let mut best: Option<(f64, u32, i32, LearnBox, LearnBox)> = None;
+    for (estimate, prop, sv, gt, le) in candidates {
+        if estimate < cutoff {
+            continue;
+        }
         let gain = base_cost
             - leaf_cost(stats, &gt).0
             - leaf_cost(stats, &le).0
             - SPLIT_COST_BITS * SPLIT_GAIN_MARGIN;
-        consider(gain, 15, boundary as i32 - 513, gt, le);
+        if gain > best.as_ref().map_or(0.0, |b| b.0) {
+            best = Some((gain, prop, sv, gt, le));
+        }
     }
 
     match best {
@@ -1233,6 +1313,68 @@ mod tests {
                 assert_eq!(gathered.total, expected.total);
                 assert_eq!(gathered.extra, expected.extra);
                 assert_eq!(gathered.cost().to_bits(), expected.cost().to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn screened_split_keeps_the_first_of_tied_channel_and_error_cuts() {
+        // Both channel cuts and their equivalent error cuts have exactly
+        // the same gain. Only the middle channel has a different symbol.
+        let mut stats = PrefixHistograms::new(2 * NUM_CHANNELS);
+        for (ch, bin) in [0, 500, 1023].into_iter().enumerate() {
+            for _ in 0..4097 {
+                for arm in 0..2 {
+                    stats.add(arm * NUM_CHANNELS + ch, bin, u32::from(ch == 1));
+                }
+            }
+        }
+        stats.make_prefix_sums();
+        let mut leaves = 2;
+        let root = learn_subtree(
+            &stats,
+            LearnBox {
+                ch: 0..NUM_CHANNELS,
+                bins: 0..NUM_ERR_BINS,
+            },
+            &mut leaves,
+        );
+        assert!(matches!(
+            root,
+            Node::Split {
+                prop: 0,
+                splitval: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn screened_leaf_cost_tracks_original_entropy_on_sparse_and_wide_counts() {
+        let mut stats = PrefixHistograms::new(2 * NUM_CHANNELS);
+        let mut state = 1234567u32;
+        for i in 0..60000 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let ch = i % NUM_CHANNELS;
+            let bin = [0, 1, 2, 17, 92, 510, 1022, 1023][(state >> 29) as usize];
+            let value = match ch {
+                0 => state & 1,
+                1 => state & 127,
+                _ => state,
+            };
+            stats.add(ch, bin, value);
+            stats.add(ch + NUM_CHANNELS, bin, value >> 1);
+        }
+        stats.make_prefix_sums();
+        for ch in [0..1, 1..2, 2..3, 0..2, 1..3, 0..3] {
+            for bins in [0..1024, 0..1, 4..16, 17..511, 1022..1024] {
+                let b = LearnBox {
+                    ch: ch.clone(),
+                    bins,
+                };
+                let (cost, _, population) = leaf_cost(&stats, &b);
+                let estimate = estimate_leaf(&stats, &b, crate::entropy::xlog2x_table());
+                assert!((estimate - cost).abs() <= population as f64 * SCREEN_EPS / 4.0);
             }
         }
     }

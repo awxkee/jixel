@@ -1120,18 +1120,8 @@ pub(crate) fn spline_quant_field(
 ) -> Result<Vec<f32>, EncodeError> {
     let blocks_w = xyb.xsize().div_ceil(K_BLOCK_DIM);
     let blocks_h = xyb.ysize().div_ceil(K_BLOCK_DIM);
-    // With masking disabled the pixel-dependent term in fill_quant_field
-    // has zero weight. Keep its integer rounding step, including the case
-    // where scalar and SIMD multiply-adds could round to different codes.
-    if crate::adaptive_quant::aq_dampen(distp.distance) == 0.0 {
-        let scale = crate::adaptive_quant::K_AC_QUANT / distp.distance;
-        let base = crate::adaptive_quant::aq_base_level(distp.distance) * scale;
-        let inv_scale = 1.0 / distp.scale;
-        let code = (base * inv_scale + 0.5) as i32;
-        if code == base.mul_add(inv_scale, 0.5) as i32 {
-            let q = distp.scale * code.clamp(1, 255) as f32;
-            return Ok(vec![q; blocks_w * blocks_h]);
-        }
+    if let Some(code) = distp.flat_quant_code() {
+        return Ok(vec![distp.scale * f32::from(code); blocks_w * blocks_h]);
     }
     let cols = xyb.xsize().div_ceil(K_DC_GROUP_DIM);
     let rows = xyb.ysize().div_ceil(K_DC_GROUP_DIM);

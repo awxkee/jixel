@@ -37,6 +37,7 @@
 //! where channels count from zero as in every group, so each palette codes
 //! under the leaf of the color plane of its index.
 
+mod photo;
 use super::CoreFrame;
 use crate::bit_writer::BitWriter;
 use crate::coder_scratch::CoderScratch;
@@ -306,17 +307,20 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
 
     /// Writes the complete frame: header, TOC and sections.
     pub(super) fn write_frame(
-        &self,
+        mut self,
         pool: &ThreadPool,
         scratch: &mut CoderScratch,
         writer: &mut BitWriter,
     ) {
+        // A photo may select a finer group grid. Settle it before writing
+        // either the frame header or the table of contents.
+        let photo = photo::prepare(&mut self, pool);
         let frame = self.frame;
         write_frame_header_modular_kind(frame.alpha.is_some(), frame.kind, self.layout, writer);
         if self.grid.single_group() {
             self.write_single_group(pool, scratch, writer);
         } else {
-            self.write_multi_group(pool, scratch, writer);
+            self.write_multi_group(pool, scratch, writer, photo);
         }
     }
 
@@ -479,15 +483,57 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
         pool: &ThreadPool,
         scratch: &mut CoderScratch,
         writer: &mut BitWriter,
+        photo: Option<photo::Plan>,
     ) {
-        let frame = self.frame;
-        let speed = frame.settings.speed;
         let grid = self.grid;
         let num_dc_groups = grid.num_dc_groups();
         let num_groups = grid.num_groups();
         let num_sections = 1 + num_dc_groups + 1 + num_groups;
         let mut sections: Vec<BitWriter> = (0..num_sections).map(|_| BitWriter::new()).collect();
 
+        let (global, groups) = sections.split_at_mut(2 + num_dc_groups);
+        if let Some(plan) = photo {
+            photo::write(self, plan, pool, scratch, &mut global[0], groups);
+        } else {
+            self.write_token_groups(pool, scratch, &mut global[0], groups);
+        }
+
+        // ----- DC groups: empty GroupHeader only -----
+        for section in &mut sections[1..1 + num_dc_groups] {
+            section.write(1, 1); // use_global_tree
+            write_wp_header(self.wp_params, section);
+            section.write(2, 0); // 0 transforms
+            section.zero_pad_to_byte();
+        }
+
+        // ----- AC global: trivial (all_default flags) -----
+        let ac_global_idx = 1 + num_dc_groups;
+        sections[ac_global_idx].write(1, 1);
+        write_wp_header(self.wp_params, &mut sections[ac_global_idx]);
+        sections[ac_global_idx].zero_pad_to_byte();
+
+        // TOC.
+        writer.write(1, 0);
+        writer.zero_pad_to_byte();
+        for s in &sections {
+            write_toc_entry(s.bits_written() / 8, writer);
+        }
+        writer.zero_pad_to_byte();
+        writer.append_byte_aligned(&mut sections);
+        writer.zero_pad_to_byte();
+    }
+
+    fn write_token_groups(
+        &self,
+        pool: &ThreadPool,
+        scratch: &mut CoderScratch,
+        global: &mut BitWriter,
+        groups: &mut [BitWriter],
+    ) {
+        let frame = self.frame;
+        let speed = frame.settings.speed;
+        let grid = self.grid;
+        let num_groups = grid.num_groups();
         // Tokenize each AC group (sub-image-local neighbors, matching what
         // we'll emit below) and run LZ77 over each group's stream separately so
         // back-references stay within a group's modular sub-image. Pool the
@@ -543,7 +589,7 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
 
         // ----- Section 0: DC global -----
         if let ModularFrameKind::Patched { references, .. } = frame.kind {
-            write_patch_dictionary(references, frame.alpha.is_some(), scratch, &mut sections[0]);
+            write_patch_dictionary(references, frame.alpha.is_some(), scratch, global);
         }
         // The global stream holds the level palettes, and the one code
         // covers it with the groups.
@@ -571,8 +617,8 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
             &mut scratch.lz_entropy,
             &mut scratch.huffman_pool,
         );
-        crate::lossless::header::write_dc_quant(frame.kind, &mut sections[0]);
-        sections[0].write(1, 1); // has_tree = 1
+        crate::lossless::header::write_dc_quant(frame.kind, global);
+        global.write(1, 1); // has_tree = 1
         write_flat_tree(
             self.wp_tree.as_ref(),
             &self.predictors,
@@ -580,35 +626,21 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
             &code,
             frame.min_symbol,
             &mut scratch.huffman_pool,
-            &mut sections[0],
+            global,
         );
         // GroupHeader for the global modular image: use_global_tree=1, wp=1, RCT transform.
-        sections[0].write(1, 1);
-        write_wp_header(self.wp_params, &mut sections[0]);
-        self.write_transforms(&mut sections[0]);
+        global.write(1, 1);
+        write_wp_header(self.wp_params, global);
+        self.write_transforms(global);
         // An empty global stream still carries its ANS state: jxl-oxide reads it.
         write_lz_section(
             &global_tokens,
             distance_ctx,
             &code,
             frame.min_symbol,
-            &mut sections[0],
+            global,
         );
-        sections[0].zero_pad_to_byte();
-
-        // ----- DC groups: empty GroupHeader only -----
-        for section in &mut sections[1..1 + num_dc_groups] {
-            section.write(1, 1); // use_global_tree
-            write_wp_header(self.wp_params, section);
-            section.write(2, 0); // 0 transforms
-            section.zero_pad_to_byte();
-        }
-
-        // ----- AC global: trivial (all_default flags) -----
-        let ac_global_idx = 1 + num_dc_groups;
-        sections[ac_global_idx].write(1, 1);
-        write_wp_header(self.wp_params, &mut sections[ac_global_idx]);
-        sections[ac_global_idx].zero_pad_to_byte();
+        global.zero_pad_to_byte();
 
         write_lz_groups(
             &group_lz_tokens,
@@ -618,17 +650,7 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
             frame.min_symbol,
             self.wp_params,
             pool,
-            &mut sections[2 + num_dc_groups..],
+            groups,
         );
-
-        // TOC.
-        writer.write(1, 0);
-        writer.zero_pad_to_byte();
-        for s in &sections {
-            write_toc_entry(s.bits_written() / 8, writer);
-        }
-        writer.zero_pad_to_byte();
-        writer.append_byte_aligned(&mut sections);
-        writer.zero_pad_to_byte();
     }
 }
