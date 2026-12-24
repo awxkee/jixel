@@ -196,7 +196,7 @@ pub(super) fn run_quant_field_loop(
                 }
                 let (dc_idx, gx, gy) = ac_tasks[t];
                 let (dc_gx, dc_gy) = group_coords[dc_idx];
-                let (p, local, source, _, capture) = process_ac_group(
+                let (p, local, source, _, capture, _) = process_ac_group(
                     ctx,
                     scratch,
                     opsin,
@@ -486,10 +486,10 @@ pub(super) fn run_quant_field_loop(
     let all_tasks: Vec<usize> = (0..ac_tasks.len()).collect();
     let all_moves = |step: i8| -> Vec<(usize, i8)> { (0..n_tiles).map(|t| (t, step)).collect() };
     // Per-group block memo shared by every priced evaluation of the loop.
-    let memo: Vec<std::sync::Mutex<Option<crate::group::AcBlockCache>>> = (0..ac_tasks.len())
+    let block_memos: Vec<_> = (0..ac_tasks.len())
         .map(|_| std::sync::Mutex::new(None))
         .collect();
-    let memo: Option<&[_]> = Some(&memo[..]);
+    let memo: Option<&[std::sync::Mutex<Option<crate::group::AcBlockCache>>]> = Some(&block_memos);
     // Only between trials: layout snapshots retain offsets into these arenas.
     let compact_memos = |tasks: &[usize]| {
         if let Some(memo) = memo {
@@ -616,6 +616,7 @@ pub(super) fn run_quant_field_loop(
                 let r_cur = rate_term(cur_bits);
                 let (r0, d0) = (rate_term(bits), reference.deficit(&e.recon));
                 let mut d_at = d0;
+                let mut chosen_d = d0;
                 if (r0 - r_cur).abs() > RACE_RATE_MATCH_TOLERANCE {
                     let step: i8 = if r0 < r_cur { 1 } else { -1 };
                     let (_, saved) = apply(&mut datas, &all_moves(step));
@@ -647,6 +648,7 @@ pub(super) fn run_quant_field_loop(
                     }
                     if (r1 - r_cur).abs() < (r0 - r_cur).abs() {
                         e = shifted;
+                        chosen_d = d1;
                         bits = bits1;
                     } else {
                         restore(&mut datas, saved);
@@ -657,7 +659,7 @@ pub(super) fn run_quant_field_loop(
                     for (slot, data) in dc_datas.iter_mut().zip(datas) {
                         *slot = data;
                     }
-                    cur_d = reference.deficit(&e.recon);
+                    cur_d = chosen_d;
                     cur = e;
                     cur_bits = bits;
                     adopted = true;
@@ -733,6 +735,7 @@ pub(super) fn run_quant_field_loop(
     let polish_wanted = ctx.speed.effort().coef_polish()
         && ctx.arbiter == Arbiter::Ssimulacra2
         && ctx.coding.is_xyb();
+    let single_group = w <= K_GROUP_DIM && h <= K_GROUP_DIM;
     let mut polish_cv = polish_wanted
         .then(|| crate::cvvdp_arbiter::CvvdpArbiter::new(opsin))
         .flatten();
@@ -937,11 +940,10 @@ pub(super) fn run_quant_field_loop(
                     s_fine
                 };
                 polish_cv_slope = SLOPE_SCALE * 0.5 * (s_fine + s_coarse);
-                // Near transparency the shifts do not separate. With a usable
-                // exchange rate, retain the prepared source for polishing and
-                // release the full-frame comparison scratch now.
+                // Only a single group judges the entire source. Larger frames
+                // prepare each group's crop independently.
                 if polish_cv_slope.is_finite() && polish_cv_slope > 0.0 {
-                    polish_cv_inputs = Some((judge.into_reference(), means));
+                    polish_cv_inputs = Some((single_group.then(|| judge.into_reference()), means));
                 }
             }
             drop(coarse);
@@ -1161,6 +1163,31 @@ pub(super) fn run_quant_field_loop(
     drop(greedy_eval);
     drop(cur_map);
     drop(polish_cv);
+    // A winning layout already captured its unrounded DC before AC
+    // quantization. Update only the accepted site, leaving the retained DC
+    // for the rest of the group untouched.
+    let update_source_dc = |dc_datas: &mut [DcGroupData],
+                            e: &Eval,
+                            task: usize,
+                            (x, y): (usize, usize),
+                            (w, h): (usize, usize)| {
+        let (dc_idx, gx, gy) = ac_tasks[task];
+        let (ox, oy) = (gx * K_GROUP_DIM_IN_BLOCKS, gy * K_GROUP_DIM_IN_BLOCKS);
+        let dc = &mut dc_datas[dc_idx];
+        let source = e.source_dc[task].as_ref().expect("loop source DC");
+        for (target, src) in [
+            (&mut dc.source_dc_y, &source.y),
+            (&mut dc.source_dc_b, &source.b),
+            (&mut dc.source_dc_x, &source.x),
+        ] {
+            if let Some(target) = target.as_mut() {
+                for r in y..y + h {
+                    target.row_mut(r)[x..x + w]
+                        .copy_from_slice(&src.row(r - oy)[x - ox..x - ox + w]);
+                }
+            }
+        }
+    };
     // ---- 128-family placement arbitrated by the loop's target ----
     // Each 128x128 site tries the 128 layouts (rect halves, rect pairs, the
     // square) on top of the current frame, re-encoded exactly (block memo,
@@ -1334,7 +1361,6 @@ pub(super) fn run_quant_field_loop(
                 }
             }
         };
-        let mut accepted_sites: Vec<(usize, (usize, usize))> = Vec::new();
         let max_sites = sites.iter().map(Vec::len).max().unwrap_or(0);
         for si in 0..max_sites {
             let active: Vec<usize> = (0..ac_tasks.len())
@@ -1512,67 +1538,13 @@ pub(super) fn run_quant_field_loop(
                     cur_bits = bits;
                     cur_d = d;
                     j_cur = j;
-                    accepted_sites.push((t, p.site));
+                    update_source_dc(dc_datas, &cur, t, p.site, (16, 16));
                 } else {
                     if r.x1 > r.x0 {
                         state.rollback(&checkpoint);
                     }
                     sync_task(&cur, &mut cand, t, r);
                     unplace(dc_datas, p);
-                }
-            }
-        }
-        // The chroma DC passes after the loop read the retained source DC,
-        // which depends on the layout (a large transform's DC comes from its
-        // lowest frequencies): recapture it under the accepted sites.
-        let mut refresh: Vec<usize> = accepted_sites.iter().map(|a| a.0).collect();
-        refresh.shared_sort();
-        refresh.dedup();
-        let sources = ctx
-            .thread_pool
-            .steal_map(scratch, refresh.len(), |i, scratch| {
-                let (dc_idx, gx, gy) = ac_tasks[refresh[i]];
-                let (dc_gx, dc_gy) = group_coords[dc_idx];
-                let (_, _, source, _, _) = process_ac_group(
-                    ctx,
-                    scratch,
-                    opsin,
-                    dim,
-                    distp,
-                    &dc_datas[dc_idx],
-                    num_passes,
-                    coeff_shifts,
-                    dc_gx,
-                    dc_gy,
-                    gx,
-                    gy,
-                    ytob_dc,
-                    None,
-                    coeff_orders,
-                    &[],
-                    true,
-                    qf_threshold,
-                    AcGroupCapture::None,
-                    None,
-                );
-                source.expect("source dc")
-            });
-        for (&task, source) in refresh.iter().zip(sources) {
-            let (dc_idx, gx, gy) = ac_tasks[task];
-            let (ox, oy) = (gx * K_GROUP_DIM_IN_BLOCKS, gy * K_GROUP_DIM_IN_BLOCKS);
-            let dc = &mut dc_datas[dc_idx];
-            for &(_, (x, y)) in accepted_sites.iter().filter(|a| a.0 == task) {
-                for (target, src) in [
-                    (&mut dc.source_dc_y, &source.y),
-                    (&mut dc.source_dc_b, &source.b),
-                    (&mut dc.source_dc_x, &source.x),
-                ] {
-                    if let Some(target) = target.as_mut() {
-                        for r in y..y + 16 {
-                            target.row_mut(r)[x..x + 16]
-                                .copy_from_slice(&src.row(r - oy)[x - ox..x - ox + 16]);
-                        }
-                    }
                 }
             }
         }
@@ -1856,10 +1828,13 @@ pub(super) fn run_quant_field_loop(
                 }
             };
         let mut cur_gbits: Vec<f32> = (0..ac_tasks.len()).map(|t| group_bits(&cur, t)).collect();
-        /// An accepted site: its task, origin and size in blocks.
-        type Accepted = (usize, (usize, usize), (usize, usize));
-        let mut accepted_sites: Vec<Accepted> = Vec::new();
         let max_sites = sites.iter().map(Vec::len).max().unwrap_or(0);
+        // Variants of one site are all scored against the same frame.
+        // Retain a bounded number of small SSIMULACRA2 checkpoints across
+        // the interleaved groups, and only reuse one for the exact same rect.
+        let mut saved: Vec<_> = (0..ac_tasks.len().min(8))
+            .map(|_| (None, crate::ssimulacra2::Ssimulacra2Checkpoint::default()))
+            .collect();
         for si in 0..max_sites {
             // The variants of each task's site that differ from its layout.
             let vars: Vec<Vec<&Parts>> = (0..ac_tasks.len())
@@ -1894,6 +1869,7 @@ pub(super) fn run_quant_field_loop(
                 .collect();
             let max_v = vars.iter().map(Vec::len).max().unwrap_or(0);
             let mut best: Vec<(f32, Option<usize>)> = vec![(j_cur, None); ac_tasks.len()];
+            let mut retained: Vec<Option<Placed>> = (0..ac_tasks.len()).map(|_| None).collect();
             for vi in 0..max_v {
                 let tasks: Vec<usize> = (0..ac_tasks.len())
                     .filter(|&t| vi < vars[t].len())
@@ -1902,6 +1878,11 @@ pub(super) fn run_quant_field_loop(
                     .iter()
                     .map(|&t| place(dc_datas, t, &sites[t][si], vars[t][vi]))
                     .collect();
+                // The SSIMULACRA2 trial reads pixels and bits only. Full
+                // winner evaluation will collect source DC and block starts.
+                if !cv_judged {
+                    cand.capture = AcGroupCapture::Pixels;
+                }
                 cand.trial = true;
                 let dirty = evaluate(
                     ctx,
@@ -1924,9 +1905,25 @@ pub(super) fn run_quant_field_loop(
                     &mut cand,
                 );
                 cand.trial = false;
+                cand.capture = AcGroupCapture::Loop;
                 for (k, &t) in tasks.iter().enumerate() {
                     let r = dirty[k];
-                    let d = if r.x1 > r.x0 {
+                    let d = if r.x1 <= r.x0 {
+                        cur_d
+                    } else if (r.x1 - r.x0) * (r.y1 - r.y0) <= 32 * 32
+                        && let Some((key, cp)) = saved.get_mut(t)
+                        && let LoopArbiter::Ssimulacra2(judge) = state
+                    {
+                        if *key == Some((si, r)) {
+                            judge.update_region(&cand.recon, (0, 0), r);
+                        } else {
+                            judge.update_checkpointed(&cand.recon, r, cp);
+                            *key = Some((si, r));
+                        }
+                        let d = judge.deficit();
+                        judge.rollback(cp);
+                        d
+                    } else {
                         let dc = state.needs_dc().then(|| {
                             let out = trial_dc.get_or_insert_with(|| Image3F::new(xb, yb));
                             fill_decoded_dc(&cand, distp, r, out);
@@ -1935,8 +1932,6 @@ pub(super) fn run_quant_field_loop(
                         let d = state.update_checkpointed(&cand.recon, dc, r, &mut checkpoint);
                         state.rollback(&checkpoint);
                         d
-                    } else {
-                        cur_d
                     };
                     let bits = cur_bits + group_bits(&cand, t) - cur_gbits[t];
                     let j = -d - slope * rate_term(bits);
@@ -1946,7 +1941,15 @@ pub(super) fn run_quant_field_loop(
                     restore_task(&cur, &mut cand, t, r);
                 }
                 for p in placed {
-                    unplace(dc_datas, p);
+                    let t = p.task;
+                    // Each task owns a distinct group. If its last trial won,
+                    // keep the layout and memo live for full token pricing.
+                    // The original snapshot still handles a rejected winner.
+                    if vi + 1 == vars[t].len() && best[t].1 == Some(vi) {
+                        retained[t] = Some(p);
+                    } else {
+                        unplace(dc_datas, p);
+                    }
                 }
             }
             // Commit each task's winner, re-encode them in full and accept
@@ -1959,7 +1962,11 @@ pub(super) fn run_quant_field_loop(
             }
             let placed: Vec<Placed> = winners
                 .iter()
-                .map(|&(t, v)| place(dc_datas, t, &sites[t][si], vars[t][v]))
+                .map(|&(t, v)| {
+                    retained[t]
+                        .take()
+                        .unwrap_or_else(|| place(dc_datas, t, &sites[t][si], vars[t][v]))
+                })
                 .collect();
             let tasks: Vec<usize> = winners.iter().map(|w| w.0).collect();
             let dirty = evaluate(
@@ -2003,66 +2010,13 @@ pub(super) fn run_quant_field_loop(
                     cur_bits = bits;
                     cur_d = d;
                     j_cur = j;
-                    accepted_sites.push((t, p.site, p.size));
+                    update_source_dc(dc_datas, &cur, t, p.site, p.size);
                 } else {
                     if r.x1 > r.x0 {
                         state.rollback(&checkpoint);
                     }
                     restore_task(&cur, &mut cand, t, r);
                     unplace(dc_datas, p);
-                }
-            }
-        }
-        // The chroma DC passes after the loop read the retained source DC,
-        // which depends on the layout: recapture it under the accepted sites.
-        let mut refresh: Vec<usize> = accepted_sites.iter().map(|a| a.0).collect();
-        refresh.shared_sort();
-        refresh.dedup();
-        let sources = ctx
-            .thread_pool
-            .steal_map(scratch, refresh.len(), |i, scratch| {
-                let (dc_idx, gx, gy) = ac_tasks[refresh[i]];
-                let (dc_gx, dc_gy) = group_coords[dc_idx];
-                let (_, _, source, _, _) = process_ac_group(
-                    ctx,
-                    scratch,
-                    opsin,
-                    dim,
-                    distp,
-                    &dc_datas[dc_idx],
-                    num_passes,
-                    coeff_shifts,
-                    dc_gx,
-                    dc_gy,
-                    gx,
-                    gy,
-                    ytob_dc,
-                    None,
-                    coeff_orders,
-                    &[],
-                    true,
-                    qf_threshold,
-                    AcGroupCapture::None,
-                    None,
-                );
-                source.expect("source dc")
-            });
-        for (&task, source) in refresh.iter().zip(sources) {
-            let (dc_idx, gx, gy) = ac_tasks[task];
-            let (ox, oy) = (gx * K_GROUP_DIM_IN_BLOCKS, gy * K_GROUP_DIM_IN_BLOCKS);
-            let dc = &mut dc_datas[dc_idx];
-            for &(_, (x, y), (w, h)) in accepted_sites.iter().filter(|a| a.0 == task) {
-                for (target, src) in [
-                    (&mut dc.source_dc_y, &source.y),
-                    (&mut dc.source_dc_b, &source.b),
-                    (&mut dc.source_dc_x, &source.x),
-                ] {
-                    if let Some(target) = target.as_mut() {
-                        for r in y..y + h {
-                            target.row_mut(r)[x..x + w]
-                                .copy_from_slice(&src.row(r - oy)[x - ox..x - ox + w]);
-                        }
-                    }
                 }
             }
         }
@@ -2081,6 +2035,7 @@ pub(super) fn run_quant_field_loop(
     } else {
         cached_slope
     };
+    let polish = polish_wanted && race_slope > 0.0;
     if race_slope > 0.0 && ctx.coding.is_xyb() {
         let slope = race_slope;
         let b_start = ctx.b_qm_scale();
@@ -2093,7 +2048,7 @@ pub(super) fn run_quant_field_loop(
             }
             _ => None,
         };
-        if !want_recon {
+        if !want_recon && !polish {
             cur.recon = Image3F::new(0, 0);
         }
         let mut score = |e: &Eval| -> f32 {
@@ -2139,7 +2094,7 @@ pub(super) fn run_quant_field_loop(
             b_start,
         );
         let mut tried: Vec<(u32, u32)> = vec![(best.1, best.2)];
-        let mut best_eval: Option<Eval> = None;
+        let mut best_eval = None;
         for coord in 0..2usize {
             for dir in [1i32, -1] {
                 loop {
@@ -2163,18 +2118,19 @@ pub(super) fn run_quant_field_loop(
                     tried.push((x, b));
                     if j > best.0 + 1e-6 {
                         best = (j, x, b);
-                        if !want_recon {
+                        if !want_recon && !polish {
                             e.recon = Image3F::new(0, 0);
                         }
-                        best_eval = Some(e);
+                        best_eval = Some((e, bits));
                     } else {
                         break;
                     }
                 }
             }
         }
-        if let Some(e) = best_eval {
+        if let Some((e, bits)) = best_eval {
             cur = e;
+            cur_bits = bits;
             distp_out.x_qm_scale = best.1;
             ctx.set_b_qm_scale(best.2);
         }
@@ -2182,68 +2138,26 @@ pub(super) fn run_quant_field_loop(
     // ---- Decoder-feedback coefficient polish (`coef_polish`) ----
     // The settled frame's levels are revisited coefficient by coefficient
     // against the exact metric states; see `crate::coef_polish`.
-    if polish_wanted && race_slope > 0.0 {
+    if polish {
         use std::sync::atomic::Ordering;
         use std::sync::{Arc, Mutex};
 
         drop(loop_state);
-        drop(cur);
-        let mut e = new_eval();
-        e.capture = AcGroupCapture::Pixels;
-        let mut rate = prices.adaptive_rate();
-        // Once a batch's pixels and DC are synced, retain only its aggregate
-        // token counts for the frame rate. Apply the Shannon reduction once.
-        let batch_size = ctx.thread_pool.num_threads();
-        for tasks in all_tasks.chunks(batch_size) {
-            if let Some(memo) = memo {
-                for &task in tasks {
-                    if let Some(cache) = memo[task].lock().expect("block memo").as_mut() {
-                        cache.keep_primary_tokens();
-                        cache.compact_tokens();
-                    }
-                }
-            }
-            evaluate(
-                ctx,
-                scratch,
-                opsin,
-                dim,
-                &distp_out,
-                dc_datas,
-                ac_tasks,
-                group_coords,
-                num_passes,
-                coeff_shifts,
-                coeff_orders,
-                &[],
-                ytob_dc,
-                qf_threshold,
-                Some(prices),
-                tasks,
-                memo,
-                &mut e,
-            );
-            for &task in tasks {
-                let p = e.pending[task].take().expect("polish baseline tokens");
-                rate.add(p.tokens[0].as_slice());
-            }
-            if let Some(memo) = memo {
-                for &task in tasks {
-                    *memo[task].lock().expect("block memo") = None;
-                }
-            }
-        }
-        let bits0 = rate.bits();
-        let recon = std::mem::replace(&mut e.recon, Image3F::new(0, 0));
+        drop(block_memos);
+        let frame_reference = single_group.then_some(reference);
+        // Each layout round ends with a full adaptive rate reduction.
+        // Chroma winners carry that same rate alongside their DC and pixels.
+        // The memo may still describe a losing scale, so use the winner here.
         let cv_inputs = polish_cv_inputs
-            .map(|(reference, means)| (reference, Arc::new(legacy_dc(&e, &distp_out, &means))));
-        let cv_lambda = polish_cv_slope * 100.0 / bits0;
-        let lambda_bits = race_slope * 100.0 / bits0;
+            .map(|(reference, means)| (reference, Arc::new(legacy_dc(&cur, &distp_out, &means))));
+        let recon = std::mem::replace(&mut cur.recon, Image3F::new(0, 0));
+        drop(cur);
+        let cv_lambda = polish_cv_slope * 100.0 / cur_bits;
+        let lambda_bits = race_slope * 100.0 / cur_bits;
         if let Some(out) = dc_polish {
             out.lambda_bits = lambda_bits;
             out.cv_lambda = cv_lambda;
         }
-        drop(e);
         // Every AC group is polished on its own crop of the frame, from the
         // same baseline: the judges' cost and memory do not grow with the
         // frame, every worker has groups to take, and scheduling cannot
@@ -2257,19 +2171,23 @@ pub(super) fn run_quant_field_loop(
             let y0 = (gy * K_GROUP_DIM).saturating_sub(margin);
             let x1 = ((gx + 1) * K_GROUP_DIM + margin).min(w);
             let y1 = ((gy + 1) * K_GROUP_DIM + margin).min(h);
-            let source = super::dc_polish::crop(opsin, x0, y0, x1, y1);
+            let crop = (!single_group).then(|| super::dc_polish::crop(opsin, x0, y0, x1, y1));
+            let source = crop.as_ref().unwrap_or(opsin);
             let baseline = Arc::new(super::dc_polish::crop(&recon, x0, y0, x1, y1));
-            let state = crate::ssimulacra2::Ssimulacra2Reference::judged(
-                &source,
-                judge_alpha.map(|a| (a, (x0, y0))),
-            )?
-            .state(&baseline);
+            let state = match &frame_reference {
+                Some(reference) => reference.state(&baseline),
+                None => crate::ssimulacra2::Ssimulacra2Reference::judged(
+                    source,
+                    judge_alpha.map(|a| (a, (x0, y0))),
+                )?
+                .state(&baseline),
+            };
             // Both deficits are means over the judged pixels: a change
             // weighs more in the crop than in the frame the exchange rates
             // were measured on.
             let share = (w * h) as f32 / ((x1 - x0) * (y1 - y0)) as f32;
             let cv = match &cv_inputs {
-                Some((_, dc)) => {
+                Some((cv_reference, dc)) => {
                     let dc = Arc::new(super::dc_polish::crop(
                         dc,
                         x0 / 8,
@@ -2277,7 +2195,12 @@ pub(super) fn run_quant_field_loop(
                         x1.div_ceil(8),
                         y1.div_ceil(8),
                     ));
-                    let mut judge = crate::cvvdp_arbiter::CvvdpArbiter::new(&source)?;
+                    let mut judge = match cv_reference {
+                        Some(r) => {
+                            crate::cvvdp_arbiter::CvvdpArbiter::new_shared(source, r.clone())?
+                        }
+                        None => crate::cvvdp_arbiter::CvvdpArbiter::new(source)?,
+                    };
                     judge.reset(&baseline, &dc);
                     Some(crate::coef_polish::CvJudge::new(
                         judge,
@@ -2312,7 +2235,7 @@ pub(super) fn run_quant_field_loop(
                     let groups_per_dc = K_DC_GROUP_DIM / K_GROUP_DIM;
                     scratch.ac_group.polisher =
                         build(dc_gx * groups_per_dc + gx, dc_gy * groups_per_dc + gy);
-                    let (p, local, _, _, capture) = process_ac_group(
+                    let (p, local, _, _, capture, _) = process_ac_group(
                         ctx,
                         scratch,
                         opsin,

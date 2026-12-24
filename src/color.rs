@@ -438,6 +438,16 @@ pub(crate) struct ColorTransform<D> {
 }
 
 impl ColorTransform<TransferLut> {
+    /// A direct lookup produces linear sRGB only without a primaries
+    /// matrix or a post-transfer display transform.
+    pub(crate) fn rgb8_linear_lut(&self) -> Option<&[f32; 256]> {
+        if matches!(self.primaries, PrimariesTransform::Identity) && self.ootf.is_none() {
+            self.decoder.values.as_ref().try_into().ok()
+        } else {
+            None
+        }
+    }
+
     /// `intensity_target` is the image's declared peak; HLG uses it (default
     /// 1000 nits) for its OOTF, other transfers ignore it.
     pub(crate) fn for_integer(

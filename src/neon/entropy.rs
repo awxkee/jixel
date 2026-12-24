@@ -29,8 +29,6 @@
 
 use std::arch::aarch64::*;
 
-use crate::entropy::ALPHABET_SIZE;
-
 #[inline]
 #[target_feature(enable = "neon")]
 fn dirty_log2f_x4(d: float32x4_t) -> float32x4_t {
@@ -111,8 +109,9 @@ pub(crate) fn entropy_of_hist_neon(hist: &[u64], total: u64) -> f32 {
 /// # Safety
 /// The caller must ensure NEON is available.
 #[target_feature(enable = "neon")]
-pub(crate) fn counts_bit_cost_neon(counts: &[u32; ALPHABET_SIZE], total_count: u32) -> f32 {
+pub(crate) fn counts_bit_cost_neon(counts: &[u32], total_count: u32) -> f32 {
     debug_assert_ne!(total_count, 0);
+    debug_assert!(counts.len().is_multiple_of(8));
     let log_total = vdupq_n_f32(crate::adaptive_quant::dirty_log2f(total_count as f32));
     let one = vdupq_n_f32(1.0);
     let mut cost0 = vdupq_n_f32(0.0);

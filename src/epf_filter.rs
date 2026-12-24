@@ -263,6 +263,16 @@ static STAGE2: Stage = Stage {
     neighbors: &[(1, false), (0, false), (0, true), (1, true)],
 };
 
+/// Fitting consumes only the luma of the last stage. The two shape
+/// pilots with identical first stages can also keep that stage's luma
+/// in the otherwise unused first plane of the result.
+#[derive(Clone, Copy, PartialEq)]
+enum Render {
+    Full,
+    Luma,
+    PilotPair,
+}
+
 /// One renderer for every pass shape and strength of the same reconstruction.
 /// Only the output image persists; SADs and differences live in row rings.
 pub(crate) struct Epf<'a> {
@@ -305,7 +315,19 @@ impl<'a> Epf<'a> {
         lf: &LoopFilter,
         sharpness: i32,
     ) -> &Image3F {
+        self.apply_impl(pool, scratch, lf, sharpness, Render::Full)
+    }
+
+    fn apply_impl(
+        &mut self,
+        pool: &ThreadPool,
+        scratch: &mut CoderScratch,
+        lf: &LoopFilter,
+        sharpness: i32,
+        render: Render,
+    ) -> &Image3F {
         let (w, h) = (self.image.xsize(), self.image.ysize());
+        debug_assert!(render != Render::PilotPair || lf.epf_iters == 2);
         if lf.epf_iters == 0 || sharpness == 0 || w == 0 || h == 0 {
             return self.image;
         }
@@ -341,6 +363,7 @@ impl<'a> Epf<'a> {
             sigma: &self.inv_sigma,
             blocks_w: self.blocks.xsize,
             kernels: self.kernels,
+            render,
             strip: self.strip,
         };
         stream::render(pool, scratch, &chain, output, &mut self.work);
@@ -594,6 +617,10 @@ impl Choice {
     }
 }
 
+fn pilot_strength(distance: f32) -> f32 {
+    (2. / distance).clamp(0.0625, 4.)
+}
+
 /// Baseline/off, four shape pilots, two endpoints and one log-quadratic vertex.
 /// The callback supplies only a cheap proxy score; no exact-metric acceptance.
 fn choose(distance: f32, baseline: Choice, mut score: impl FnMut(Choice) -> f32) -> Choice {
@@ -629,7 +656,7 @@ fn choose(distance: f32, baseline: Choice, mut score: impl FnMut(Choice) -> f32)
             ..baseline
         },
     );
-    let center = (2. / distance).clamp(0.0625, 4.);
+    let center = pilot_strength(distance);
     let mut pilots = Vec::with_capacity(4);
     for (iters, pass0) in [(1, None), (2, None), (3, Some(0.9)), (3, Some(3.6))] {
         pilots.push(trial(
@@ -841,10 +868,36 @@ pub(crate) fn fit(
     };
     let mut epf = Epf::new(&ctx.thread_pool, reconstruction, blocks);
     let mut unfiltered_score = None;
+    let center = pilot_strength(distance);
+    let single = Choice::candidate(1, center, None);
+    let double = Choice::candidate(2, center, None);
+    let mut double_score = None;
     choose(distance, baseline, |choice| {
+        if choice == double
+            && let Some(score) = double_score
+        {
+            return score;
+        }
+        // One pass is the first stage of the two-pass pilot. Both use
+        // the same effective quantization, sharpness and border weights.
+        // A halo can shift an unfiltered block into a vector group
+        // containing a filtered one. Adding zero to a negative zero
+        // would lose its sign. Keep separate renders in this rare case.
+        let pair = choice == single
+            && baseline != double
+            && (width <= epf.strip
+                || !reconstruction
+                    .plane_data(1)
+                    .iter()
+                    .any(|v| v.to_bits() == (-0.0f32).to_bits()));
+        let (filter, render) = if pair {
+            (make(double), Render::PilotPair)
+        } else {
+            (make(choice), Render::Luma)
+        };
         let unfiltered = choice.iters == 0
             || std::ptr::eq(
-                epf.apply(&ctx.thread_pool, scratch, &make(choice), choice.sharpness),
+                epf.apply_impl(&ctx.thread_pool, scratch, &filter, choice.sharpness, render),
                 reconstruction,
             );
         if unfiltered && let Some(score) = unfiltered_score {
@@ -862,13 +915,22 @@ pub(crate) fn fit(
         } else {
             // The next active render overwrites every pixel from the base,
             // so this trial can use the renderer's luma as composition scratch.
-            let y = epf.output.as_mut().unwrap().plane_mut(1).as_mut_slice();
+            let y = epf
+                .output
+                .as_mut()
+                .unwrap()
+                .plane_mut(if pair { 0 } else { 1 })
+                .as_mut_slice();
             layers.compose_in_place(width, y);
             y
         };
         let score = reference.compare(candidate_y, &mut work).0;
         if unfiltered {
             unfiltered_score = Some(score);
+        } else if pair {
+            let y = epf.output.as_mut().unwrap().plane_mut(1).as_mut_slice();
+            layers.compose_in_place(width, y);
+            double_score = Some(reference.compare(y, &mut work).0);
         }
         score
     })

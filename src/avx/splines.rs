@@ -514,6 +514,7 @@ fn blob_weights(
     _mm256_mul_ps(_mm256_mul_ps(e, amp), e)
 }
 
+#[cfg(test)]
 #[inline]
 #[target_feature(enable = "avx2")]
 fn intensity(sample: &Sample, dy: f32, x: usize, amp: f32) -> __m256 {
@@ -563,6 +564,7 @@ pub(crate) fn blob_weight_row_avx2(row: BlobWeightRow, x0: i32, weights: &mut [f
     }
 }
 
+#[cfg(test)]
 #[target_feature(enable = "avx2")]
 pub(crate) fn spline_render_row_avx2(
     sample: &Sample,

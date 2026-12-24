@@ -79,16 +79,16 @@ const PRICED_LZ_MAX_RATIO: f64 = 0.95;
 /// tokens. Where the second parse is a shortest path
 /// (`lz77_compress_optimal`), the greedy first one only prices the
 /// matches: under the default prices the path takes too few. `None`
-/// unless the estimate clears `PRICED_LZ_MAX_RATIO`.
+/// unless the estimate clears `PRICED_LZ_MAX_RATIO`. Return the winning
+/// estimate too, since filling in unparsed streams preserves their tokens.
 pub(super) fn priced_tree_streams<T: lz77::LiteralToken>(
     speed: crate::Speed,
     tokens: &[&[T]],
-    e_lit: f64,
-    num_contexts: usize,
+    estimates: &lz77::StreamEstimates,
     min_symbol: u32,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
-) -> Option<Vec<Vec<LzToken>>> {
+) -> Option<(Vec<Vec<LzToken>>, f64)> {
     type Parser<T> = fn(
         &[T],
         &lz77::LiteralPrices,
@@ -96,7 +96,8 @@ pub(super) fn priced_tree_streams<T: lz77::LiteralToken>(
         usize,
         &mut Vec<u32>,
     ) -> Option<Vec<LzToken>>;
-    let prices = lz77::LiteralPrices::new(tokens, num_contexts);
+    let num_contexts = estimates.literal_counts.len();
+    let prices = lz77::LiteralPrices::from_histograms(&estimates.literal_counts);
     let threads = group_lz_threads(speed, pool);
     let tables = DeepLzScratchPool::new(threads);
     let max_probes = if speed.effort().lz_priced_search() {
@@ -133,35 +134,34 @@ pub(super) fn priced_tree_streams<T: lz77::LiteralToken>(
     if first.iter().all(Option::is_none) {
         return None;
     }
-    let learned = {
-        let kept: Vec<&[LzToken]> = first.iter().flatten().map(Vec::as_slice).collect();
-        lz77::MatchPrices::learned(&kept, num_contexts)
-    };
     let first_bits = estimate(&first, scratch);
     let max_ratio = if speed.effort().lz_priced_search() {
         0.99
     } else {
         PRICED_LZ_MAX_RATIO
     };
-    if first_bits >= e_lit * max_ratio {
+    if first_bits >= estimates.literal_bits * max_ratio {
         return None;
     }
+    let learned = {
+        let kept: Vec<&[LzToken]> = first.iter().flatten().map(Vec::as_slice).collect();
+        lz77::MatchPrices::learned(&kept, num_contexts)
+    };
     let second_parser: Parser<T> = if speed.effort().lz_optimal_parse() {
         lz77::lz77_compress_optimal::<T>
     } else {
         lz77::lz77_compress_priced::<T>
     };
     let second = parse(scratch, &learned, second_parser);
-    if second.iter().all(Option::is_none) {
-        return Some(complete(first));
+    if second.iter().any(Option::is_some) {
+        let second_bits = estimate(&second, scratch);
+        if second_bits < first_bits {
+            drop(first);
+            return Some((complete(second), second_bits));
+        }
     }
-    if estimate(&second, scratch) < first_bits {
-        drop(first);
-        Some(complete(second))
-    } else {
-        drop(second);
-        Some(complete(first))
-    }
+    drop(second);
+    Some((complete(first), first_bits))
 }
 
 /// Stream variants to try for one learned-tree frame, most promising first:
@@ -178,21 +178,14 @@ pub(super) fn choose_tree_streams<T: lz77::LiteralToken>(
 ) -> Vec<TreeStreams<T>> {
     // Preserve the standard candidates. The broader parse competes using the
     // final entropy tables and serialized section size in the variant writer.
-    let extra = if speed.effort().lz_priced_search() {
+    let (extra, estimates) = if speed.effort().lz_priced_search() {
         let slices: Vec<&[T]> = tokens.iter().map(Vec::as_slice).collect();
-        let (e_lit, _) =
+        let estimates =
             estimate_literal_and_run_bits(&slices, num_contexts, min_symbol, pool, scratch);
-        priced_tree_streams(
-            speed,
-            &slices,
-            e_lit,
-            num_contexts,
-            min_symbol,
-            pool,
-            scratch,
-        )
+        let extra = priced_tree_streams(speed, &slices, &estimates, min_symbol, pool, scratch);
+        (extra, Some(estimates))
     } else {
-        None
+        (None, None)
     };
     let mut variants = choose_tree_streams_standard(
         speed,
@@ -201,10 +194,11 @@ pub(super) fn choose_tree_streams<T: lz77::LiteralToken>(
         num_contexts,
         min_symbol,
         deep_lz_max_ratio,
+        estimates,
         pool,
         scratch,
     );
-    if let Some(extra) = extra {
+    if let Some((extra, _)) = extra {
         variants.push(TreeStreams::Lz(extra));
     }
     variants
@@ -217,6 +211,7 @@ fn choose_tree_streams_standard<T: lz77::LiteralToken>(
     num_contexts: usize,
     min_symbol: u32,
     deep_lz_max_ratio: f64,
+    estimates: Option<lz77::StreamEstimates>,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> Vec<TreeStreams<T>> {
@@ -251,14 +246,16 @@ fn choose_tree_streams_standard<T: lz77::LiteralToken>(
         return vec![TreeStreams::Lz(deep(scratch))];
     }
     let raw_slices: Vec<&[T]> = tokens.iter().map(Vec::as_slice).collect();
-    let (e_lit, e_run) =
-        estimate_literal_and_run_bits(&raw_slices, num_contexts, min_symbol, pool, scratch);
-    let priced_parse = |scratch: &mut CoderScratch| -> Option<Vec<Vec<LzToken>>> {
+    let estimates = estimates.unwrap_or_else(|| {
+        estimate_literal_and_run_bits(&raw_slices, num_contexts, min_symbol, pool, scratch)
+    });
+    let e_lit = estimates.literal_bits;
+    let e_run = estimates.run_bits;
+    let priced_parse = |scratch: &mut CoderScratch| {
         priced_tree_streams(
             crate::Speed::Slow,
             &raw_slices,
-            e_lit,
-            num_contexts,
+            &estimates,
             min_symbol,
             pool,
             scratch,
@@ -266,21 +263,18 @@ fn choose_tree_streams_standard<T: lz77::LiteralToken>(
     };
     // Literals with the priced parse beside them, or the parse alone where
     // it leads by `VARIANT_ESTIMATE_MAX_RATIO`.
-    let with_priced =
-        |tokens: Vec<Vec<T>>, priced: Vec<Vec<LzToken>>, scratch: &mut CoderScratch| {
-            let slices: Vec<&[LzToken]> = priced.iter().map(Vec::as_slice).collect();
-            let e_priced = estimate_streams_bits(&slices, num_contexts, min_symbol, pool, scratch);
-            if e_priced * VARIANT_ESTIMATE_MAX_RATIO < e_lit {
-                vec![TreeStreams::Lz(priced)]
-            } else {
-                vec![TreeStreams::Literals(tokens), TreeStreams::Lz(priced)]
-            }
-        };
+    let with_priced = |tokens: Vec<Vec<T>>, (priced, e_priced): (Vec<Vec<LzToken>>, f64)| {
+        if e_priced * VARIANT_ESTIMATE_MAX_RATIO < e_lit {
+            vec![TreeStreams::Lz(priced)]
+        } else {
+            vec![TreeStreams::Literals(tokens), TreeStreams::Lz(priced)]
+        }
+    };
     if e_run > e_lit * deep_lz_max_ratio {
         // Runs lose to the literals; a structure repeated further back may
         // still pay where a match is priced against what it replaces.
         return match priced_parse(scratch) {
-            Some(priced) => with_priced(tokens, priced, scratch),
+            Some(priced) => with_priced(tokens, priced),
             None => vec![TreeStreams::Literals(tokens)],
         };
     }
@@ -291,7 +285,7 @@ fn choose_tree_streams_standard<T: lz77::LiteralToken>(
         // The deep matcher lost as well: its matches are taken by length,
         // and the priced parse keeps only those cheaper than their literals.
         if let Some(priced) = priced_parse(scratch) {
-            return with_priced(tokens, priced, scratch);
+            return with_priced(tokens, priced);
         }
     }
     if e_lz >= e_lit * VARIANT_ESTIMATE_MAX_RATIO {

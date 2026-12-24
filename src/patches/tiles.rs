@@ -170,6 +170,37 @@ pub(crate) fn find_lossy_patches_sized(
     Some(LossyPatches { base, groups })
 }
 
+/// Equal tiles must also agree at these four luma samples. Count their
+/// buckets first so most photographic tiles need no full hash. Dropping
+/// the sign bit makes +0 and -0 agree as in the final float comparison.
+/// Collisions can only send extra tiles to the original exact check.
+fn patch_candidates(image: &Image3F, tile: usize, nx: usize, ny: usize) -> Vec<bool> {
+    const { assert!(MIN_PATCH_OCCURRENCES <= u8::MAX as usize) };
+    let mut counts = vec![0u8; (nx * ny).next_power_of_two()];
+    let mask = counts.len() - 1;
+    let mut buckets = Vec::with_capacity(nx * ny);
+    for ty in 0..ny {
+        let top = image.plane_row(1, ty * tile);
+        let mid = image.plane_row(1, ty * tile + tile / 2);
+        for tx in 0..nx {
+            let x = tx * tile;
+            let right = x + tile / 2;
+            let mut key = 0u32;
+            for v in [top[x], top[right], mid[x], mid[right]] {
+                key = (key ^ v.abs().to_bits()).wrapping_mul(0x9e37_79b9);
+                key ^= key >> 16;
+            }
+            let bucket = key as usize & mask;
+            counts[bucket] = counts[bucket].saturating_add(1);
+            buckets.push(bucket);
+        }
+    }
+    buckets
+        .into_iter()
+        .map(|i| usize::from(counts[i]) >= MIN_PATCH_OCCURRENCES)
+        .collect()
+}
+
 /// Detect groups without allocating a full-frame residual. The caller can
 /// check coverage and pack atlases before clearing tiles in its owned image.
 pub(crate) fn find_lossy_patch_groups_sized(
@@ -186,28 +217,27 @@ pub(crate) fn find_lossy_patch_groups_sized(
     }
 
     let (tiles_x, tiles_y) = (width / tile, height / tile);
-    // Tile rows are independent; the merge below is over tile counts, not
-    // pixels, so it stays negligible.
+    let keep = patch_candidates(linear, tile, tiles_x, tiles_y);
     let rows = pool.steal_map(scratch, tiles_y, |ty, _scratch| {
         let mut cache = None;
-        (0..tiles_x)
-            .map(|tx| hash_tile_cached(linear, tx * tile, ty * tile, tile, &mut cache))
-            .unzip::<_, _, Vec<_>, Vec<_>>()
+        let mut hashes = Vec::new();
+        let mut solid = vec![false; tiles_x];
+        for (tx, flag) in solid.iter_mut().enumerate() {
+            let index = ty * tiles_x + tx;
+            if keep[index] {
+                let (hash, flat) = hash_tile_cached(linear, tx * tile, ty * tile, tile, &mut cache);
+                *flag = flat;
+                hashes.push((hash, index));
+            }
+        }
+        (hashes, solid)
     });
     let solid: Vec<bool> = rows
         .iter()
         .flat_map(|(_, flags)| flags.iter().copied())
         .collect();
     let candidates: Vec<Vec<(usize, usize)>> = {
-        let mut hashes: Vec<(u64, usize)> = rows
-            .into_iter()
-            .enumerate()
-            .flat_map(|(ty, (row, _))| {
-                row.into_iter()
-                    .enumerate()
-                    .map(move |(tx, hash)| (hash, ty * tiles_x + tx))
-            })
-            .collect();
+        let mut hashes: Vec<_> = rows.into_iter().flat_map(|(row, _)| row).collect();
         // Position breaks equal-hash ties to preserve the raster-order source.
         hashes.sort_unstable();
         hashes

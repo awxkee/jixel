@@ -376,28 +376,65 @@ macro_rules! horizontal {
     ($feature:literal) => {
         #[target_feature(enable = $feature)]
         pub(super) fn horizontal(src: &[f32], w: usize, dst: &mut [f32]) {
+            if w < 9 {
+                return super::horizontal_scalar(src, w, dst);
+            }
+            assert!(w <= src.len() / 4);
+            assert_eq!(dst.len(), src.len());
+            // SAFETY: src and dst contain at least four complete rows.
+            // Interior batches have x >= 3 and x + 5 < w, covering both
+            // input spans and the four output samples starting at x.
             unsafe {
                 let column =
                     |x| v::load([src[x], src[w + x], src[2 * w + x], src[3 * w + x]].as_ptr());
                 let mut sum = v::splat(-0.0);
-                for x in -2..=2 {
-                    sum = v::add(sum, column(super::super::mirror(x, w)));
+                // The reflected window for column zero is [1, 0, 0, 1, 2].
+                for x in [1, 0, 0, 1, 2] {
+                    sum = v::add(sum, column(x));
                 }
                 let fifth = v::splat(0.2);
-                for x in 0..w {
+                for x in 0..3 {
+                    if x != 0 {
+                        sum = v::add(sum, v::sub(column(x + 2), column(2 - x)));
+                    }
                     let mut values = [0.0; 4];
                     v::store(values.as_mut_ptr(), v::mul(sum, fifth));
                     for r in 0..4 {
                         dst[r * w + x] = values[r];
                     }
-                    if x + 1 < w {
-                        sum = v::add(
-                            sum,
-                            v::sub(
-                                column(super::super::mirror(x as isize + 3, w)),
-                                column(super::super::mirror(x as isize - 2, w)),
-                            ),
+                }
+                // Transpose the incoming differences, follow each row's
+                // recurrence in order, then transpose back for the stores.
+                let mut x = 3;
+                while x + 5 < w {
+                    let mut deltas = [[0.0; 4]; 4];
+                    for r in 0..4 {
+                        let p = src.as_ptr().add(r * w + x);
+                        let d = v::sub(v::load(p.add(2)), v::load(p.sub(3)));
+                        v::store(deltas[r].as_mut_ptr(), d);
+                    }
+                    let mut out = [[0.0; 4]; 4];
+                    for i in 0..4 {
+                        let d = v::load(
+                            [deltas[0][i], deltas[1][i], deltas[2][i], deltas[3][i]].as_ptr(),
                         );
+                        sum = v::add(sum, d);
+                        v::store(out[i].as_mut_ptr(), v::mul(sum, fifth));
+                    }
+                    for r in 0..4 {
+                        let a = v::load([out[0][r], out[1][r], out[2][r], out[3][r]].as_ptr());
+                        v::store(dst.as_mut_ptr().add(r * w + x), a);
+                    }
+                    x += 4;
+                }
+                for x in x..w {
+                    // Only the entering sample can reflect at the right edge.
+                    let enter = super::super::mirror(x as isize + 2, w);
+                    sum = v::add(sum, v::sub(column(enter), column(x - 3)));
+                    let mut values = [0.0; 4];
+                    v::store(values.as_mut_ptr(), v::mul(sum, fifth));
+                    for r in 0..4 {
+                        dst[r * w + x] = values[r];
                     }
                 }
             }
@@ -492,7 +529,7 @@ mod tests {
     fn streamed_moments_match_original_bits_for_all_backends_and_tails() {
         for (name, kernels) in available_kernels() {
             let mut scratch = Scratch::default();
-            for w in (1..=19).chain([31, 32, 33, 127, 257]) {
+            for w in (1..=19).chain([31, 32, 33, 127, 257, 384, 1020]) {
                 for h in (1..=9).chain([17, 65]) {
                     for flat in [false, true] {
                         let src: Vec<_> = (0..w * h)

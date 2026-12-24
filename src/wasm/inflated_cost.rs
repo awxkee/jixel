@@ -332,11 +332,13 @@ pub(crate) fn recon_quantize_error_wasm(
     coeff_error: &mut [f32],
     _rate_log2_lut: &crate::inflated_cost::RateLog2Lut,
     _scan_pos: &[u32],
+    levels: &mut [i32],
 ) -> f32 {
     let n = width
         .checked_mul(height)
         .expect("coefficient size overflow");
     assert!(width.is_multiple_of(4) && half.is_multiple_of(4));
+    assert!(levels.is_empty() || levels.len() >= n);
     assert!(coeff.len() >= n && inv.len() >= n && matrix.len() >= n && coeff_error.len() >= n);
     let scale = f32x4_splat(quant_scale);
     let inv_scale = f32x4_splat(1.0 / quant_scale);
@@ -384,6 +386,16 @@ pub(crate) fn recon_quantize_error_wasm(
             } else {
                 i32x4_splat(-1)
             };
+            if !levels.is_empty() {
+                // SAFETY: levels spans at least width * height entries.
+                // This complete vector lies within row y, like the error store.
+                unsafe {
+                    v128_store(
+                        levels.as_mut_ptr().add(y * width + x).cast(),
+                        i32x4_trunc_sat_f32x4(v128_and(quantized, active)),
+                    );
+                }
+            }
             unsafe { v128_store(error4.as_mut_ptr().cast(), v128_and(error, active)) };
         }
     }

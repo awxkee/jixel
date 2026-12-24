@@ -143,15 +143,15 @@ pub(crate) type SseAndQuantizeFn = unsafe fn(
 fn select_sse_and_quantize_fn() -> SseAndQuantizeFn {
     #[cfg(all(target_arch = "x86_64", feature = "avx"))]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        return crate::avx::sse_and_rate_avx2_impl::<true, true>;
+        return crate::avx::sse_and_rate_avx2_impl::<true, true, 0, 0>;
     }
     #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
     if std::is_x86_feature_detected!("sse4.1") {
-        return crate::sse::sse_and_rate_sse_impl::<true, true>;
+        return crate::sse::sse_and_rate_sse_impl::<true, true, 0, 0>;
     }
     #[cfg(all(target_arch = "aarch64", feature = "neon"))]
     {
-        crate::neon::sse_and_rate_neon_impl::<true, true>
+        crate::neon::sse_and_rate_neon_impl::<true, true, 0, 0>
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm"))]
     {
@@ -187,25 +187,88 @@ fn fused_coefficient_scoring_preserves_distortion_and_coding_levels() {
     if std::is_x86_feature_detected!("sse4.1") {
         kernels.push((
             crate::sse::sse_and_rate_sse::<true>,
-            crate::sse::sse_and_rate_sse_impl::<true, true>,
+            crate::sse::sse_and_rate_sse_impl::<true, true, 0, 0>,
         ));
     }
     #[cfg(all(target_arch = "x86_64", feature = "avx"))]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
         kernels.push((
             crate::avx::sse_and_rate_avx2::<true>,
-            crate::avx::sse_and_rate_avx2_impl::<true, true>,
+            crate::avx::sse_and_rate_avx2_impl::<true, true, 0, 0>,
         ));
     }
     let quantize = crate::group::selected_quantize_block_ac_fn();
     for (fixed, fused) in kernels {
+        // With just one live AC lane, check exact half steps and larger
+        // deadzones independently of the other lanes. DC by itself must
+        // neither keep the vector alive nor appear in the saved levels.
+        for threshold in [0.25f32, 0.5, 0.75] {
+            let boundary = threshold.max(0.5);
+            for x in [boundary.next_down(), boundary, boundary.next_up()] {
+                for lane in 0..8 {
+                    let mut coeffs = [0.0; 64];
+                    coeffs[0] = 16.0;
+                    coeffs[8 + lane] = if lane % 2 == 0 { x } else { -x };
+                    let mut levels = [i32::MAX; 64];
+                    let (distortion, count, _, _) = unsafe {
+                        fused(
+                            &coeffs,
+                            &[1.0; 64],
+                            1.0,
+                            crate::group::DequantBias::DEFAULT[1],
+                            8,
+                            8,
+                            4,
+                            1,
+                            1,
+                            rate_log2_lut(),
+                            &[threshold; 4],
+                            &[],
+                            &mut levels,
+                        )
+                    };
+                    let mut expected = [0; 64];
+                    if x >= boundary {
+                        expected[8 + lane] = coeffs[8 + lane].round() as i32;
+                    }
+                    assert_eq!(levels, expected);
+                    assert_eq!(count, usize::from(x >= boundary));
+                    let dq = crate::group::DequantBias::DEFAULT[1].level(expected[8 + lane]);
+                    assert_eq!(distortion, (coeffs[8 + lane] - dq).powi(2));
+                    let scan = crate::coeff_order::scan_pos_lut(8, 8);
+                    let (error, nz, _, last) = unsafe {
+                        fixed(
+                            &coeffs,
+                            &[1.0; 64],
+                            1.0,
+                            crate::group::DequantBias::DEFAULT[1],
+                            8,
+                            8,
+                            4,
+                            1,
+                            1,
+                            rate_log2_lut(),
+                            &[threshold; 4],
+                            scan,
+                        )
+                    };
+                    assert_eq!(error.to_bits(), distortion.to_bits());
+                    assert_eq!(nz, count);
+                    assert_eq!(last, if count == 0 { 0 } else { scan[8 + lane] });
+                }
+            }
+        }
         for (cx, cy) in [
             (1, 1),
             (2, 1),
             (1, 2),
             (2, 2),
+            (1, 4),
+            (4, 1),
+            (2, 4),
             (4, 2),
             (4, 4),
+            (4, 8),
             (8, 4),
             (8, 8),
         ] {
@@ -297,6 +360,7 @@ fn fused_coefficient_scoring_preserves_distortion_and_coding_levels() {
                             "{cx}x{cy} c={c} d={distance} q={qac}"
                         );
                         assert_eq!(original.1, combined.1);
+                        assert_eq!(combined.1, actual.iter().filter(|&&q| q != 0).count());
                         assert_eq!(expected, actual, "{cx}x{cy} c={c} d={distance} q={qac}");
                     }
                 }
@@ -497,9 +561,11 @@ pub(crate) fn visited_zeros(nzeros: usize, max_scan: u32, cx: usize, cy: usize) 
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub(crate) fn channel_rd(
     sse_and_rate_fn: SseAndRateFn,
     rate_log2_lut: &RateLog2Lut,
+    scan_pos: &[u32],
     coeff: &[f32],
     inv_matrix: &[f32],
     channel: usize,
@@ -514,7 +580,8 @@ pub(crate) fn channel_rd(
     let height = cy * 8;
     let half = width / 2;
     let thr = crate::group::quantize_ac_thresholds_scaled(channel, cx, cy, distance, qm_mult);
-    let scan_pos = crate::coeff_order::scan_pos_lut(width, height);
+    // SAFETY: the selected kernel checks the coefficient, matrix and
+    // scan lengths against the transform dimensions before loading.
     let (sse, nzeros, mag_bits, max_scan) = unsafe {
         sse_and_rate_fn(
             coeff,
@@ -531,14 +598,33 @@ pub(crate) fn channel_rd(
             scan_pos,
         )
     };
-    (sse, model_bits(nzeros, mag_bits, max_scan, cx, cy))
+    (
+        sse,
+        model_bits_with_lut(rate_log2_lut, nzeros, mag_bits, max_scan, cx, cy),
+    )
 }
 
 /// The coefficient rate model's bit estimate for a channel block from its
 /// nonzero count, summed magnitude log2 and last scan position.
 #[inline]
 pub(crate) fn model_bits(nzeros: usize, mag_bits: f32, max_scan: u32, cx: usize, cy: usize) -> f32 {
-    let header = R_HEADER * rate_log2_with_lut(rate_log2_lut(), nzeros as f32);
+    model_bits_with_lut(rate_log2_lut(), nzeros, mag_bits, max_scan, cx, cy)
+}
+
+#[inline]
+fn model_bits_with_lut(
+    lut: &RateLog2Lut,
+    nzeros: usize,
+    mag_bits: f32,
+    max_scan: u32,
+    cx: usize,
+    cy: usize,
+) -> f32 {
+    let header = R_HEADER
+        * lut
+            .get(nzeros)
+            .copied()
+            .unwrap_or_else(|| (1.0 + nzeros as f32).log2());
     nzeros as f32 * R_NZ_BASE
         + R_MAG * mag_bits
         + header
@@ -773,12 +859,76 @@ pub(crate) fn reconstruct_error(
         crate::dc_group_data::STRATEGY_DCT128X64 => inverse!(idct.idct128x64, 8192, 128, 64),
         #[cfg(feature = "extraslow")]
         crate::dc_group_data::STRATEGY_DCT64X128 => inverse!(idct.idct64x128, 8192, 128, 64),
-        _ => {
-            let n = strategy_pixel_count(strategy);
-            let matrix = inverse_matrix(strategy);
-            let coeff_err = &coeff_err[..n];
-            for (value, row) in err_out[..n].iter_mut().zip(matrix.chunks_exact(n)) {
-                *value = row.iter().zip(coeff_err).map(|(m, e)| m * e).sum::<f32>();
+        _ => reconstruct_sub8(strategy, coeff_err, err_out),
+    }
+}
+
+/// DCT4 and AFV have a dense 64-by-64 inverse. Walk its coefficients
+/// in the original order, updating independent pixels in parallel so
+/// the compiler can vectorize without reassociating any dot product.
+fn reconstruct_sub8(strategy: u8, coeff_err: &[f32], err_out: &mut [f32]) {
+    const PIXELS: usize = 32;
+    static STRIPS: [OnceLock<Vec<[f32; PIXELS]>>; NUM_STRATEGIES] =
+        [const { OnceLock::new() }; NUM_STRATEGIES];
+    let strips = STRIPS[strategy as usize].get_or_init(|| {
+        debug_assert_eq!(strategy_pixel_count(strategy), 64);
+        let weight = inverse_weight(strategy);
+        let mut strips = Vec::with_capacity(64 * 64 / PIXELS);
+        for first in (0..64).step_by(PIXELS) {
+            for k in 0..64 {
+                strips.push(std::array::from_fn(|p| weight(first + p, k)));
+            }
+        }
+        strips
+    });
+    let coeff = coeff_err.first_chunk::<64>().unwrap();
+    for (out, rows) in err_out[..64]
+        .as_chunks_mut::<PIXELS>()
+        .0
+        .iter_mut()
+        .zip(strips.as_chunks::<64>().0)
+    {
+        // Start at the same signed zero as Iterator::sum::<f32>().
+        let mut acc = [std::iter::empty::<f32>().sum::<f32>(); PIXELS];
+        for (&error, row) in coeff.iter().zip(rows) {
+            for i in 0..PIXELS {
+                acc[i] += row[i] * error;
+            }
+        }
+        *out = acc;
+    }
+}
+
+#[test]
+fn sub8_inverse_keeps_scalar_dot_product_bits() {
+    for strategy in [
+        STRATEGY_DCT4X4,
+        STRATEGY_DCT4X8,
+        STRATEGY_DCT8X4,
+        STRATEGY_AFV0,
+        STRATEGY_AFV1,
+        STRATEGY_AFV2,
+        STRATEGY_AFV3,
+    ] {
+        let matrix = inverse_matrix(strategy);
+        for case in 0..68 {
+            let coeff: [f32; 64] = std::array::from_fn(|i| match case {
+                64 => 0.0,
+                65 => -0.0,
+                66 => ((i * 91 % 127) as f32 - 61.0) * 0.037,
+                67 => [1e5, -1e5, 0.017, -0.003][i % 4],
+                k if i == k => -1.0,
+                _ => 0.0,
+            });
+            let mut actual = [f32::NAN; 64];
+            reconstruct_sub8(strategy, &coeff, &mut actual);
+            for (i, row) in matrix.as_chunks::<64>().0.iter().enumerate() {
+                let expected = row.iter().zip(&coeff).map(|(m, e)| m * e).sum::<f32>();
+                assert_eq!(
+                    actual[i].to_bits(),
+                    expected.to_bits(),
+                    "strategy={strategy} case={case} pixel={i}"
+                );
             }
         }
     }
@@ -787,24 +937,34 @@ pub(crate) fn reconstruct_error(
 /// Inverse of an orthogonal (not orthonormal) forward basis:
 /// `x = Σ_k c_k · f_k / ‖f_k‖²`. DCT4/AFV basis vectors have unequal norms, so
 /// the uniform `N·Fᵀ` shortcut that holds for DCT8 is wrong for them.
+fn inverse_weight(strategy: u8) -> impl Fn(usize, usize) -> f32 {
+    let n = strategy_pixel_count(strategy);
+    let forward = forward_matrix(strategy);
+    let inv_norm: Vec<f64> = (0..n)
+        .map(|k| {
+            let norm2: f64 = (0..n).map(|p| (forward[p * n + k] as f64).powi(2)).sum();
+            1.0 / norm2
+        })
+        .collect();
+    move |p, k| (forward[p * n + k] as f64 * inv_norm[k]) as f32
+}
+
+/// Only coefficient polishing needs a row-major copy. Ordinary reconstruction
+/// builds the strips directly from the same weights.
+#[cfg(any(feature = "extraslow", test))]
 pub(crate) fn inverse_matrix(strategy: u8) -> &'static [f32] {
     static MATRICES: [OnceLock<Vec<f32>>; NUM_STRATEGIES] =
         [const { OnceLock::new() }; NUM_STRATEGIES];
     MATRICES[strategy as usize].get_or_init(|| {
         let n = strategy_pixel_count(strategy);
-        let forward = forward_matrix(strategy);
-        let inv_norm: Vec<f64> = (0..n)
-            .map(|k| {
-                let norm2: f64 = (0..n).map(|p| (forward[p * n + k] as f64).powi(2)).sum();
-                1.0 / norm2
-            })
-            .collect();
-        (0..n * n)
-            .map(|i| (forward[i] as f64 * inv_norm[i % n]) as f32)
-            .collect()
+        let weight = inverse_weight(strategy);
+        (0..n * n).map(|i| weight(i / n, i % n)).collect()
     })
 }
 
+/// Return the fixed rate (or zero) and write coefficient errors. Rate-free
+/// kernels may also write the integer AC levels for learned pricing into
+/// the last argument. Pass an empty slice to skip this output.
 pub(crate) type ReconQuantizeFn = unsafe fn(
     &[f32],
     &[f32],
@@ -820,16 +980,26 @@ pub(crate) type ReconQuantizeFn = unsafe fn(
     &mut [f32],
     &RateLog2Lut,
     &[u32],
+    &mut [i32],
 ) -> f32;
 
-pub(crate) type SsimDeficitFn = unsafe fn(&[f32], &[f32], usize, usize) -> f32;
-pub(crate) type PrepareReconstructionFn =
-    unsafe fn(&Plane<f32>, usize, usize, usize, usize, &[f32], &mut [f32], &mut [f32]);
+/// (source, source stride, contiguous spatial errors, width, height).
+pub(crate) type SsimDeficitFn = unsafe fn(&[f32], usize, &[f32], usize, usize) -> f32;
 pub(crate) type CombineErrorFn = fn(&[f32], &[f32], f32, &mut [f32]);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReconMode {
+    /// Quantize the coefficients and accumulate the fixed rate.
+    Fixed,
+    /// Learned pricing already left this phase's coefficient errors in scratch.
+    Learned,
+    /// Exercise the separate rate-free quantizer against the fixed-rate path.
+    #[cfg(test)]
+    ErrorOnly,
+}
+
 pub(crate) struct ReconQuantization<'a> {
-    /// The caller replaces the fixed rate when this transform has learned prices.
-    pub(crate) compute_rate: bool,
+    pub(crate) mode: ReconMode,
     pub(crate) rate_log2_lut: &'a RateLog2Lut,
     pub(crate) coeffs: [&'a [f32]; 3],
     pub(crate) inverse_matrices: [&'a [f32]; 3],
@@ -893,7 +1063,6 @@ pub(crate) struct ReconErrorKernels {
 pub(crate) struct ReconKernels<'a> {
     pub(crate) quantize: ReconQuantizeFn,
     pub(crate) ssim: SsimDeficitFn,
-    pub(crate) prepare: PrepareReconstructionFn,
     pub(crate) error: &'a ReconErrorKernels,
 }
 
@@ -1058,13 +1227,12 @@ fn default_kernels<'a>(
     error: &'a ReconErrorKernels,
 ) -> ReconKernels<'a> {
     ReconKernels {
-        quantize: if input.quantization.compute_rate {
+        quantize: if input.quantization.mode == ReconMode::Fixed {
             recon_quantize_scalar::<true, true>
         } else {
             recon_quantize_error_fn()
         },
         ssim: ssim_deficit_dispatch_kernel,
-        prepare: prepare_reconstruction_scalar,
         error,
     }
 }
@@ -1095,13 +1263,12 @@ fn recon_dist_and_rate_default(
         scratch,
         input,
         &ReconKernels {
-            quantize: if input.quantization.compute_rate {
+            quantize: if input.quantization.mode == ReconMode::Fixed {
                 recon_quantize_scalar::<true, true>
             } else {
                 recon_quantize_error_fn()
             },
             ssim: ssim_deficit_dispatch_kernel,
-            prepare: prepare_reconstruction_scalar,
             error,
         },
     )
@@ -1121,13 +1288,12 @@ pub(crate) fn recon_dist_and_rate_scalar<const BIASED: bool>(
         scratch,
         input,
         &ReconKernels {
-            quantize: if input.quantization.compute_rate {
+            quantize: if input.quantization.mode == ReconMode::Fixed {
                 recon_quantize_scalar::<BIASED, true>
             } else {
                 recon_quantize_scalar::<BIASED, false>
             },
-            ssim: ssim_deficit_scalar_kernel,
-            prepare: prepare_reconstruction_scalar,
+            ssim: ssim_deficit_scalar_kernel::<true>,
             error: &error,
         },
     )
@@ -1142,7 +1308,7 @@ pub(crate) fn recon_dist_and_rate_with_kernels(
     recon_chroma_phase_with_kernels(scratch, input, kernels, luma)
 }
 
-/// Quantizes and reconstructs the luma channel alone. The chroma phase must
+/// Reconstructs luma, reusing coefficient errors when priced. The chroma phase must
 /// follow on the same scratch before anything else uses it.
 pub(crate) fn recon_luma_phase_with_kernels(
     scratch: &mut [[f32; 4096]; 8],
@@ -1166,8 +1332,6 @@ pub(crate) fn recon_luma_phase_with_kernels(
     let px = source.x;
     let py = source.y;
     let quantize = kernels.quantize;
-    let ssim = kernels.ssim;
-    let prepare_reconstruction = kernels.prepare;
     let n = strategy_pixel_count(strategy);
     let width = cx.checked_mul(8).expect("coefficient width overflow");
     let height = cy.checked_mul(8).expect("coefficient height overflow");
@@ -1197,7 +1361,7 @@ pub(crate) fn recon_luma_phase_with_kernels(
     let [_, y_error, _, reconstructed, original] = rest else {
         unreachable!()
     };
-    let scan_pos = if quantization.compute_rate {
+    let scan_pos = if quantization.mode == ReconMode::Fixed {
         crate::coeff_order::scan_pos_lut(width, height)
     } else {
         &[]
@@ -1210,74 +1374,43 @@ pub(crate) fn recon_luma_phase_with_kernels(
         pixel_width,
         pixel_height,
     );
-    let (visible_width, visible_height) = (footprint.visible_width, footprint.visible_height);
-    // One channel's weighted SSIM deficit.
-    let channel_ssim = |c: usize, original: &[f32], reconstructed: &[f32]| -> f32 {
-        let weight = input.scoring.channel_weights[c];
-        if footprint.is_full() {
-            weight
-                * unsafe {
-                    ssim(
-                        &original[..n],
-                        &reconstructed[..n],
-                        pixel_width,
-                        pixel_height,
-                    )
-                }
-        } else {
-            // Edge footprints: score only the pixels the decoder keeps,
-            // reading the footprint-strided buffers in place.
-            weight
-                * ssim_deficit_visible(
-                    &original[..n],
-                    &reconstructed[..n],
-                    pixel_width,
-                    visible_width,
-                    visible_height,
-                )
-        }
-    };
     let mut rate = 0.0f32;
-    rate += unsafe {
-        quantize(
-            &coeffs[1][..n],
-            &inverse_matrices[1][..n],
-            &matrices[1][..n],
-            quant_scales[1],
-            quantization.dequant_bias[1],
-            &thresholds[1],
-            width,
-            height,
-            half,
-            cx,
-            cy,
-            &mut coeff_error[1][..n],
-            rate_log2_lut,
-            scan_pos,
-        )
-    };
+    if quantization.mode != ReconMode::Learned {
+        rate += unsafe {
+            quantize(
+                &coeffs[1][..n],
+                &inverse_matrices[1][..n],
+                &matrices[1][..n],
+                quant_scales[1],
+                quantization.dequant_bias[1],
+                &thresholds[1],
+                width,
+                height,
+                half,
+                cx,
+                cy,
+                &mut coeff_error[1][..n],
+                rate_log2_lut,
+                scan_pos,
+                &mut [],
+            )
+        };
+    }
     reconstruct_error(
         input.idct,
         strategy,
         &coeff_error[1][..n],
         &mut y_error[..n],
     );
-    {
-        unsafe {
-            prepare_reconstruction(
-                opsin.plane(1),
-                px,
-                py,
-                pixel_width,
-                pixel_height,
-                &y_error[..n],
-                &mut original[..n],
-                &mut reconstructed[..n],
-            );
-        }
-        let distortion = channel_ssim(1, &original[..n], &reconstructed[..n]);
-        LumaPhase { rate, distortion }
-    }
+    let distortion = input.scoring.channel_weights[1]
+        * kernels.channel_ssim(
+            opsin.plane(1),
+            footprint,
+            &y_error[..n],
+            original,
+            reconstructed,
+        );
+    LumaPhase { rate, distortion }
 }
 
 /// Completes a score whose luma phase is `luma`: quantizes the chroma
@@ -1310,8 +1443,6 @@ pub(crate) fn recon_chroma_phase_with_kernels(
     let factor_b = scoring.factor_b;
     let rgb_hue_alpha = scoring.rgb_hue_alpha;
     let quantize = kernels.quantize;
-    let ssim = kernels.ssim;
-    let prepare_reconstruction = kernels.prepare;
     let combine_error = kernels.error.combine;
     let rgb_hue_chroma_edge_loss = kernels.error.rgb_hue_chroma_edge_loss;
     let n = strategy_pixel_count(strategy);
@@ -1350,7 +1481,7 @@ pub(crate) fn recon_chroma_phase_with_kernels(
     else {
         unreachable!()
     };
-    let scan_pos = if quantization.compute_rate {
+    let scan_pos = if quantization.mode == ReconMode::Fixed {
         crate::coeff_order::scan_pos_lut(width, height)
     } else {
         &[]
@@ -1364,61 +1495,37 @@ pub(crate) fn recon_chroma_phase_with_kernels(
         pixel_height,
     );
     let (visible_width, visible_height) = (footprint.visible_width, footprint.visible_height);
-    // One channel's weighted SSIM deficit.
-    let channel_ssim = |c: usize, original: &[f32], reconstructed: &[f32]| -> f32 {
-        let weight = input.scoring.channel_weights[c];
-        if footprint.is_full() {
-            weight
-                * unsafe {
-                    ssim(
-                        &original[..n],
-                        &reconstructed[..n],
-                        pixel_width,
-                        pixel_height,
-                    )
-                }
-        } else {
-            // Edge footprints: score only the pixels the decoder keeps,
-            // reading the footprint-strided buffers in place.
-            weight
-                * ssim_deficit_visible(
-                    &original[..n],
-                    &reconstructed[..n],
-                    pixel_width,
-                    visible_width,
-                    visible_height,
-                )
-        }
-    };
     let mut rate = luma.rate;
-    for c in [0usize, 2] {
-        let factor = if c == 0 { factor_x } else { factor_b };
-        combine_error(
-            &coeffs[c][..n],
-            &coeff_error[1][..n],
-            factor,
-            &mut combined_error[..n],
-        );
-        rate += unsafe {
-            quantize(
-                &combined_error[..n],
-                &inverse_matrices[c][..n],
-                &matrices[c][..n],
-                quant_scales[c],
-                quantization.dequant_bias[c],
-                &thresholds[c],
-                width,
-                height,
-                half,
-                cx,
-                cy,
-                &mut coeff_error[c][..n],
-                rate_log2_lut,
-                scan_pos,
-            )
-        };
+    if quantization.mode != ReconMode::Learned {
+        for c in [0usize, 2] {
+            let factor = if c == 0 { factor_x } else { factor_b };
+            combine_error(
+                &coeffs[c][..n],
+                &coeff_error[1][..n],
+                factor,
+                &mut combined_error[..n],
+            );
+            rate += unsafe {
+                quantize(
+                    &combined_error[..n],
+                    &inverse_matrices[c][..n],
+                    &matrices[c][..n],
+                    quant_scales[c],
+                    quantization.dequant_bias[c],
+                    &thresholds[c],
+                    width,
+                    height,
+                    half,
+                    cx,
+                    cy,
+                    &mut coeff_error[c][..n],
+                    rate_log2_lut,
+                    scan_pos,
+                    &mut [],
+                )
+            };
+        }
     }
-
     let mut distortion = 0.0f32;
     for c in 0..3 {
         let (error, channel): (&[f32], f32) = match c {
@@ -1430,20 +1537,14 @@ pub(crate) fn recon_chroma_phase_with_kernels(
                     &coeff_error[c][..n],
                     &mut spatial_error[..n],
                 );
-                let plane = opsin.plane(c);
-                unsafe {
-                    prepare_reconstruction(
-                        plane,
-                        px,
-                        py,
-                        pixel_width,
-                        pixel_height,
+                let channel = scoring.channel_weights[c]
+                    * kernels.channel_ssim(
+                        opsin.plane(c),
+                        footprint,
                         &spatial_error[..n],
-                        &mut original[..n],
-                        &mut reconstructed[..n],
+                        original,
+                        reconstructed,
                     );
-                }
-                let channel = channel_ssim(c, &original[..n], &reconstructed[..n]);
                 (&spatial_error[..n], channel)
             }
         };
@@ -1682,42 +1783,39 @@ pub(crate) fn rgb_hue_chroma_edge_loss_strided(
     loss
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_reconstruction_scalar(
-    plane: &Plane<f32>,
-    px: usize,
-    py: usize,
-    pixel_width: usize,
-    pixel_height: usize,
-    error: &[f32],
-    original: &mut [f32],
-    reconstructed: &mut [f32],
-) {
-    let n = pixel_width
-        .checked_mul(pixel_height)
-        .expect("reconstruction size overflow");
-    assert!(error.len() >= n && original.len() >= n && reconstructed.len() >= n);
-    let (image_width, image_height) = (plane.xsize(), plane.ysize());
-    assert!(image_width != 0 && image_height != 0);
-    let source_x = px.min(image_width - 1);
-    let copied = pixel_width.min(image_width - source_x);
-    for (y, ((original_row, reconstructed_row), error_row)) in original
-        .chunks_exact_mut(pixel_width)
-        .zip(reconstructed.chunks_exact_mut(pixel_width))
-        .zip(error.chunks_exact(pixel_width))
-        .take(pixel_height)
-        .enumerate()
-    {
-        let source = plane.row(py.saturating_add(y).min(image_height - 1));
-        original_row[..copied].copy_from_slice(&source[source_x..source_x + copied]);
-        original_row[copied..].fill(source[image_width - 1]);
-        for ((output, &value), &delta) in reconstructed_row
-            .iter_mut()
-            .zip(original_row.iter())
-            .zip(error_row.iter())
-        {
-            *output = value - delta;
+impl ReconKernels<'_> {
+    // Full windows read the source directly. Form the reconstructed
+    // samples in registers while computing the same two SSIM moments.
+    fn channel_ssim(
+        &self,
+        plane: &Plane<f32>,
+        footprint: Footprint,
+        error: &[f32],
+        original: &mut [f32],
+        reconstructed: &mut [f32],
+    ) -> f32 {
+        if footprint.visible_width == 0 || footprint.visible_height == 0 {
+            return 0.0;
         }
+        let (source, stride) = footprint.pixels(plane, original);
+        if footprint.is_full() {
+            // SAFETY: The selected kernel is supported on this machine.
+            return unsafe {
+                (self.ssim)(source, stride, error, footprint.width, footprint.height)
+            };
+        }
+        // Preserve the clipped-window arithmetic at image edges.
+        let n = footprint.width * footprint.height;
+        for ((r, &o), &e) in reconstructed[..n].iter_mut().zip(source).zip(error) {
+            *r = o - e;
+        }
+        ssim_deficit_visible(
+            source,
+            &reconstructed[..n],
+            stride,
+            footprint.visible_width,
+            footprint.visible_height,
+        )
     }
 }
 
@@ -1737,10 +1835,12 @@ pub(crate) fn recon_quantize_scalar<const BIASED: bool, const COMPUTE_RATE: bool
     coeff_error: &mut [f32],
     rate_log2_lut: &RateLog2Lut,
     scan_pos: &[u32],
+    levels: &mut [i32],
 ) -> f32 {
     let n = width
         .checked_mul(height)
         .expect("coefficient size overflow");
+    assert!(levels.is_empty() || (!COMPUTE_RATE && levels.len() >= n));
     assert!(coeff.len() >= n && inv.len() >= n && matrix.len() >= n && coeff_error.len() >= n);
     // Errors return to the coefficient domain through the forward matrix:
     // `(scaled - level) * matrix / quant_scale`, no per-coefficient division.
@@ -1764,6 +1864,9 @@ pub(crate) fn recon_quantize_scalar<const BIASED: bool, const COMPUTE_RATE: bool
             .enumerate()
         {
             if x < cx && y < cy {
+                if !levels.is_empty() {
+                    levels[y * width + x] = 0;
+                }
                 *error = 0.0;
                 continue;
             }
@@ -1779,6 +1882,9 @@ pub(crate) fn recon_quantize_scalar<const BIASED: bool, const COMPUTE_RATE: bool
             } else {
                 0.0
             };
+            if !levels.is_empty() {
+                levels[y * width + x] = quantized as i32;
+            }
             let to_coefficient = forward * inv_scale;
             *error = if BIASED {
                 (scaled - bias.level_f32(quantized)) * to_coefficient
@@ -1801,43 +1907,53 @@ pub(crate) fn recon_quantize_scalar<const BIASED: bool, const COMPUTE_RATE: bool
         + R_ZERO * visited_zeros(nonzero, max_scan, cx, cy)
 }
 
-pub(crate) fn ssim_deficit(orig: &[f32], recon: &[f32], width: usize, height: usize) -> f32 {
-    validate_ssim_inputs(orig, recon, width, height);
-    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        return unsafe { crate::avx::ssim_deficit_avx2(orig, recon, width, height) };
-    }
-    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
-    {
-        return unsafe { crate::neon::ssim_deficit_neon(orig, recon, width, height) };
-    }
-    #[allow(unreachable_code)]
-    ssim_deficit_scalar_kernel(orig, recon, width, height)
-}
-
 unsafe fn ssim_deficit_dispatch_kernel(
     orig: &[f32],
+    stride: usize,
     recon: &[f32],
     width: usize,
     height: usize,
 ) -> f32 {
-    ssim_deficit(orig, recon, width, height)
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        return unsafe {
+            crate::avx::ssim_deficit_avx2::<true>(orig, stride, recon, width, height)
+        };
+    }
+    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+    {
+        return unsafe {
+            crate::neon::ssim_deficit_neon::<true>(orig, stride, recon, width, height)
+        };
+    }
+    #[allow(unreachable_code)]
+    ssim_deficit_scalar_kernel::<true>(orig, stride, recon, width, height)
 }
 
 #[cfg(test)]
 pub(crate) fn ssim_deficit_scalar(orig: &[f32], recon: &[f32], width: usize, height: usize) -> f32 {
-    validate_ssim_inputs(orig, recon, width, height);
-    ssim_deficit_scalar_kernel(orig, recon, width, height)
+    ssim_deficit_scalar_kernel::<false>(orig, width, recon, width, height)
 }
 
-pub(crate) fn validate_ssim_inputs(orig: &[f32], recon: &[f32], width: usize, height: usize) {
+pub(crate) fn validate_ssim_inputs(
+    orig: &[f32],
+    stride: usize,
+    recon: &[f32],
+    width: usize,
+    height: usize,
+) {
     let n = width.checked_mul(height).expect("SSIM dimensions overflow");
     assert!(width != 0 && height != 0);
     assert!(width.is_multiple_of(8) && height.is_multiple_of(8));
-    assert!(orig.len() >= n && recon.len() >= n);
+    assert!(stride >= width && recon.len() >= n);
+    let source_len = (height - 1)
+        .checked_mul(stride)
+        .and_then(|offset| offset.checked_add(width))
+        .expect("SSIM source dimensions overflow");
+    assert!(orig.len() >= source_len);
 }
 
-/// [`ssim_deficit`] over the leading `width × height` window of
+/// SSIM deficit over the leading `width × height` window of
 /// `stride`-wide planes, any size: windows clipped by the right/bottom edge
 /// take their statistics from the pixels they hold and are weighted by that
 /// count, so whole windows score exactly as the 8-aligned kernel does.
@@ -1909,7 +2025,15 @@ pub(crate) fn ssim_deficit_visible(
     deficit
 }
 
-fn ssim_deficit_scalar_kernel(orig: &[f32], recon: &[f32], width: usize, height: usize) -> f32 {
+fn ssim_deficit_scalar_kernel<const FROM_ERROR: bool>(
+    orig: &[f32],
+    stride: usize,
+    recon: &[f32],
+    width: usize,
+    height: usize,
+) -> f32 {
+    validate_ssim_inputs(orig, stride, recon, width, height);
+    let sample = |o, r| if FROM_ERROR { o - r } else { r };
     const C1: f32 = 1e-4;
     const C2: f32 = 9e-4;
     const ONE_OVER_64: f32 = 1.0 / 64.0;
@@ -1918,38 +2042,32 @@ fn ssim_deficit_scalar_kernel(orig: &[f32], recon: &[f32], width: usize, height:
         for window_x in 0..width / 8 {
             let (x0, y0) = (window_x * 8, window_y * 8);
             let base_index = y0 * width + x0;
-            let base_orig = orig[base_index];
-            let base_recon = recon[base_index];
+            let base_orig = orig[y0 * stride + x0];
+            let base_recon = sample(base_orig, recon[base_index]);
             let (mut sum_orig_delta, mut sum_recon_delta) = (0.0f32, 0.0f32);
-            for (orig_row, recon_row) in orig
-                .chunks_exact(width)
-                .zip(recon.chunks_exact(width))
-                .skip(y0)
-                .take(8)
-            {
-                for (&orig_value, &recon_value) in orig_row[x0..x0 + 8]
-                    .iter()
-                    .zip(recon_row[x0..x0 + 8].iter())
-                {
+            for row in 0..8 {
+                let y = y0 + row;
+                let i = y * stride + x0;
+                let j = y * width + x0;
+                let orig8: &[f32; 8] = orig[i..i + 8].try_into().unwrap();
+                let recon8: &[f32; 8] = recon[j..j + 8].try_into().unwrap();
+                for (&orig_value, &recon_value) in orig8.iter().zip(recon8.iter()) {
                     sum_orig_delta += orig_value - base_orig;
-                    sum_recon_delta += recon_value - base_recon;
+                    sum_recon_delta += sample(orig_value, recon_value) - base_recon;
                 }
             }
             let mean_orig = base_orig + sum_orig_delta * ONE_OVER_64;
             let mean_recon = base_recon + sum_recon_delta * ONE_OVER_64;
             let (mut var_orig, mut var_recon, mut covariance) = (0.0f32, 0.0f32, 0.0f32);
-            for (orig_row, recon_row) in orig
-                .chunks_exact(width)
-                .zip(recon.chunks_exact(width))
-                .skip(y0)
-                .take(8)
-            {
-                for (&orig_value, &recon_value) in orig_row[x0..x0 + 8]
-                    .iter()
-                    .zip(recon_row[x0..x0 + 8].iter())
-                {
+            for row in 0..8 {
+                let y = y0 + row;
+                let i = y * stride + x0;
+                let j = y * width + x0;
+                let orig8: &[f32; 8] = orig[i..i + 8].try_into().unwrap();
+                let recon8: &[f32; 8] = recon[j..j + 8].try_into().unwrap();
+                for (&orig_value, &recon_value) in orig8.iter().zip(recon8.iter()) {
                     let centered_orig = orig_value - mean_orig;
-                    let centered_recon = recon_value - mean_recon;
+                    let centered_recon = sample(orig_value, recon_value) - mean_recon;
                     var_orig = fmla(centered_orig, centered_orig, var_orig);
                     var_recon = fmla(centered_recon, centered_recon, var_recon);
                     covariance = fmla(centered_orig, centered_recon, covariance);
@@ -1967,6 +2085,32 @@ fn ssim_deficit_scalar_kernel(orig: &[f32], recon: &[f32], width: usize, height:
     deficit
 }
 
+/// Check the strided error kernel against the same backend's
+/// contiguous reconstruction, including a short final source row.
+#[cfg(test)]
+pub(crate) fn check_strided_ssim(from_error: SsimDeficitFn, contiguous: SsimDeficitFn) {
+    for (width, height) in [(8, 8), (8, 32), (16, 8), (32, 32), (64, 64)] {
+        let stride = width + 5;
+        let mut source = vec![f32::NAN; (height - 1) * stride + width];
+        let mut orig = Vec::new();
+        let mut error = Vec::new();
+        let mut recon = Vec::new();
+        for i in 0..width * height {
+            let value = ((i * 893 + 71) % 997) as f32 * 0.001 - 0.25;
+            let e = ((i * 17 % 31) as f32 - 15.0) * 0.00137;
+            source[i / width * stride + i % width] = value;
+            orig.push(value);
+            error.push(e);
+            recon.push(value - e);
+        }
+        // SAFETY: Callers check SIMD availability before passing kernels.
+        let expected = unsafe { contiguous(&orig, width, &recon, width, height) };
+        let actual = unsafe { from_error(&source, stride, &error, width, height) };
+        assert!(expected.is_finite());
+        assert_eq!(actual.to_bits(), expected.to_bits(), "{width}x{height}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1974,6 +2118,18 @@ mod tests {
         select_combine_error_fn, select_rgb_hue_chroma_edge_loss_fn, ssim_deficit_scalar,
         validate_ssim_inputs,
     };
+
+    #[test]
+    fn nonzero_header_matches_float_lookup_at_table_boundary() {
+        use super::{R_HEADER, R_NZ_BASE, model_bits, rate_log2_lut, rate_log2_with_lut};
+        // No magnitude bits or visited zeros. Exercise every table entry
+        // and the larger counts that need an explicit logarithm.
+        for n in 0..=4096 {
+            let expected =
+                n as f32 * R_NZ_BASE + R_HEADER * rate_log2_with_lut(rate_log2_lut(), n as f32);
+            assert_eq!(model_bits(n, 0.0, 0, 8, 8).to_bits(), expected.to_bits());
+        }
+    }
 
     fn pseudo_random_plane(n: usize, seed: usize) -> Vec<f32> {
         (0..n)
@@ -2115,7 +2271,7 @@ mod tests {
                 let input = ReconDistInput {
                     idct: &idct,
                     quantization: ReconQuantization {
-                        compute_rate: true,
+                        mode: super::ReconMode::Fixed,
                         rate_log2_lut: rate_log2_lut(),
                         coeffs: [&coeffs[0], &coeffs[1], &coeffs[2]],
                         inverse_matrices: [&inverse; 3],
@@ -2192,7 +2348,7 @@ mod tests {
                     let mut input = ReconDistInput {
                         idct: &idct,
                         quantization: ReconQuantization {
-                            compute_rate: true,
+                            mode: super::ReconMode::Fixed,
                             rate_log2_lut: rate_log2_lut(),
                             coeffs: [&coeffs[0], &coeffs[1], &coeffs[2]],
                             inverse_matrices: [&inverse; 3],
@@ -2225,9 +2381,9 @@ mod tests {
                     for kernel in kernels {
                         let mut expected = [[-123.0; 4096]; 8];
                         let mut actual = expected;
-                        input.quantization.compute_rate = true;
+                        input.quantization.mode = super::ReconMode::Fixed;
                         let full = kernel(&mut expected, &input, &error);
-                        input.quantization.compute_rate = false;
+                        input.quantization.mode = super::ReconMode::ErrorOnly;
                         let without_rate = kernel(&mut actual, &input, &error);
                         assert_eq!(without_rate.rate, 0.0);
                         assert_eq!(without_rate.distortion.to_bits(), full.distortion.to_bits());
@@ -2277,7 +2433,7 @@ mod tests {
         let mut input = ReconDistInput {
             idct: &idct,
             quantization: ReconQuantization {
-                compute_rate: true,
+                mode: super::ReconMode::Fixed,
                 rate_log2_lut: rate_log2_lut(),
                 coeffs: [&coeffs[0], &coeffs[1], &coeffs[2]],
                 inverse_matrices: [&inverse; 3],
@@ -2433,6 +2589,107 @@ mod tests {
     }
 
     #[test]
+    fn learned_levels_and_errors_match_separate_quantizers() {
+        let coding = crate::group::selected_quantize_block_ac_fn();
+        let kernel = super::recon_quantize_error_fn();
+        for (cx, cy) in [(1, 1), (1, 2), (2, 1), (4, 4), (8, 4), (8, 8)] {
+            let (width, height) = (cx * 8, cy * 8);
+            let n = width * height;
+            for (c, qac, qm) in [
+                (0, 1.0, 1.0),
+                (1, 1.0, 1.0),
+                (2, 1.0, 1.0),
+                (0, 2.5, 0.75),
+                (2, 7.0, 1.25),
+            ] {
+                let bias = crate::group::DequantBias::DEFAULT[c];
+                let thresholds = crate::group::quantize_ac_thresholds_scaled(c, cx, cy, 2.0, qm);
+                let coeff: Vec<_> = (0..n)
+                    .map(|i| {
+                        let t = thresholds[2 * usize::from(i / width >= height / 2)
+                            + usize::from(i % width >= width / 2)];
+                        let x = [
+                            0.0,
+                            0.5,
+                            1.5,
+                            2.5,
+                            t.next_down(),
+                            t,
+                            t.next_up(),
+                            32.5,
+                            65537.0,
+                        ][i % 9];
+                        if i % 2 == 0 { x } else { -x }
+                    })
+                    .collect();
+                let inv: Vec<f32> = (0..n)
+                    .map(|i| {
+                        if qm == 1.0 {
+                            1.0
+                        } else {
+                            0.01 + (i % 7) as f32 * 0.15
+                        }
+                    })
+                    .collect();
+                let matrix: Vec<_> = inv.iter().map(|v| 1.0 / v).collect();
+                let mut expected = vec![0; n];
+                coding(&coeff, c, &inv, 1, qac, qm, 2.0, cx, cy, &mut expected);
+                for row in expected.chunks_exact_mut(width).take(cy) {
+                    row[..cx].fill(0);
+                }
+                let mut errors = vec![0.0; n];
+                super::recon_quantize_scalar::<true, false>(
+                    &coeff,
+                    &inv,
+                    &matrix,
+                    qac * qm,
+                    bias,
+                    &thresholds,
+                    width,
+                    height,
+                    width / 2,
+                    cx,
+                    cy,
+                    &mut errors,
+                    super::rate_log2_lut(),
+                    &[],
+                    &mut [],
+                );
+                let mut levels = vec![-123; n];
+                let mut actual = vec![-123.0; n];
+                // SAFETY: the selector checks the kernel's required target features.
+                unsafe {
+                    kernel(
+                        &coeff,
+                        &inv,
+                        &matrix,
+                        qac * qm,
+                        bias,
+                        &thresholds,
+                        width,
+                        height,
+                        width / 2,
+                        cx,
+                        cy,
+                        &mut actual,
+                        super::rate_log2_lut(),
+                        &[],
+                        &mut levels,
+                    );
+                }
+                assert_eq!(levels, expected, "channel {c}, {width}x{height}");
+                for (i, (got, want)) in actual.iter().zip(&errors).enumerate() {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "channel {c}, {width}x{height}, coefficient {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rate_free_quantize_error_kernels_match_scalar_bits() {
         let mut kernels: Vec<(&str, super::ReconQuantizeFn)> =
             vec![("selected", super::recon_quantize_error_fn())];
@@ -2515,6 +2772,7 @@ mod tests {
                     &mut expected,
                     super::rate_log2_lut(),
                     &[],
+                    &mut [],
                 );
                 for &(name, kernel) in &kernels {
                     let mut actual = vec![-123.0; n];
@@ -2535,6 +2793,7 @@ mod tests {
                             &mut actual,
                             super::rate_log2_lut(),
                             &[],
+                            &mut [],
                         );
                     }
                     // NaN sign and payload are unspecified; every other bit must match.
@@ -2618,13 +2877,29 @@ mod tests {
     }
 
     #[test]
+    fn scalar_strided_ssim_matches_reconstruction() {
+        super::check_strided_ssim(
+            super::ssim_deficit_scalar_kernel::<true>,
+            super::ssim_deficit_scalar_kernel::<false>,
+        );
+    }
+
+    #[test]
     fn ssim_rejects_invalid_shapes() {
         assert!(
-            std::panic::catch_unwind(|| validate_ssim_inputs(&[0.0; 63], &[0.0; 64], 8, 8))
+            std::panic::catch_unwind(|| validate_ssim_inputs(&[0.0; 70], 9, &[0.0; 64], 8, 8))
                 .is_err()
         );
         assert!(
-            std::panic::catch_unwind(|| validate_ssim_inputs(&[0.0; 64], &[0.0; 64], 7, 8))
+            std::panic::catch_unwind(|| validate_ssim_inputs(&[0.0; 64], 7, &[0.0; 64], 8, 8))
+                .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(|| validate_ssim_inputs(&[0.0; 63], 8, &[0.0; 64], 8, 8))
+                .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(|| validate_ssim_inputs(&[0.0; 64], 8, &[0.0; 64], 7, 8))
                 .is_err()
         );
     }

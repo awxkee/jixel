@@ -106,6 +106,10 @@ struct GroupRates {
     /// and after the last.
     snaps: [Vec<WpState>; 3],
     cell_bits: [Vec<f32>; 3],
+    /// From the current scan row up to this exclusive end, each saved row
+    /// agrees with its starting predictor state. A capped walk can leave
+    /// the next row's records stale. The scan never moves up in a tile.
+    valid_until: [usize; 3],
 }
 
 impl GroupRates {
@@ -152,10 +156,25 @@ impl GroupRates {
         for m in moved..3 {
             let (refs, n) = self.refs(m);
             let snaps = &self.snaps[m];
+            let rows = self.span(m, moved, y);
+            // Later planes use the edit only as a reference, at (x, y)
+            // and its right, lower and lower-right neighbors. Their own
+            // weighted predictions do not depend on the reference.
+            let changed = if m > moved && rows.end <= self.valid_until[m] {
+                x..(x + 2).min(self.w)
+            } else {
+                cols.clone()
+            };
             wp.clone_from(&snaps[y - self.row0]);
-            for row in self.span(m, moved, y) {
+            for row in rows {
                 let next = &snaps[row + 1 - self.row0];
-                wp.enter_row(next, row, cols.start);
+                let old = &self.cell_bits[m][(row - self.row0) * self.w..];
+                // Keep the original f64 accumulation order even for cells
+                // whose price is unchanged.
+                for &bits in &old[cols.start..changed.start] {
+                    delta += f64::from(bits);
+                }
+                wp.enter_row(next, row, changed.start);
                 learned_row_bits(
                     levels.plane(CHAN_OF[m]).as_slice(),
                     self.w,
@@ -166,44 +185,67 @@ impl GroupRates {
                     cost,
                     wp,
                     row,
-                    cols.clone(),
+                    changed.clone(),
                     |_, bits| delta += f64::from(bits),
                 );
-                wp.leave_row(next, row, cols.end);
-                delta -= self.cell_bits[m][(row - self.row0) * self.w..][cols.clone()]
-                    .iter()
-                    .map(|&b| f64::from(b))
-                    .sum::<f64>();
+                wp.leave_row(next, row, changed.end);
+                for &bits in &old[changed.end..cols.end] {
+                    delta += f64::from(bits);
+                }
+                delta -= old[cols.clone()].iter().map(|&b| f64::from(b)).sum::<f64>();
             }
         }
         delta
     }
 
-    /// Refresh whole rows from row `first` of every plane from modular
-    /// channel `moved` on. With `rejoin`, stop where the predictor state
-    /// meets the stored one past the rows the move reaches, or a few rows on.
+    /// Initialize all rows, or refresh after a committed edit at (x, first).
+    /// Stop where the predictor state meets the stored one past the rows
+    /// the move reaches, or a few rows on.
     fn walk(
         &mut self,
         levels: &Image3S,
         moved: usize,
         first: usize,
-        rejoin: bool,
+        edit_x: Option<usize>,
         rates: &LearnedDcRates<'_>,
         cost: &LearnedCost,
     ) {
         let (w, row0) = (self.w, self.row0);
+        let x = edit_x.unwrap_or(0);
         for m in moved..3 {
             let must = self.span(m, moved, first).end;
-            let last = if rejoin {
+            let valid = self.valid_until[m];
+            // A reference-only edit always rejoins at `must` if both
+            // transitions are current. No predictor snapshots need updating.
+            let reference_only = m > moved && must <= valid;
+            let last = if reference_only {
+                must
+            } else if edit_x.is_some() {
                 (must + COMMIT_EXTRA_ROWS).min(self.row1)
             } else {
                 self.row1
             };
+            let end = if reference_only { (x + 2).min(w) } else { w };
+            let mut valid_until = if reference_only { valid } else { last };
             let mut snaps = std::mem::take(&mut self.snaps[m]);
             let mut cell_bits = std::mem::take(&mut self.cell_bits[m]);
             let mut wp = snaps[first - row0].clone();
             let (refs, n) = self.refs(m);
             for row in first..last {
+                // A row reads only its own prefix and at most two columns
+                // ahead in earlier rows (top_right_right). Resume from the
+                // saved prefix unless a prior walk left a stale boundary.
+                let start = if row >= valid {
+                    0
+                } else if m == moved {
+                    x.saturating_sub(2 * (row - first))
+                } else {
+                    x
+                };
+                let next = &mut snaps[row + 1 - row0];
+                if start != 0 {
+                    wp.enter_row(next, row, start);
+                }
                 let out = &mut cell_bits[(row - row0) * w..(row + 1 - row0) * w];
                 learned_row_bits(
                     levels.plane(CHAN_OF[m]).as_slice(),
@@ -215,14 +257,20 @@ impl GroupRates {
                     cost,
                     &mut wp,
                     row,
-                    0..w,
+                    start..end,
                     |x, bits| out[x] = bits,
                 );
-                if rejoin && row + 1 >= must && snaps[row + 1 - row0] == wp {
+                if reference_only {
+                    wp.leave_row(next, row, end);
+                    continue;
+                }
+                if edit_x.is_some() && row + 1 >= must && *next == wp {
+                    valid_until = valid.max(row + 1);
                     break;
                 }
-                snaps[row + 1 - row0].clone_from(&wp);
+                next.clone_from(&wp);
             }
+            self.valid_until[m] = valid_until;
             self.snaps[m] = snaps;
             self.cell_bits[m] = cell_bits;
         }
@@ -247,8 +295,9 @@ impl GroupRates {
             row1: h,
             snaps: std::array::from_fn(|_| vec![WpState::with_params(w, rates.wp_params); h + 1]),
             cell_bits: std::array::from_fn(|_| vec![0.0; w * h]),
+            valid_until: [0; 3],
         };
-        this.walk(levels, 0, 0, false, rates, cost);
+        this.walk(levels, 0, 0, None, rates, cost);
         this
     }
 
@@ -268,6 +317,7 @@ impl GroupRates {
             cell_bits: std::array::from_fn(|m| {
                 self.cell_bits[m][held.start * self.w..held.end * self.w].to_vec()
             }),
+            valid_until: [row1; 3],
         }
     }
 }
@@ -524,6 +574,7 @@ fn polish_tile(
     let mut base_d = state.deficit64();
     let mut cv_base = f64::from(judge.deficit());
     let mut cp = Ssimulacra2Checkpoint::default();
+    let mut saved_rect = None;
     let mut cv_cp = CvvdpCheckpoint::default();
     let mut patch = Patch::default();
     let mut wp = WpState::new(1);
@@ -587,7 +638,14 @@ fn polish_tile(
                         let rect = pixels.prepare(frame, fx, fy, &mut patch);
                         if let Some(rect) = rect {
                             pixels.apply(frame, &patch, 1.0);
-                            state.update_checkpointed(&pixels.recon, rect, &mut cp);
+                            // Rejected trials restore the same metric state.
+                            // Reuse its snapshot only for an identical footprint.
+                            if saved_rect == Some(rect) {
+                                state.update_region(&pixels.recon, (0, 0), rect);
+                            } else {
+                                state.update_checkpointed(&pixels.recon, rect, &mut cp);
+                                saved_rect = Some(rect);
+                            }
                             let d = state.deficit64();
                             // ColorVideoVDP only sees what SSIMULACRA2 accepts.
                             if d - base_d + lambda * dbits < 0.0 {
@@ -599,6 +657,7 @@ fn polish_tile(
                                 ));
                                 if cv_d - cv_base + cv_lambda * dbits < 0.0 {
                                     accept = true;
+                                    saved_rect = None;
                                     base_d = d;
                                     cv_base = cv_d;
                                 } else {
@@ -616,7 +675,7 @@ fn polish_tile(
                                     pixels.dec.plane_row_mut(k, y - cell0.1)[x - cell0.0] = v[k];
                                 }
                             }
-                            group_rates.walk(&levels, m, ly, true, rates, cost);
+                            group_rates.walk(&levels, m, ly, Some(lx), rates, cost);
                             moves.push((g, c, lx, ly, new));
                             break;
                         }
@@ -746,6 +805,96 @@ pub(crate) fn run(
 mod tests {
     use super::*;
     use crate::dc_group_data::STRATEGY_DCT32X32;
+
+    #[test]
+    fn partial_rate_updates_match_whole_rows_across_capped_walks() {
+        use crate::entropy::{
+            Histogram, Token, build_ans_code_parts, build_entropy_code_no_cluster,
+        };
+        use crate::ma_tree::{LearnedTree, MaNode};
+        use crate::weighted_predictor::WpParams;
+
+        let mut code = build_entropy_code_no_cluster(&[Token::new(0, 0)], 1, &mut Vec::new());
+        let mut hist = Histogram::new();
+        for symbol in 0..64 {
+            for _ in symbol..64 {
+                hist.add(symbol);
+            }
+        }
+        code.ans_histograms = build_ans_code_parts(&[hist], false).0;
+        code.use_prefix_code = false;
+        let cost = LearnedCost::new(&code).unwrap();
+        let split = |prop, gt, le| MaNode::Split {
+            prop,
+            val: 0,
+            gt,
+            le,
+        };
+        // Exercise both reference planes, WP errors and top_right_right.
+        let tree = LearnedTree {
+            nodes: vec![
+                split(19, 1, 2),
+                split(23, 3, 4),
+                split(15, 4, 3),
+                MaNode::Leaf { pred: 6, offset: 0 },
+                MaNode::Leaf {
+                    pred: 13,
+                    offset: 0,
+                },
+            ],
+            est_bits: 0.0,
+            flat_bits: 0.0,
+        };
+        let mut saw_boundary = false;
+        for wp_params in WpParams::PRESETS {
+            let rates = LearnedDcRates {
+                tree: &tree,
+                leaf_ctx: &[0; 5],
+                offsets: &[0; 5],
+                code: &code,
+                wp_params,
+            };
+            for (w, h, rows) in [(1, 7, 0..7), (37, 41, 2..34), (128, 22, 0..22)] {
+                let mut levels = Image3S::new(w, h);
+                for c in 0..3 {
+                    for (i, v) in levels.plane_mut(c).as_mut_slice().iter_mut().enumerate() {
+                        *v = ((i * 37 + i / 5 + c * 71) % 103) as i16 - 51;
+                    }
+                }
+                let base = GroupRates::new(&levels, 1, &rates, &cost);
+                let mut fast = base.window(rows.clone());
+                let mut full = base.window(rows.clone());
+                let mut wp = WpState::new(w);
+                // Gaps force later trials across a previous commit's row cap.
+                for y in rows.clone().filter(|&y| (y - rows.start) % 10 < 5) {
+                    for x in [0, w / 2, w - 1] {
+                        for (m, &c) in CHAN_OF.iter().enumerate() {
+                            let level = &mut levels.plane_row_mut(c, y)[x];
+                            *level += if (x + y + c).is_multiple_of(2) { 1 } else { -1 };
+                            if c < 2 {
+                                for model in [&mut fast, &mut full] {
+                                    model.wide[c][y * w + x] = i32::from(*level);
+                                }
+                            }
+                            // Invalidate every row to force the original full
+                            // price window and whole-row commit in this model.
+                            full.valid_until = [0; 3];
+                            saw_boundary |= fast.span(m, m, y).end > fast.valid_until[m];
+                            let a = fast.price(&levels, m, x, y, &rates, &cost, &mut wp);
+                            let b = full.price(&levels, m, x, y, &rates, &cost, &mut wp);
+                            assert_eq!(a.to_bits(), b.to_bits());
+                            for model in [&mut fast, &mut full] {
+                                model.walk(&levels, m, y, Some(x), &rates, &cost);
+                            }
+                            assert!(fast.snaps == full.snaps);
+                            assert_eq!(fast.cell_bits, full.cell_bits);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_boundary);
+    }
 
     #[test]
     fn clipped_patch_accumulation_and_rollback_match_scalar() {

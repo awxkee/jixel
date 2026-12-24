@@ -368,6 +368,17 @@ pub(super) fn encode_frame_vardct(
             best_bits = bits;
         }
     }
+    // Without glyphs the no-tiles variant is the unpatched image, with
+    // precisely the same spline and dot selection. It has already been
+    // prepared for the final comparison. Any win at the stricter tile
+    // margin also wins there, outside the dense recheck band.
+    #[cfg(feature = "splines")]
+    if stage.is_some() && race_unpatched && glyphs.is_none() {
+        drop(xyb);
+        drop(spline_candidates);
+        let best = pick(best, Some(best_bits), None, scratch)?;
+        return best.encode(ctx, scratch, distance, alpha, coeff_shifts, writer);
+    }
     let mut original = Some(xyb);
     let input = if defer_unpatched {
         Cow::Borrowed(original.as_ref().unwrap())

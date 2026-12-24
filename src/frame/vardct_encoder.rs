@@ -1054,7 +1054,7 @@ fn encode_frame_core_inner(
             .steal_map(scratch, ac_tasks.len(), |t, scratch| {
                 let (dc_idx, gx, gy) = ac_tasks[t];
                 let (dc_gx, dc_gy) = group_coords[dc_idx];
-                let (p, local, source_b, stats, capture) = process_ac_group(
+                let (p, local, source_b, stats, capture, cmap) = process_ac_group(
                     ctx,
                     scratch,
                     opsin,
@@ -1084,7 +1084,7 @@ fn encode_frame_core_inner(
                 if let (Some(target), Some((image, _))) = (&target, capture) {
                     paste_group(&mut target.lock().unwrap(), &dim, p.group_idx, &image);
                 }
-                (dc_idx, gx, gy, p, local, source_b, stats)
+                (dc_idx, gx, gy, p, local, source_b, stats, cmap)
             })
     };
 
@@ -1092,7 +1092,10 @@ fn encode_frame_core_inner(
     // Adopt the first group's buffers instead of allocating an empty tally.
     // Fast and progressive frames never allocate aggregate order statistics.
     let mut order_stats: Option<crate::coeff_order::OrderStats> = None;
-    for (dc_idx, gx, gy, p, local, source, stats) in results {
+    for (dc_idx, gx, gy, p, local, source, stats, cmap) in results {
+        if let Some(tiles) = cmap {
+            tiles.merge(&mut dc_datas[dc_idx], gx, gy);
+        }
         merge_quant_dc(&mut dc_datas[dc_idx], gx, gy, &local);
         if let Some(source) = source {
             let dc = &mut dc_datas[dc_idx];
@@ -1391,7 +1394,7 @@ fn encode_frame_core_inner(
                 .steal_map(scratch, ac_tasks.len(), |t, scratch| {
                     let (dc_idx, gx, gy) = ac_tasks[t];
                     let (dc_gx, dc_gy) = group_coords[dc_idx];
-                    let (p, local, _, _, capture) = process_ac_group(
+                    let (p, local, _, _, capture, _) = process_ac_group(
                         ctx,
                         scratch,
                         opsin,

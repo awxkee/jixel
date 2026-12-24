@@ -73,7 +73,11 @@ pub(super) fn accumulate_fit_neon(
     target: [f32; 3],
 ) {
     match row.len() {
+        1 => accumulate_fit_fixed_neon(ata, atb, btb, row.first_chunk::<1>().unwrap(), target),
+        2 => accumulate_fit_fixed_neon(ata, atb, btb, row.first_chunk::<2>().unwrap(), target),
         3 => accumulate_fit_fixed_neon(ata, atb, btb, row.first_chunk::<3>().unwrap(), target),
+        4 => accumulate_fit_fixed_neon(ata, atb, btb, row.first_chunk::<4>().unwrap(), target),
+        5 => accumulate_fit_fixed_neon(ata, atb, btb, row.first_chunk::<5>().unwrap(), target),
         6 => accumulate_fit_fixed_neon(ata, atb, btb, row.first_chunk::<6>().unwrap(), target),
         _ => {
             let target = accumulate_energy(btb, target);
@@ -118,8 +122,30 @@ pub(super) fn accumulate_fit_fixed_neon<const N: usize>(
 #[inline]
 #[target_feature(enable = "neon")]
 fn accumulate_fit_rows(ata: &mut FitMatrix, atb: &mut FitTargets, row: &[f64], target: [f64; 3]) {
-    for (i, (out, &value)) in ata.iter_mut().zip(row).enumerate() {
-        add_scaled_neon(&mut out[..=i], &row[..=i], value);
+    // Reuse each group of four inputs across four rows below the diagonal.
+    // Only the diagonal tiles and the final partial tile need short tails.
+    // Each matrix entry still gets one fused update per pixel, in order.
+    let (blocks, tail) = ata[..row.len()].as_chunks_mut::<4>();
+    let (inputs, remaining) = row.as_chunks::<4>();
+    for (i, (block, scales)) in blocks.iter_mut().zip(inputs).enumerate() {
+        for (j, input) in inputs[..i].iter().enumerate() {
+            let start = j * 4;
+            for (out, &scale) in block.iter_mut().zip(scales) {
+                add_scaled_neon(&mut out[start..start + 4], input, scale);
+            }
+        }
+        let diagonal = i * 4;
+        for k in 0..4 {
+            add_scaled_neon(
+                &mut block[k][diagonal..=diagonal + k],
+                &scales[..=k],
+                scales[k],
+            );
+        }
+    }
+    for (i, (out, &scale)) in tail.iter_mut().zip(remaining).enumerate() {
+        let end = inputs.len() * 4 + i;
+        add_scaled_neon(&mut out[..=end], &row[..=end], scale);
     }
     for (out, value) in atb.iter_mut().zip(target) {
         add_scaled_neon(&mut out[..row.len()], row, value);

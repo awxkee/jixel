@@ -52,7 +52,7 @@ struct Split {
 /// original tree still drives learning, estimates, and codestream emission.
 /// Leaf targets embed the original context and predictor, avoiding another
 /// node load and a separate context-table lookup at every pixel.
-pub(super) struct MaLookup {
+pub(crate) struct MaLookup {
     splits: Box<[Split; SPLIT_CAPACITY]>,
     split_count: usize,
     root: u32,
@@ -61,7 +61,7 @@ pub(super) struct MaLookup {
 }
 
 impl MaLookup {
-    pub(super) fn new(tree: &LearnedTree, contexts: &[u32], channel: u32, stream: i32) -> Self {
+    pub(crate) fn new(tree: &LearnedTree, contexts: &[u32], channel: u32, stream: i32) -> Self {
         let mut lookup = Self {
             splits: Box::new([Split::default(); SPLIT_CAPACITY]),
             split_count: 0,
@@ -126,9 +126,8 @@ impl MaLookup {
     }
 
     /// Return the unchanged leaf context and predictor for this channel.
-    #[cfg(test)]
     #[inline]
-    pub(super) fn lookup(&self, properties: &[i32; NUM_MA_PROPS]) -> (u32, u32) {
+    pub(crate) fn lookup(&self, properties: &[i32; NUM_MA_PROPS]) -> (u32, u32) {
         let mut target = self.root;
         while target & LEAF == 0 {
             let split = &self.splits[(target & SPLIT_MASK) as usize];

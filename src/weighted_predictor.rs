@@ -173,19 +173,45 @@ impl WpState {
     }
 
     #[inline]
-    fn floor_log2(x: u64) -> u32 {
+    const fn floor_log2(x: u64) -> u32 {
         debug_assert!(x >= 1);
         63 - x.leading_zeros()
     }
 
     #[inline]
-    fn error_weight(x: u64, maxweight: u32) -> u32 {
+    const fn error_weight(x: u64, maxweight: u32) -> u32 {
         let mut shift = Self::floor_log2(x + 1) as i32 - 5;
         if shift < 0 {
             shift = 0;
         }
         // x < 2^(shift + 6), so the index is below 64 and the mask is a no-op.
         4 + (((maxweight as u64 * WP_DIV[(x >> shift) as usize & 63] as u64) >> shift) as u32)
+    }
+
+    // The default predictor has just two distinct maximum weights.
+    // One combined range check covers all four small error sums.
+    #[inline(always)]
+    fn weights(sums: [u64; 4], w: [u32; 4]) -> [u32; 4] {
+        const N: usize = 512;
+        const {
+            let [_, b, c, d] = WpParams::DEFAULT.w;
+            assert!(b == c && b == d && N.is_power_of_two());
+        }
+        static TABLE: [[u32; N]; 2] = {
+            let mut table = [[0; N]; 2];
+            let mut i = 0;
+            while i < N {
+                table[0][i] = WpState::error_weight(i as u64, WpParams::DEFAULT.w[0]);
+                table[1][i] = WpState::error_weight(i as u64, WpParams::DEFAULT.w[1]);
+                i += 1;
+            }
+            table
+        };
+        if w == WpParams::DEFAULT.w && (sums[0] | sums[1] | sums[2] | sums[3]) < N as u64 {
+            std::array::from_fn(|i| TABLE[usize::from(i != 0)][sums[i] as usize & (N - 1)])
+        } else {
+            std::array::from_fn(|i| WpState::error_weight(sums[i], w[i]))
+        }
     }
 
     #[inline]
@@ -260,13 +286,12 @@ impl WpState {
             self.wp_prop = 0;
             return (n.north, true);
         }
-        let mut weights = [0u32; 4];
-        for i in 0..4 {
-            let s = pred_error(i, pos_n) as u64
+        let sums = std::array::from_fn(|i| {
+            pred_error(i, pos_n) as u64
                 + pred_error(i, pos_ne) as u64
-                + pred_error(i, pos_nw) as u64;
-            weights[i] = Self::error_weight(s, self.params.w[i]);
-        }
+                + pred_error(i, pos_nw) as u64
+        });
+        let weights = Self::weights(sums, self.params.w);
         let an = Self::add_bits(n.north);
         let aw = Self::add_bits(n.west);
         let ane = Self::add_bits(n.north_east);
@@ -534,6 +559,23 @@ impl WpState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_error_weights_match_direct_calculation() {
+        for params in WpParams::PRESETS {
+            for i in 0..=512u64 {
+                for sums in [
+                    [i, i, i, i],
+                    [1, 4, 511, i],
+                    [i, 1 << 24, u32::MAX as u64 * 3, 0],
+                ] {
+                    let expected =
+                        std::array::from_fn(|j| WpState::error_weight(sums[j], params.w[j]));
+                    assert_eq!(WpState::weights(sums, params.w), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn equal_predictions_keep_the_exact_fixed_point_average() {

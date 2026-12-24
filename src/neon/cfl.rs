@@ -41,6 +41,52 @@ pub(crate) fn cfl_rd_cost_neon(
     cfl_rd_cost_bounded_neon(m, s, factor, weight, lambda, bias, 0.0, f32::INFINITY)
 }
 
+#[inline]
+#[target_feature(enable = "neon")]
+fn cost_term(
+    weight: f32,
+    lambda: f32,
+    bias: crate::group::DequantBias,
+) -> impl Fn(float32x4_t) -> float32x4_t {
+    use crate::color_correlation::{CFL_MAGNITUDE_BITS, CFL_NONZERO_BITS};
+    let weight_v = vdupq_n_f32(weight);
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    let nonzero_bits = vdupq_n_f32(lambda * CFL_NONZERO_BITS);
+    let magnitude_bits = vdupq_n_f32(lambda * CFL_MAGNITUDE_BITS);
+    move |residual| {
+        let zero_cost = vmulq_f32(vmulq_f32(weight_v, residual), residual);
+        // Rounding breaks ties away from zero. Compare the magnitude
+        // before rounding so exact half steps reach the next case.
+        let abs = vabsq_f32(residual);
+        let max = vmaxvq_u32(vreinterpretq_u32_f32(abs));
+        if max < 0.5f32.to_bits() {
+            return zero_cost;
+        }
+        if max < 1.5f32.to_bits() {
+            // Coded lanes can only be ±1. Their magnitude log is exactly
+            // zero, and the sign cancels in the squared error.
+            let e = vsubq_f32(abs, vdupq_n_f32(bias.one));
+            let coded = vaddq_f32(vmulq_f32(vmulq_f32(weight_v, e), e), nonzero_bits);
+            let nz = vcgeq_f32(abs, vdupq_n_f32(0.5));
+            return vminq_f32(zero_cost, vbslq_f32(nz, coded, zero_cost));
+        }
+        let level = vrndaq_f32(residual);
+        let coded_err = vsubq_f32(
+            residual,
+            super::ac_strategy::neon_dequantized_level_f32(level, bias),
+        );
+        let abs_level = vabsq_f32(level);
+        // log2(|level|) = log2(1 + (|level| - 1)); only read where level != 0.
+        let log2_level =
+            super::ac_strategy::neon_log2p1_f32(vmaxq_f32(vsubq_f32(abs_level, one), zero));
+        let bits = vfmaq_f32(nonzero_bits, magnitude_bits, log2_level);
+        let coded = vaddq_f32(vmulq_f32(vmulq_f32(weight_v, coded_err), coded_err), bits);
+        let nonzero = vcgtq_f32(abs_level, zero);
+        vminq_f32(zero_cost, vbslq_f32(nonzero, coded, zero_cost))
+    }
+}
+
 /// Coefficients between checks of the running sum against the limit.
 const BOUND_CHECK_COEFFICIENTS: usize = 64;
 
@@ -62,12 +108,8 @@ fn cfl_rd_cost_bounded_neon(
     use crate::color_correlation::{CFL_MAGNITUDE_BITS, CFL_NONZERO_BITS};
     let len = m.len().min(s.len());
     let factor_v = vdupq_n_f32(factor);
-    let weight_v = vdupq_n_f32(weight);
-    let zero = vdupq_n_f32(0.0);
-    let one = vdupq_n_f32(1.0);
-    let nonzero_bits = vdupq_n_f32(lambda * CFL_NONZERO_BITS);
-    let magnitude_bits = vdupq_n_f32(lambda * CFL_MAGNITUDE_BITS);
-    let mut acc = zero;
+    let term = cost_term(weight, lambda, bias);
+    let mut acc = vdupq_n_f32(0.0);
     let (m_chunks, m_tail) = m[..len].as_chunks::<4>();
     let (s_chunks, s_tail) = s[..len].as_chunks::<4>();
     let spans = m_chunks
@@ -77,21 +119,7 @@ fn cfl_rd_cost_bounded_neon(
         for (m, s) in m_span.iter().zip(s_span) {
             let mv = unsafe { vld1q_f32(m.as_ptr()) };
             let sv = unsafe { vld1q_f32(s.as_ptr()) };
-            let residual = vsubq_f32(sv, vmulq_f32(factor_v, mv));
-            let zero_cost = vmulq_f32(vmulq_f32(weight_v, residual), residual);
-            let level = vrndaq_f32(residual);
-            let coded_err = vsubq_f32(
-                residual,
-                super::ac_strategy::neon_dequantized_level_f32(level, bias),
-            );
-            let abs_level = vabsq_f32(level);
-            // log2(|level|) = log2(1 + (|level| - 1)); only read where level != 0.
-            let log2_level =
-                super::ac_strategy::neon_log2p1_f32(vmaxq_f32(vsubq_f32(abs_level, one), zero));
-            let bits = vfmaq_f32(nonzero_bits, magnitude_bits, log2_level);
-            let coded = vaddq_f32(vmulq_f32(vmulq_f32(weight_v, coded_err), coded_err), bits);
-            let nonzero = vcgtq_f32(abs_level, zero);
-            let best = vminq_f32(zero_cost, vbslq_f32(nonzero, coded, zero_cost));
+            let best = term(vsubq_f32(sv, vmulq_f32(factor_v, mv)));
             acc = vaddq_f32(acc, best);
         }
         if vaddvq_f32(acc) + rate > limit {
@@ -129,7 +157,6 @@ fn cfl_rd_cost_vectors_neon<const N: usize>(
     lambda: f32,
     bias: crate::group::DequantBias,
 ) -> [f32; N] {
-    use crate::color_correlation::{CFL_MAGNITUDE_BITS, CFL_NONZERO_BITS};
     assert!(N == 2 || N == 4);
     let len = m.len().min(s.len());
     let factor_v = if N == 2 {
@@ -140,29 +167,9 @@ fn cfl_rd_cost_vectors_neon<const N: usize>(
         // SAFETY: the assertion proves N == 4 in this arm.
         unsafe { vld1q_f32(factors.as_ptr()) }
     };
-    let weight_v = vdupq_n_f32(weight);
     let zero = vdupq_n_f32(0.0);
-    let one = vdupq_n_f32(1.0);
-    let nonzero_bits = vdupq_n_f32(lambda * CFL_NONZERO_BITS);
-    let magnitude_bits = vdupq_n_f32(lambda * CFL_MAGNITUDE_BITS);
-    let cost = |mv, sv, factor_v| {
-        let residual = vsubq_f32(sv, vmulq_f32(factor_v, mv));
-        let zero_cost = vmulq_f32(vmulq_f32(weight_v, residual), residual);
-        let level = vrndaq_f32(residual);
-        let coded_err = vsubq_f32(
-            residual,
-            super::ac_strategy::neon_dequantized_level_f32(level, bias),
-        );
-        let abs_level = vabsq_f32(level);
-        // log2(|level|) = log2(1 + (|level| - 1)); only read where level != 0.
-        let log2_level =
-            super::ac_strategy::neon_log2p1_f32(vmaxq_f32(vsubq_f32(abs_level, one), zero));
-        let bits = vfmaq_f32(nonzero_bits, magnitude_bits, log2_level);
-        let coded = vaddq_f32(vmulq_f32(vmulq_f32(weight_v, coded_err), coded_err), bits);
-        let nonzero = vcgtq_f32(abs_level, zero);
-        // Keep the original zero-versus-coded choice in every lane.
-        vminq_f32(zero_cost, vbslq_f32(nonzero, coded, zero_cost))
-    };
+    let term = cost_term(weight, lambda, bias);
+    let cost = |mv, sv, factor_v| term(vsubq_f32(sv, vmulq_f32(factor_v, mv)));
     // With finite inputs, zero luma makes the squared-error/quantized cost
     // independent of the finite slope, including signed-zero residuals.
     let can_share_zero = weight.is_finite()
@@ -313,6 +320,9 @@ fn cfl_rd_costs_neon_adaptive<const N: usize>(
     bound: Option<(&[f32], usize)>,
 ) {
     assert_eq!(factors.len(), costs.len());
+    if factors.is_empty() {
+        return;
+    }
     let len = m.len().min(s.len());
     let use_batch = factors.len() >= N && len >= 64 && {
         [0, (len / 8) * 4, (len / 4 - 1) * 4].iter().any(|&i| {
@@ -649,6 +659,33 @@ pub(crate) fn apply_cfl_neon(x: &mut [f32], y: &[f32], b: &mut [f32], cmap_facto
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cfl_small_residuals_match_full_price() {
+        use std::arch::aarch64::{vld1q_f32, vst1q_f32};
+
+        if !std::arch::is_aarch64_feature_detected!("neon") {
+            return;
+        }
+        for bias in crate::group::DequantBias::channels(true) {
+            for lambda in [0.0, 0.03032519, 0.5] {
+                // SAFETY: NEON was detected. Each load and store has four lanes.
+                let term = unsafe { super::cost_term(0.6, lambda, bias) };
+                let price = |x: f32, last: f32| {
+                    let lanes = [x, -x, 0.49, last];
+                    let mut out = [0.0; 4];
+                    unsafe { vst1q_f32(out.as_mut_ptr(), term(vld1q_f32(lanes.as_ptr()))) };
+                    out.map(f32::to_bits)
+                };
+                for step in [0.5f32, 1.5] {
+                    for x in [step.next_down(), step, step.next_up()] {
+                        // A larger last lane forces the full price for all four.
+                        assert_eq!(&price(x, 0.0)[..3], &price(x, 2.0)[..3], "x={x}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn apply_cfl_neon_matches_scalar() {
         if !std::arch::is_aarch64_feature_detected!("neon") {

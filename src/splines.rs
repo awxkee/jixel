@@ -70,7 +70,7 @@ pub(crate) use fit::FitScratch;
 #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", feature = "avx")))]
 pub(crate) use geometry::Segments;
 #[cfg(any(
-    target_arch = "aarch64",
+    all(target_arch = "aarch64", any(feature = "neon", test)),
     all(target_arch = "x86_64", feature = "avx"),
     all(any(target_arch = "x86", target_arch = "x86_64"), feature = "sse"),
     all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm")
@@ -98,6 +98,7 @@ type FitScoreFn = fn(&FitMatrix, &[f64], &[f64]) -> (f64, f64);
 pub(crate) struct SplinesContext {
     ridge_row: detect::RidgeRowFn,
     segment_distance: geometry::SegmentDistanceFn,
+    #[cfg(test)]
     render_row: render::RenderRowFn,
     render_tile: render::RenderTileFn,
     continuous_idct: transform::ContinuousIdctFn,
@@ -108,6 +109,7 @@ pub(crate) struct SplinesContext {
     blob_weight_row: fn(BlobWeightRow, i32, &mut [f32]),
     add_scaled_fma_f32: AddScaledFn,
     filter_vertical_row: filter::FilterVerticalRowFn,
+    #[cfg(any(not(target_arch = "aarch64"), test))]
     fit_add_scaled: fn(&mut [f64], &[f64], f64),
     fit_accumulate: FitAccumulateFn,
     fit_sub_dot: fn(f64, &[f64], &[f64]) -> f64,
@@ -128,6 +130,7 @@ impl SplinesContext {
         let kernels = Self {
             ridge_row: detect::ridge_row_scalar,
             segment_distance: geometry::segment_distance_scalar,
+            #[cfg(test)]
             render_row: render::Sample::scalar_row,
             render_tile: render::Sample::scalar_tile,
             continuous_idct: transform::continuous_idct_scalar,
@@ -137,6 +140,7 @@ impl SplinesContext {
             blob_weight_row: BlobWeightRow::fill_scalar,
             add_scaled_fma_f32: selected_add_scaled_fn(),
             filter_vertical_row: filter::vertical_row_scalar,
+            #[cfg(any(not(target_arch = "aarch64"), test))]
             fit_add_scaled: fit::add_scaled_scalar,
             fit_accumulate: fit::accumulate_fit_scalar,
             fit_sub_dot: fit::sub_dot_scalar,
@@ -154,6 +158,7 @@ impl SplinesContext {
                 neon::spline_ridge_row_neon(s, derivatives, out)
             },
             segment_distance: |p, blocks| unsafe { neon::spline_distance_neon(p, blocks) },
+            #[cfg(test)]
             render_row: |sample, dy, x, rows, amp| unsafe {
                 neon::spline_render_row_neon(sample, dy, x, rows, amp)
             },
@@ -178,6 +183,7 @@ impl SplinesContext {
             filter_vertical_row: |src, w, bounds, taps, dst| unsafe {
                 neon::vertical_row_neon(src, w, bounds, taps, dst)
             },
+            #[cfg(test)]
             fit_add_scaled: |dst, src, scale| unsafe { fit_neon::add_scaled_neon(dst, src, scale) },
             fit_accumulate: |ata, atb, btb, row, target| unsafe {
                 fit_neon::accumulate_fit_neon(ata, atb, btb, row, target)
@@ -226,6 +232,7 @@ impl SplinesContext {
         let kernels = if avx2 {
             Self {
                 // SAFETY: these kernels only require AVX2.
+                #[cfg(test)]
                 render_row: |sample, dy, x, rows, amp| unsafe {
                     crate::avx::spline_render_row_avx2(sample, dy, x, rows, amp)
                 },
@@ -811,12 +818,17 @@ fn palette_like(xyb: &Image3F) -> bool {
 }
 
 /// Fitted spline candidates of one image, ready for RD selection.
-pub(crate) struct SplineCandidates(Vec<fit::Candidate>, Vec<fit::LineGroup>);
+pub(crate) struct SplineCandidates {
+    lines: Vec<fit::Candidate>,
+    groups: Vec<fit::LineGroup>,
+    dots: Vec<dots::DotCandidate>,
+}
 
 impl SplineCandidates {
-    /// Whether any candidate passes through a marked 8x8 block.
+    /// Whether a candidate line passes through a marked 8x8 block.
+    /// A single-point dot has no segments for the tile ordering test.
     pub(crate) fn touches(&self, blocks: &[bool], blocks_w: usize) -> bool {
-        self.0.iter().any(|candidate| {
+        self.lines.iter().any(|candidate| {
             candidate.alts.first().is_some_and(|alt| {
                 alt.points.array_windows::<2>().any(|[a, b]| {
                     let (a, b) = (a.as_f32(), b.as_f32());
@@ -867,15 +879,16 @@ pub(crate) fn find_candidates(
             );
         }
     }
-    if ctx.dots {
-        candidates.extend(dots::dot_candidates(
-            ctx.spline_kernels,
-            &ctx.thread_pool,
-            scratch,
-            xyb,
-        ));
-    }
-    (!candidates.is_empty()).then_some(SplineCandidates(candidates, groups))
+    let dots = if ctx.dots {
+        dots::dot_candidates(ctx.spline_kernels, &ctx.thread_pool, scratch, xyb)
+    } else {
+        Vec::new()
+    };
+    (!candidates.is_empty() || !dots.is_empty()).then_some(SplineCandidates {
+        lines: candidates,
+        groups,
+        dots,
+    })
 }
 
 /// RD-selects candidates against `image` and subtracts the accepted splines
@@ -893,12 +906,11 @@ pub(crate) fn select_splines(
 ) -> Option<SplineSet> {
     // Lines first, exactly as without dots: dots see the line residual, and
     // dropping every dot leaves the line-only result untouched.
-    let split = candidates
-        .0
-        .iter()
-        .position(|c| c.dot)
-        .unwrap_or(candidates.0.len());
-    let (lines, dots) = candidates.0.split_at(split);
+    let SplineCandidates {
+        lines,
+        groups,
+        dots,
+    } = candidates;
     let mut set = if lines.is_empty() {
         None
     } else {
@@ -909,29 +921,19 @@ pub(crate) fn select_splines(
             image,
             quant_field,
             lines,
-            &candidates.1,
+            groups,
             forbidden,
         )
     };
     if !dots.is_empty()
-        && let Some(dot_set) = select::rd_select(
-            ctx,
-            scratch,
-            distance,
-            image,
-            quant_field,
-            dots,
-            &[],
-            forbidden,
-        )
+        && let Some(encoding) =
+            select::select_dots(ctx, scratch, distance, image, quant_field, dots, forbidden)
     {
-        match set.as_mut() {
-            Some(set) => {
-                set.splines.extend(dot_set.splines);
-                set.dot_encoding = dot_set.dot_encoding;
-            }
-            None => set = Some(dot_set),
-        }
+        set.get_or_insert_with(|| SplineSet {
+            adjust: QUANT_ADJUST,
+            ..SplineSet::default()
+        })
+        .dot_encoding = Some(encoding);
     }
     set
 }
@@ -1021,14 +1023,17 @@ mod tests {
             points: vec![Point::new(4, 4), Point::new(60, 4)],
             dct: [[0; 32]; 4],
         };
-        let candidates = SplineCandidates(
-            vec![fit::Candidate {
+        let candidates = SplineCandidates {
+            lines: vec![fit::Candidate {
                 alts: vec![line],
                 bits_factor: 1.0,
-                dot: false,
             }],
-            Vec::new(),
-        );
+            groups: Vec::new(),
+            dots: vec![dots::DotCandidate {
+                center: Point::new(28, 12),
+                alts: vec![(3, 14, 0, 0)],
+            }],
+        };
         // 8 x 2 blocks: the line runs through the whole top row
         let mut blocks = vec![false; 16];
         assert!(!candidates.touches(&blocks, 8));

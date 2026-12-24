@@ -848,17 +848,13 @@ impl PreparedVarDct {
         let Some(set) = self.splines.as_mut() else {
             return;
         };
-        let encoding = set.dot_encoding.take();
-        let selected: Vec<_> = set.splines.extract_if(.., |sp| dots::is_dot(sp)).collect();
+        let Some(encoding) = set.dot_encoding.take() else {
+            return;
+        };
         if set.splines.is_empty() {
             self.splines = None;
         }
-        if selected.is_empty() {
-            return;
-        }
-        if alpha.is_none()
-            && let Some(encoding) = encoding
-        {
+        if alpha.is_none() {
             self.prefix.append_bits(&encoding.atlas);
             if self.references.is_empty() {
                 self.references = encoding.references;
@@ -868,7 +864,7 @@ impl PreparedVarDct {
             }
             return;
         }
-        let plan = dots::build_dot_patches(ctx.spline_kernels, &selected);
+        let plan = dots::build_dot_patches(ctx.spline_kernels, &encoding.dots);
         let atlas_alpha = zero_alpha_for_lossy(alpha, plan.width * plan.height);
         crate::lossless::encode_modular_xyb_atlas_tree_slot(
             &plan.atlas,
@@ -1124,9 +1120,18 @@ pub(crate) fn spline_quant_field(
 ) -> Result<Vec<f32>, EncodeError> {
     let blocks_w = xyb.xsize().div_ceil(K_BLOCK_DIM);
     let blocks_h = xyb.ysize().div_ceil(K_BLOCK_DIM);
-    let mut field = vec![0f32; blocks_w * blocks_h];
-    for y0 in (0..xyb.ysize()).step_by(K_DC_GROUP_DIM) {
-        for x0 in (0..xyb.xsize()).step_by(K_DC_GROUP_DIM) {
+    if let Some(code) = distp.flat_quant_code() {
+        return Ok(vec![distp.scale * f32::from(code); blocks_w * blocks_h]);
+    }
+    let cols = xyb.xsize().div_ceil(K_DC_GROUP_DIM);
+    let rows = xyb.ysize().div_ceil(K_DC_GROUP_DIM);
+    // Each DC group computes its own field from the same immutable image.
+    // Match the original group boundaries, including the partial edges.
+    let groups = ctx
+        .thread_pool
+        .steal_map(scratch, cols * rows, |i, scratch| {
+            let x0 = (i % cols) * K_DC_GROUP_DIM;
+            let y0 = (i / cols) * K_DC_GROUP_DIM;
             let gw = K_DC_GROUP_DIM.min(xyb.xsize() - x0).div_ceil(K_BLOCK_DIM);
             let gh = K_DC_GROUP_DIM.min(xyb.ysize() - y0).div_ceil(K_BLOCK_DIM);
             let mut raw = crate::image::ImageB::try_new_fill(gw, gh, 1)?;
@@ -1139,11 +1144,15 @@ pub(crate) fn spline_quant_field(
                 distp.distance,
                 1.0 / distp.scale,
             );
-            for y in 0..gh {
-                let row = &mut field[(y0 / K_BLOCK_DIM + y) * blocks_w + x0 / K_BLOCK_DIM..];
-                for (dst, &q) in row.iter_mut().zip(&raw.row(y)[..gw]) {
-                    *dst = distp.scale * q as f32;
-                }
+            Ok::<_, EncodeError>((x0 / K_BLOCK_DIM, y0 / K_BLOCK_DIM, raw))
+        });
+    let mut field = vec![0f32; blocks_w * blocks_h];
+    for group in groups {
+        let (bx, by, raw) = group?;
+        for y in 0..raw.ysize() {
+            let row = &mut field[(by + y) * blocks_w + bx..][..raw.xsize()];
+            for (dst, &q) in row.iter_mut().zip(raw.row(y)) {
+                *dst = distp.scale * q as f32;
             }
         }
     }
@@ -1233,6 +1242,75 @@ fn smaller_atlas(vardct: BitWriter, lattice: Option<BitWriter>) -> BitWriter {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "splines")]
+    #[test]
+    fn spline_quant_matches_serial_at_partial_dc_groups() {
+        use super::{CoderScratch, EncodingContext, Image3F, K_DC_GROUP_DIM};
+        let distp = super::compute_distance_params(1.0);
+        let long = K_DC_GROUP_DIM + 21;
+        for (w, h) in [(long, 53), (53, long)] {
+            let mut image = Image3F::new(w, h);
+            for y in 0..h {
+                for (x, pixel) in image.plane_row_mut(1, y).iter_mut().enumerate() {
+                    *pixel = if x + y > K_DC_GROUP_DIM / 2 {
+                        ((x * 17 + y * 23) % 97) as f32 / 100.0
+                    } else {
+                        0.5
+                    };
+                }
+            }
+            let field = |threads| {
+                let ctx = EncodingContext::new(
+                    crate::Speed::Slow,
+                    crate::Arbiter::Ssimulacra2,
+                    crate::xyb::XybMatrix::SPEC,
+                    distp.distance,
+                    threads,
+                );
+                super::spline_quant_field(&ctx, &mut CoderScratch::default(), &image, &distp)
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>()
+            };
+            let serial = field(1);
+            assert!(serial.iter().any(|&q| q != serial[0]));
+            assert_eq!(serial, field(4));
+        }
+    }
+
+    #[cfg(feature = "splines")]
+    #[test]
+    fn flat_spline_quant_matches_full_kernel() {
+        use super::{CoderScratch, EncodingContext, Image3F};
+        let mut image = Image3F::new(133, 67);
+        for y in 0..image.ysize() {
+            for (x, pixel) in image.plane_row_mut(1, y).iter_mut().enumerate() {
+                *pixel = ((x * 7 + y * 13) as f32 * 0.017).sin() * 0.4 + 0.5;
+            }
+        }
+        let ctx = EncodingContext::default();
+        let mut scratch = CoderScratch::default();
+        for distance in [1.75, 2.0, 3.25, 4.0, 8.0, 12.0] {
+            let distp = super::compute_distance_params(distance);
+            let field = super::spline_quant_field(&ctx, &mut scratch, &image, &distp).unwrap();
+            let mut raw = crate::image::ImageB::new(17, 9);
+            (ctx.fill_quant_field)(
+                &mut scratch.aq_map,
+                &image,
+                &mut raw,
+                0,
+                0,
+                distance,
+                1.0 / distp.scale,
+            );
+            for (y, row) in field.chunks_exact(17).enumerate() {
+                for (&value, &code) in row.iter().zip(raw.row(y)) {
+                    assert_eq!(value.to_bits(), (distp.scale * code as f32).to_bits());
+                }
+            }
+        }
+    }
 
     #[test]
     fn residual_rate_sample_preserves_pixels_and_alpha_at_odd_edges() {

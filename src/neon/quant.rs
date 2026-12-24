@@ -28,6 +28,88 @@
  */
 use std::arch::aarch64::*;
 
+#[target_feature(enable = "neon")]
+pub(crate) fn dequantize_y_neon(
+    levels: &[i32],
+    matrix: &[f32],
+    bias: crate::group::DequantBias,
+    inv_qac: f32,
+    dst: &mut [f32],
+) {
+    debug_assert_eq!(levels.len(), matrix.len());
+    debug_assert_eq!(levels.len(), dst.len());
+    debug_assert!(levels.len().is_multiple_of(4));
+    let scale = vdupq_n_f32(inv_qac);
+    for ((q, m), out) in levels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(matrix.as_chunks::<4>().0)
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
+        // SAFETY: each chunk holds one complete vector, accessed unaligned.
+        unsafe {
+            let qf = vcvtq_f32_s32(vld1q_s32(q.as_ptr()));
+            let level = super::ac_strategy::neon_dequantized_level_f32(qf, bias);
+            let value = vmulq_f32(vmulq_f32(level, vld1q_f32(m.as_ptr())), scale);
+            vst1q_f32(out.as_mut_ptr(), value);
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+pub(crate) fn quantize_dct8_neon(
+    p: &crate::group::Dct8Quantizer<'_>,
+    block: &[[f32; 64]; 3],
+    qac: f32,
+    factors: [f32; 3],
+    out: &mut [[i32; 64]; 3],
+) -> [u8; 3] {
+    // The DCT8 thresholds are at least half a step. Every kept coefficient
+    // rounds away from zero, so count the masks before storing the levels.
+    debug_assert!(p.thresholds.iter().flatten().all(|&t| t >= 0.5));
+    let mut counts = [vdupq_n_u32(0); 3];
+    let qs = p.multipliers.map(|m| vdupq_n_f32(qac * m));
+    let inv = vdupq_n_f32(1. / qac);
+    for band in 0..2 {
+        let thresholds = p
+            .thresholds
+            .map(|t| [vdupq_n_f32(t[2 * band]), vdupq_n_f32(t[2 * band + 1])]);
+        for row in 0..4 {
+            for half in 0..2 {
+                let i = band * 8 + row * 2 + half;
+                let j = i * 4;
+                // SAFETY: every offset addresses a full vector within a 64-element array.
+                unsafe {
+                    let mut quantize = |c: usize, v| {
+                        let w = vmulq_f32(vld1q_f32(p.inv[c][j..].as_ptr()), qs[c]);
+                        let val = vmulq_f32(w, v);
+                        let keep = vcageq_f32(val, thresholds[c][half]);
+                        counts[c] = vsubq_u32(counts[c], keep);
+                        vbslq_s32(keep, vcvtaq_s32_f32(val), vdupq_n_s32(0))
+                    };
+                    let y = quantize(1, vld1q_f32(block[1][j..].as_ptr()));
+                    vst1q_s32(out[1][j..].as_mut_ptr(), y);
+                    let level =
+                        super::ac_strategy::neon_dequantized_level_f32(vcvtq_f32_s32(y), p.bias);
+                    let rec = vmulq_f32(vmulq_f32(level, vld1q_f32(p.matrix[j..].as_ptr())), inv);
+                    let rec = if i == 0 {
+                        vsetq_lane_f32::<0>(0., rec)
+                    } else {
+                        rec
+                    };
+                    for c in [0, 2] {
+                        let input = vld1q_f32(block[c][j..].as_ptr());
+                        let residual = vfmaq_n_f32(input, rec, -factors[c]);
+                        vst1q_s32(out[c][j..].as_mut_ptr(), quantize(c, residual));
+                    }
+                }
+            }
+        }
+    }
+    [0, 1, 2].map(|c| vaddvq_u32(counts[c]) as u8 - u8::from(out[c][0] != 0))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "neon")]
 pub(crate) fn quantize_block_ac_neon(

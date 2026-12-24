@@ -44,7 +44,7 @@ use crate::coder_scratch::LZ77_MAX_CONTEXTS;
 use crate::encode_image::AlphaPlane;
 use crate::entropy::{Token, pack_signed};
 use crate::image::Image3Si;
-use crate::ma_tree::{LearnedTree, MA_REF_CHANNELS, MaNode, MaSamples};
+use crate::ma_tree::{LeafRanges, LearnedTree, MA_REF_CHANNELS, MaNode, MaSamples};
 
 // ---------------------------------------------------------------------------
 // Learned MA context tree (v2): greedy learned tree over the standard modular
@@ -56,9 +56,7 @@ use crate::ma_tree::{LearnedTree, MA_REF_CHANNELS, MaNode, MaSamples};
 
 /// Target sample count for tree learning (across all channels/groups). Photos
 /// stop gaining well below this (Kodak: stride 1 is not better than 3), but
-/// graphics with many near-deterministic contexts keep gaining: the 17 MP
-/// Burning Ship fractal is −3.4% at 2M samples over 512K. Only one layout's
-/// sample set is alive at a time (110 B per sample with two reference channels).
+/// graphics with many near-deterministic contexts keep gaining.
 const MA_TARGET_SAMPLES: usize = 1 << 21;
 
 /// Preserve full sampling for genuinely small images. Above the former 256K
@@ -187,7 +185,11 @@ pub(crate) const MA_LITE_CANDIDATES: usize = 16;
 /// complete tree for small sample sets). Cheap enough to run once per group
 /// layout; only the winning layout is deepened.
 pub(crate) struct CoarseLearn {
+    /// Empty when a compact ranking kept just the tree. In that case
+    /// only deepening needs to materialize the full set of sample rows.
     pub(crate) samples: MaSamples,
+    /// Count before coarse selection, also used to price the second WP trial.
+    pub(crate) total_samples: usize,
     pub(crate) stride: usize,
     pub(crate) max_candidates: usize,
     /// Leaf predictor offsets apply (RCT sources; palette indices lose).
@@ -299,14 +301,23 @@ impl LearnedCandidate {
 
     /// Fill offset tokens in BFS context order from the retained offset sample.
     pub(crate) fn set_leaf_offsets(&mut self, samples: &MaSamples, step: usize) {
-        self.leaf_offset = crate::ma_tree::with_ma_properties!(&samples.props, |rows| {
-            leaf_offsets(
-                &self.tree,
-                &self.leaf_ctx,
-                self.num_ctx,
-                rows.iter().zip(&samples.tok).step_by(step),
-            )
-        });
+        self.set_leaf_offsets_with_ranges(samples, step, None);
+    }
+
+    pub(super) fn set_leaf_offsets_with_ranges(
+        &mut self,
+        samples: &MaSamples,
+        step: usize,
+        ranges: Option<&LeafRanges>,
+    ) {
+        self.leaf_offset = leaf_offsets(
+            &self.tree,
+            &self.leaf_ctx,
+            self.num_ctx,
+            samples,
+            step,
+            ranges,
+        );
         for (token, &offset) in self
             .tree_tokens
             .iter_mut()

@@ -30,7 +30,7 @@
 use crate::avx::ac_strategy::{
     SmallLevelIndex, SmallLevelTables, avx2_log2p1_f32, hmax_u32, hsum256,
 };
-use crate::image::{Image3F, Plane};
+use crate::image::Image3F;
 use crate::inflated_cost::{
     LumaPhase, RateLog2Lut, ReconCost, ReconDistInput, ReconErrorKernels, ReconKernels,
     recon_chroma_phase_with_kernels, recon_dist_and_rate_with_kernels,
@@ -350,13 +350,12 @@ fn avx2_kernels<'a, const BIASED: bool>(
     error: &'a ReconErrorKernels,
 ) -> ReconKernels<'a> {
     ReconKernels {
-        quantize: if input.quantization.compute_rate {
+        quantize: if input.quantization.mode == crate::inflated_cost::ReconMode::Fixed {
             recon_quantize_avx2::<BIASED, true>
         } else {
             recon_quantize_avx2::<BIASED, false>
         },
-        ssim: ssim_deficit_avx2,
-        prepare: prepare_reconstruction_avx2,
+        ssim: ssim_deficit_avx2::<true>,
         error,
     }
 }
@@ -371,13 +370,12 @@ fn recon_dist_and_rate_avx2_impl<const BIASED: bool>(
         scratch,
         input,
         &ReconKernels {
-            quantize: if input.quantization.compute_rate {
+            quantize: if input.quantization.mode == crate::inflated_cost::ReconMode::Fixed {
                 recon_quantize_avx2::<BIASED, true>
             } else {
                 recon_quantize_avx2::<BIASED, false>
             },
-            ssim: ssim_deficit_avx2,
-            prepare: prepare_reconstruction_avx2,
+            ssim: ssim_deficit_avx2::<true>,
             error,
         },
     )
@@ -435,13 +433,22 @@ fn recon_quantize_avx2<const BIASED: bool, const COMPUTE_RATE: bool>(
     coeff_error: &mut [f32],
     _rate_log2_lut: &RateLog2Lut,
     scan_pos: &[u32],
+    levels: &mut [i32],
 ) -> f32 {
     let n = width
         .checked_mul(height)
         .expect("coefficient size overflow");
     assert!(width.is_multiple_of(8));
+    assert!(levels.is_empty() || (!COMPUTE_RATE && levels.len() >= n));
     assert!(coeff.len() >= n && inv.len() >= n && matrix.len() >= n && coeff_error.len() >= n);
     assert!(!COMPUTE_RATE || scan_pos.len() >= n);
+    // Ties round away from zero, so surviving the deadzone and half
+    // a step is exactly the test for a nonzero rate contribution.
+    let thresholds = if COMPUTE_RATE && BIASED {
+        thresholds.map(|t| if t < 0.5 { 0.5 } else { t })
+    } else {
+        *thresholds
+    };
     let scale = _mm256_set1_ps(quant_scale);
     let inv_scale = _mm256_set1_ps(1.0 / quant_scale);
     let sign = _mm256_set1_ps(-0.0);
@@ -489,7 +496,7 @@ fn recon_quantize_avx2<const BIASED: bool, const COMPUTE_RATE: bool>(
             let scaled = _mm256_mul_ps(denominator, coeff_v);
             let absolute = _mm256_andnot_ps(sign, scaled);
             let keep = _mm256_cmp_ps::<_CMP_GE_OQ>(absolute, threshold);
-            let quantized = _mm256_and_ps(round_ties_away(scaled), keep);
+            let quantize = || _mm256_and_ps(round_ties_away(scaled), keep);
             let active_i = if y < cy && x < cx {
                 let lane_x = _mm256_add_epi32(_mm256_set1_epi32(x as i32), lane_ids);
                 _mm256_cmpgt_epi32(lane_x, _mm256_set1_epi32(cx as i32 - 1))
@@ -499,11 +506,15 @@ fn recon_quantize_avx2<const BIASED: bool, const COMPUTE_RATE: bool>(
             let active = _mm256_castsi256_ps(active_i);
             let matrix_v = unsafe { _mm256_loadu_ps(matrix8.as_ptr()) };
             let difference = if COMPUTE_RATE {
-                let absolute_q = _mm256_andnot_ps(sign, quantized);
-                let nonzero_mask = _mm256_and_ps(
-                    _mm256_cmp_ps::<_CMP_GT_OQ>(absolute_q, _mm256_setzero_ps()),
-                    active,
-                );
+                let nonzero_mask = if BIASED {
+                    _mm256_and_ps(keep, active)
+                } else {
+                    let absolute_q = _mm256_andnot_ps(sign, quantize());
+                    _mm256_and_ps(
+                        _mm256_cmp_ps::<_CMP_GT_OQ>(absolute_q, _mm256_setzero_ps()),
+                        active,
+                    )
+                };
                 // Most vectors are all zeros: skip the dequantization and
                 // the rate for those (masked LLF lanes contribute nothing
                 // either way). A nonzero vector gathers the biased level and
@@ -511,13 +522,12 @@ fn recon_quantize_avx2<const BIASED: bool, const COMPUTE_RATE: bool>(
                 // level, with the division and the polynomial only for a
                 // level of 16 or more.
                 if _mm256_movemask_ps(nonzero_mask) != 0 {
+                    let quantized = _mm256_and_ps(quantize(), active);
+                    let absolute_q = _mm256_andnot_ps(sign, quantized);
                     let tables = SmallLevelTables::new(&bias);
                     let index = SmallLevelIndex::new(absolute_q);
                     let mut dequantized = if BIASED {
-                        // The table carries the sign of a -0 level, which
-                        // `scaled - dq` would fold -0 - -0 to +0; the
-                        // reference dequantizes zero levels to +0.
-                        _mm256_and_ps(tables.dequantized(index, quantized), nonzero_mask)
+                        tables.dequantized(index, quantized)
                     } else {
                         quantized
                     };
@@ -534,8 +544,7 @@ fn recon_quantize_avx2<const BIASED: bool, const COMPUTE_RATE: bool>(
                         magnitude = _mm256_blendv_ps(magnitude, avx2_log2p1_f32(absolute_q), big);
                     }
                     nonzero_acc = _mm256_sub_epi32(nonzero_acc, _mm256_castps_si256(nonzero_mask));
-                    magnitude_bits =
-                        _mm256_add_ps(magnitude_bits, _mm256_and_ps(magnitude, nonzero_mask));
+                    magnitude_bits = _mm256_add_ps(magnitude_bits, magnitude);
                     let sv =
                         unsafe { _mm256_loadu_si256(scan_pos.as_ptr().add(y * width + x).cast()) };
                     scan_acc = _mm256_max_epu32(
@@ -548,9 +557,10 @@ fn recon_quantize_avx2<const BIASED: bool, const COMPUTE_RATE: bool>(
                     scaled
                 } else {
                     // A level may be -0 here, which scaled - q folds to +0.
-                    _mm256_sub_ps(scaled, quantized)
+                    _mm256_sub_ps(scaled, quantize())
                 }
             } else {
+                let quantized = quantize();
                 let dequantized = if BIASED {
                     avx_dequantized_level_f32(quantized, bias)
                 } else {
@@ -560,6 +570,16 @@ fn recon_quantize_avx2<const BIASED: bool, const COMPUTE_RATE: bool>(
             };
             // Back to the coefficient domain by the forward matrix (no division).
             let error = _mm256_mul_ps(difference, _mm256_mul_ps(matrix_v, inv_scale));
+            if !levels.is_empty() {
+                // SAFETY: levels spans at least width * height entries.
+                // This complete vector lies within row y, like the error store.
+                unsafe {
+                    _mm256_storeu_si256(
+                        levels.as_mut_ptr().add(y * width + x).cast(),
+                        _mm256_cvttps_epi32(_mm256_and_ps(quantize(), active)),
+                    );
+                }
+            }
             unsafe {
                 _mm256_storeu_ps(error8.as_mut_ptr(), _mm256_and_ps(error, active));
             }
@@ -593,57 +613,18 @@ fn recon_quantize_avx2<const BIASED: bool, const COMPUTE_RATE: bool>(
             * crate::inflated_cost::visited_zeros(nonzero, max_scan, cx, cy)
 }
 
-#[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx2")]
-fn prepare_reconstruction_avx2(
-    plane: &Plane<f32>,
-    px: usize,
-    py: usize,
-    pixel_width: usize,
-    pixel_height: usize,
-    error: &[f32],
-    original: &mut [f32],
-    reconstructed: &mut [f32],
-) {
-    let n = pixel_width
-        .checked_mul(pixel_height)
-        .expect("reconstruction size overflow");
-    assert!(pixel_width.is_multiple_of(8));
-    assert!(error.len() >= n && original.len() >= n && reconstructed.len() >= n);
-    let (image_width, image_height) = (plane.xsize(), plane.ysize());
-    assert!(image_width != 0 && image_height != 0);
-    let source_x = px.min(image_width - 1);
-    let copied = pixel_width.min(image_width - source_x);
-    for (y, ((original_row, reconstructed_row), error_row)) in original
-        .chunks_exact_mut(pixel_width)
-        .zip(reconstructed.chunks_exact_mut(pixel_width))
-        .zip(error.chunks_exact(pixel_width))
-        .take(pixel_height)
-        .enumerate()
-    {
-        let source = plane.row(py.saturating_add(y).min(image_height - 1));
-        original_row[..copied].copy_from_slice(&source[source_x..source_x + copied]);
-        original_row[copied..].fill(source[image_width - 1]);
-        for ((output, value), delta) in reconstructed_row
-            .as_chunks_mut::<8>()
-            .0
-            .iter_mut()
-            .zip(original_row.as_chunks::<8>().0.iter())
-            .zip(error_row.as_chunks::<8>().0.iter())
-        {
-            let values = unsafe { _mm256_loadu_ps(value.as_ptr()) };
-            let errors = unsafe { _mm256_loadu_ps(delta.as_ptr()) };
-            unsafe { _mm256_storeu_ps(output.as_mut_ptr(), _mm256_sub_ps(values, errors)) };
-        }
-    }
-}
-
 /// # Safety
 /// The caller must ensure AVX2 is available. Dimensions and slice lengths are
 /// checked before vector access.
 #[target_feature(enable = "avx2,fma")]
-pub(crate) fn ssim_deficit_avx2(orig: &[f32], recon: &[f32], width: usize, height: usize) -> f32 {
-    validate_ssim_inputs(orig, recon, width, height);
+pub(crate) fn ssim_deficit_avx2<const FROM_ERROR: bool>(
+    orig: &[f32],
+    stride: usize,
+    recon: &[f32],
+    width: usize,
+    height: usize,
+) -> f32 {
+    validate_ssim_inputs(orig, stride, recon, width, height);
     const C1: f32 = 1e-4;
     const C2: f32 = 9e-4;
     const INV_64: f32 = 1.0 / 64.0;
@@ -652,27 +633,32 @@ pub(crate) fn ssim_deficit_avx2(orig: &[f32], recon: &[f32], width: usize, heigh
         for wx in 0..width / 8 {
             let (x0, y0) = (wx * 8, wy * 8);
             let base_index = y0 * width + x0;
-            let base_o = orig[base_index];
-            let base_r = recon[base_index];
+            let base_o = orig[y0 * stride + x0];
+            let base_r = if FROM_ERROR {
+                base_o - recon[base_index]
+            } else {
+                recon[base_index]
+            };
             let base_ov = _mm256_set1_ps(base_o);
             let base_rv = _mm256_set1_ps(base_r);
             let (mut sum_o, mut sum_r) = (_mm256_setzero_ps(), _mm256_setzero_ps());
             for (orig_row, recon_row) in orig
-                .chunks_exact(width)
+                .chunks(stride)
                 .zip(recon.chunks_exact(width))
                 .skip(y0)
                 .take(8)
             {
                 let orig8 = &orig_row.as_chunks::<8>().0[wx];
                 let recon8 = &recon_row.as_chunks::<8>().0[wx];
-                sum_o = _mm256_add_ps(
-                    sum_o,
-                    _mm256_sub_ps(unsafe { _mm256_loadu_ps(orig8.as_ptr()) }, base_ov),
-                );
-                sum_r = _mm256_add_ps(
-                    sum_r,
-                    _mm256_sub_ps(unsafe { _mm256_loadu_ps(recon8.as_ptr()) }, base_rv),
-                );
+                let original = unsafe { _mm256_loadu_ps(orig8.as_ptr()) };
+                let other = unsafe { _mm256_loadu_ps(recon8.as_ptr()) };
+                let decoded = if FROM_ERROR {
+                    _mm256_sub_ps(original, other)
+                } else {
+                    other
+                };
+                sum_o = _mm256_add_ps(sum_o, _mm256_sub_ps(original, base_ov));
+                sum_r = _mm256_add_ps(sum_r, _mm256_sub_ps(decoded, base_rv));
             }
             let mean_o = f32::mul_add(hsum256(sum_o), INV_64, base_o);
             let mean_r = f32::mul_add(hsum256(sum_r), INV_64, base_r);
@@ -684,15 +670,22 @@ pub(crate) fn ssim_deficit_avx2(orig: &[f32], recon: &[f32], width: usize, heigh
                 _mm256_setzero_ps(),
             );
             for (orig_row, recon_row) in orig
-                .chunks_exact(width)
+                .chunks(stride)
                 .zip(recon.chunks_exact(width))
                 .skip(y0)
                 .take(8)
             {
                 let orig8 = &orig_row.as_chunks::<8>().0[wx];
                 let recon8 = &recon_row.as_chunks::<8>().0[wx];
-                let o = _mm256_sub_ps(unsafe { _mm256_loadu_ps(orig8.as_ptr()) }, mean_ov);
-                let r = _mm256_sub_ps(unsafe { _mm256_loadu_ps(recon8.as_ptr()) }, mean_rv);
+                let original = unsafe { _mm256_loadu_ps(orig8.as_ptr()) };
+                let other = unsafe { _mm256_loadu_ps(recon8.as_ptr()) };
+                let decoded = if FROM_ERROR {
+                    _mm256_sub_ps(original, other)
+                } else {
+                    other
+                };
+                let o = _mm256_sub_ps(original, mean_ov);
+                let r = _mm256_sub_ps(decoded, mean_rv);
                 var_o = _mm256_fmadd_ps(o, o, var_o);
                 var_r = _mm256_fmadd_ps(r, r, var_r);
                 cov = _mm256_fmadd_ps(o, r, cov);
@@ -729,6 +722,17 @@ mod tests {
     }
 
     #[test]
+    fn strided_ssim_matches_reconstruction() {
+        if !available() {
+            return;
+        }
+        crate::inflated_cost::check_strided_ssim(
+            ssim_deficit_avx2::<true>,
+            ssim_deficit_avx2::<false>,
+        );
+    }
+
+    #[test]
     fn ssim_avx2_matches_scalar() {
         if !available() {
             return;
@@ -744,7 +748,7 @@ mod tests {
                 recon[i] = orig[i] + ((i % 13) as f32 - 6.0) * 0.0007;
             }
             let scalar = ssim_deficit_scalar(&orig, &recon, width, height);
-            let simd = unsafe { ssim_deficit_avx2(&orig, &recon, width, height) };
+            let simd = unsafe { ssim_deficit_avx2::<false>(&orig, width, &recon, width, height) };
             let tolerance = 2e-4f32.max(scalar.abs() * 2e-5);
             assert!(
                 (simd - scalar).abs() <= tolerance,
@@ -805,7 +809,7 @@ mod tests {
             let input = ReconDistInput {
                 idct: &idct,
                 quantization: ReconQuantization {
-                    compute_rate: true,
+                    mode: crate::inflated_cost::ReconMode::Fixed,
                     rate_log2_lut: rate_log2_lut(),
                     coeffs: [&coeffs[0], &coeffs[1], &coeffs[2]],
                     inverse_matrices: inv,
@@ -887,8 +891,9 @@ mod tests {
         if !available() {
             return;
         }
-        let result =
-            std::panic::catch_unwind(|| unsafe { ssim_deficit_avx2(&[0.0; 63], &[0.0; 64], 8, 8) });
+        let result = std::panic::catch_unwind(|| unsafe {
+            ssim_deficit_avx2::<false>(&[0.0; 63], 8, &[0.0; 64], 8, 8)
+        });
         assert!(result.is_err());
     }
 }

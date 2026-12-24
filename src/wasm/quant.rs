@@ -28,6 +28,35 @@
  */
 use core::arch::wasm32::*;
 
+#[target_feature(enable = "simd128")]
+pub(crate) fn dequantize_y_wasm(
+    levels: &[i32],
+    matrix: &[f32],
+    bias: crate::group::DequantBias,
+    inv_qac: f32,
+    dst: &mut [f32],
+) {
+    debug_assert_eq!(levels.len(), matrix.len());
+    debug_assert_eq!(levels.len(), dst.len());
+    debug_assert!(levels.len().is_multiple_of(4));
+    let scale = f32x4_splat(inv_qac);
+    for ((q, m), out) in levels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(matrix.as_chunks::<4>().0)
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
+        // SAFETY: each chunk holds one complete vector, accessed unaligned.
+        unsafe {
+            let qf = f32x4_convert_i32x4(v128_load(q.as_ptr().cast()));
+            let level = super::ac_strategy::wasm_dequantized_level_f32(qf, bias);
+            let value = f32x4_mul(f32x4_mul(level, v128_load(m.as_ptr().cast())), scale);
+            v128_store(out.as_mut_ptr().cast(), value);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "simd128")]
 pub(crate) fn quantize_block_ac_wasm(

@@ -90,32 +90,63 @@ fn tiles(
 ) -> (Vec<Tile>, usize, usize) {
     let (tw, th) = (width.div_ceil(TILE), height.div_ceil(TILE));
     let mut kinds = vec![Tile::Page; tw * th];
-    let mut keys = Vec::with_capacity(TILE * TILE);
+    // Only the first 64 distinct colors matter. Use the spare high
+    // byte of each RGB key to identify the current tile, so the larger
+    // table only needs to be cleared when the byte wraps.
+    const SLOTS: usize = 1024;
+    const { assert!(SLOTS.is_power_of_two() && SLOTS >= RICH_COLORS) };
+    let mut keys = [0u32; SLOTS];
+    let mut tag = 0u32;
     for (ty, row) in kinds.chunks_exact_mut(tw).enumerate() {
         let rows = ty * TILE..((ty + 1) * TILE).min(height);
-        for (tx, tile) in row.iter_mut().enumerate() {
+        'tiles: for (tx, tile) in row.iter_mut().enumerate() {
             let columns = tx * TILE..((tx + 1) * TILE).min(width);
-            keys.clear();
-            let mut filled = 0;
-            for y in rows.clone() {
-                keys.extend(pixels[y * width..][columns.clone()].iter().map(|&p| key(p)));
-                filled += on_fill.map_or(columns.len(), |on_fill| {
-                    on_fill[y * width..][columns.clone()]
-                        .iter()
-                        .filter(|&&f| f)
-                        .count()
-                });
+            tag = tag.wrapping_add(1 << 24);
+            if tag == 0 {
+                keys.fill(0);
+                tag = 1 << 24;
             }
-            let size = keys.len();
-            keys.shared_sort();
-            keys.dedup();
-            *tile = if keys.len() >= RICH_COLORS {
-                Tile::Rich
-            } else if (filled as f64) < MIN_FILL_SHARE * size as f64 {
-                Tile::Shaded
-            } else {
-                Tile::Page
-            };
+            let mut distinct = 0;
+            for y in rows.clone() {
+                let row = &pixels[y * width..][columns.clone()];
+                // A repeated row adds no colors. Count fill coverage
+                // separately below, including every repeated pixel.
+                if y > rows.start && row == &pixels[(y - 1) * width..][columns.clone()] {
+                    continue;
+                }
+                for &pixel in row {
+                    let color = key(pixel) | tag;
+                    let mut slot =
+                        (color.wrapping_mul(0x9e37_79b9) >> (32 - SLOTS.ilog2())) as usize;
+                    while keys[slot] != color {
+                        if keys[slot] >> 24 != tag >> 24 {
+                            keys[slot] = color;
+                            distinct += 1;
+                            if distinct == RICH_COLORS {
+                                *tile = Tile::Rich;
+                                continue 'tiles;
+                            }
+                            break;
+                        }
+                        slot = (slot + 1) & (SLOTS - 1);
+                    }
+                }
+            }
+            if let Some(on_fill) = on_fill {
+                let filled: usize = rows
+                    .clone()
+                    .map(|y| {
+                        on_fill[y * width..][columns.clone()]
+                            .iter()
+                            .filter(|&&f| f)
+                            .count()
+                    })
+                    .sum();
+                let size = rows.len() * columns.len();
+                if (filled as f64) < MIN_FILL_SHARE * size as f64 {
+                    *tile = Tile::Shaded;
+                }
+            }
         }
     }
     (kinds, tw, th)
@@ -416,6 +447,72 @@ mod tests {
     fn noise(i: usize) -> [u8; 3] {
         let v = (i as u32).wrapping_mul(2654435761);
         [(v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8]
+    }
+
+    #[test]
+    fn tile_tags_restart_before_reusing_the_first_tag() {
+        // The 256th tile reuses the first tag. Stale entries would
+        // leave the repeated pattern below the rich-color threshold.
+        let width = TILE * 256;
+        let pixels: Vec<_> = (0..width * TILE)
+            .map(|i| noise((i % TILE + i / width * TILE) % RICH_COLORS))
+            .collect();
+        let (kinds, _, _) = tiles(&pixels, None, width, TILE);
+        assert!(kinds.iter().all(|&k| k == Tile::Rich));
+    }
+
+    #[test]
+    fn tile_threshold_matches_sorted_colors() {
+        // The first tile contains 63 or 64 distinct colors, the second
+        // is clipped. Force collisions, including wraparound, and cover
+        // the fill threshold exactly and one pixel below it.
+        let mut colors = vec![[255; 3]];
+        for v in 0..0xff_ffffu32 {
+            if (v | (1 << 24)).wrapping_mul(0x9e37_79b9) >> 22 == 1023 {
+                colors.push([(v >> 16) as u8, (v >> 8) as u8, v as u8]);
+                if colors.len() == RICH_COLORS {
+                    break;
+                }
+            }
+        }
+        let width = TILE + 5;
+        for n in [1, RICH_COLORS - 1, RICH_COLORS] {
+            let pixels: Vec<_> = (0..TILE)
+                .flat_map(|y| (0..width).map(move |x| (y * TILE + x) % n))
+                .map(|i| colors[i])
+                .collect();
+            for filled in [0, TILE * TILE / 2 - 1, TILE * TILE / 2] {
+                let mask: Vec<_> = (0..pixels.len())
+                    .map(|i| (i / width) * TILE + i % width < filled)
+                    .collect();
+                for on_fill in [None, Some(mask.as_slice())] {
+                    let (kinds, tw, th) = tiles(&pixels, on_fill, width, TILE);
+                    assert_eq!((tw, th), (2, 1));
+                    for (tx, &kind) in kinds.iter().enumerate() {
+                        let mut keys = Vec::new();
+                        let mut fills = 0;
+                        for y in 0..TILE {
+                            for x in tx * TILE..((tx + 1) * TILE).min(width) {
+                                let i = y * width + x;
+                                keys.push(pixels[i]);
+                                fills += usize::from(on_fill.is_none_or(|m| m[i]));
+                            }
+                        }
+                        let size = keys.len();
+                        keys.sort_unstable();
+                        keys.dedup();
+                        let expected = if keys.len() >= RICH_COLORS {
+                            Tile::Rich
+                        } else if (fills as f64) < MIN_FILL_SHARE * size as f64 {
+                            Tile::Shaded
+                        } else {
+                            Tile::Page
+                        };
+                        assert!(kind == expected, "tile {tx}, colors {n}, filled {filled}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

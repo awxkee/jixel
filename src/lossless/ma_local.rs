@@ -354,6 +354,10 @@ fn write_local_tree_group<T: lz77::LiteralToken>(
     let run_count = lz77_run_count(tokens);
     let mut best: Option<BitWriter> = None;
     let mut best_estimate = f64::INFINITY;
+    let priced = speed.effort().lz_priced_search();
+    let estimate =
+        || estimate_literal_and_run_bits_single(tokens, num_ctx as usize + 1, min_symbol);
+    let mut priced_estimates = None;
     let deep = |scratch: &mut CoderScratch| -> Vec<LzToken> {
         deep_lz.with_depth(|depth| {
             lz77_compress_for_speed_with_depth(
@@ -377,11 +381,12 @@ fn write_local_tree_group<T: lz77::LiteralToken>(
             wp_params,
             scratch,
             &mut best,
-            &mut best_estimate,
+            priced.then_some(&mut best_estimate),
         );
     } else {
-        let (e_lit, e_run) =
-            estimate_literal_and_run_bits_single(tokens, num_ctx as usize + 1, min_symbol);
+        let estimates = estimate();
+        let (e_lit, e_run) = (estimates.literal_bits, estimates.run_bits);
+        priced_estimates = priced.then_some(estimates);
         if e_run > e_lit * deep_lz_max_ratio {
             write_local_tree_variant(
                 speed,
@@ -392,7 +397,7 @@ fn write_local_tree_group<T: lz77::LiteralToken>(
                 wp_params,
                 scratch,
                 &mut best,
-                &mut best_estimate,
+                priced.then_some(&mut best_estimate),
             );
         } else if e_run < e_lit {
             let lz = deep(scratch);
@@ -405,7 +410,7 @@ fn write_local_tree_group<T: lz77::LiteralToken>(
                 wp_params,
                 scratch,
                 &mut best,
-                &mut best_estimate,
+                Some(&mut best_estimate),
             );
             write_local_tree_variant(
                 speed,
@@ -416,7 +421,7 @@ fn write_local_tree_group<T: lz77::LiteralToken>(
                 wp_params,
                 scratch,
                 &mut best,
-                &mut best_estimate,
+                Some(&mut best_estimate),
             );
         } else {
             write_local_tree_variant(
@@ -428,7 +433,7 @@ fn write_local_tree_group<T: lz77::LiteralToken>(
                 wp_params,
                 scratch,
                 &mut best,
-                &mut best_estimate,
+                Some(&mut best_estimate),
             );
             let lz = deep(scratch);
             write_local_tree_variant(
@@ -440,18 +445,16 @@ fn write_local_tree_group<T: lz77::LiteralToken>(
                 wp_params,
                 scratch,
                 &mut best,
-                &mut best_estimate,
+                Some(&mut best_estimate),
             );
         }
     }
-    if speed.effort().lz_priced_search() {
-        let (e_lit, _) =
-            estimate_literal_and_run_bits_single(tokens, num_ctx as usize + 1, min_symbol);
-        if let Some(streams) = priced_tree_streams(
+    if priced {
+        let estimates = priced_estimates.unwrap_or_else(estimate);
+        if let Some((streams, _)) = priced_tree_streams(
             speed,
             &[tokens],
-            e_lit,
-            num_ctx as usize + 1,
+            &estimates,
             min_symbol,
             &ThreadPool::new_lossless(1),
             scratch,
@@ -465,7 +468,7 @@ fn write_local_tree_group<T: lz77::LiteralToken>(
                 wp_params,
                 scratch,
                 &mut best,
-                &mut best_estimate,
+                Some(&mut best_estimate),
             );
         }
     }
@@ -481,7 +484,7 @@ fn write_local_tree_variant<T: lz77::LzTokenSource>(
     wp_params: WpParams,
     scratch: &mut CoderScratch,
     best: &mut Option<BitWriter>,
-    best_estimate: &mut f64,
+    best_estimate: Option<&mut f64>,
 ) {
     let num_ctx = cand.num_ctx;
     let distance_ctx = num_ctx;
@@ -497,11 +500,13 @@ fn write_local_tree_variant<T: lz77::LzTokenSource>(
         &mut scratch.lz_entropy,
         &mut scratch.huffman_pool,
     );
-    let estimate = estimate_coded_bits(&[stream], distance_ctx, &code, min_symbol, None);
-    if estimate >= *best_estimate * VARIANT_WRITE_TOLERANCE {
-        return;
+    if let Some(best_estimate) = best_estimate {
+        let estimate = estimate_coded_bits(&[stream], distance_ctx, &code, min_symbol, None);
+        if estimate >= *best_estimate * VARIANT_WRITE_TOLERANCE {
+            return;
+        }
+        *best_estimate = best_estimate.min(estimate);
     }
-    *best_estimate = best_estimate.min(estimate);
     let mut section = BitWriter::new();
     section.write(1, 0); // use_global_tree = 0
     write_wp_header(wp_params, &mut section);

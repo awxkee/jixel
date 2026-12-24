@@ -248,10 +248,48 @@ fn literal_estimate_counts_every_token_in_its_own_context() {
     for _ in 0..4096 {
         tokens.push(Token::new(1, 5));
     }
-    let (literal, _) = estimate_literal_and_run_bits_single(&tokens, 3, LZ77_MIN_SYMBOL);
+    let estimates = estimate_literal_and_run_bits_single(&tokens, 3, LZ77_MIN_SYMBOL);
+    let literal = estimates.literal_bits;
+    let prices = LiteralPrices::from_histograms(&estimates.literal_counts);
+    let reference = LiteralPrices::new(&[tokens.as_slice()], 3);
+    assert_eq!(prices.bits, reference.bits);
     // Context 0: 2048 zeros. Context 1: 2048 zeros and 4096 fives.
     let expected = 2048.0 * (6144.0f64 / 2048.0).log2() + 4096.0 * (6144.0f64 / 4096.0).log2();
     assert!((literal - expected).abs() < 1.0, "{literal} vs {expected}");
+}
+
+#[test]
+fn pooled_estimates_match_recounted_prices_and_completed_streams() {
+    use super::{
+        estimate_literal_and_run_bits, estimate_parsed_streams_bits, estimate_streams_bits,
+    };
+    let pool = crate::thread_pool::ThreadPool::new_lossless(2);
+    let mut scratch = CoderScratch::default();
+    let input: Vec<_> = (0..2048).map(|i| Token::new(i % 5, i / 7)).collect();
+    let streams = [&input[..1024], &[], &input[1024..]];
+    let estimates =
+        estimate_literal_and_run_bits(&streams, 6, LZ77_MIN_SYMBOL, &pool, &mut scratch);
+    let prices = LiteralPrices::from_histograms(&estimates.literal_counts);
+    assert_eq!(prices.bits, LiteralPrices::new(&streams, 6).bits);
+
+    let first = lz77_compress_runs(streams[0]);
+    let last = super::lz77_literals(streams[2]);
+    let completed = estimate_streams_bits(
+        &[first.as_slice(), &[], last.as_slice()],
+        6,
+        LZ77_MIN_SYMBOL,
+        &pool,
+        &mut scratch,
+    );
+    let parsed = estimate_parsed_streams_bits(
+        &[Some(first), None, None],
+        &streams,
+        6,
+        LZ77_MIN_SYMBOL,
+        &pool,
+        &mut scratch,
+    );
+    assert_eq!(parsed.to_bits(), completed.to_bits());
 }
 
 fn same_tokens(a: &[Token], b: &[Token]) -> bool {
@@ -277,6 +315,38 @@ fn hash_chain_finds_non_run_matches_and_round_trips() {
             .any(|token| token.is_lz77() && token.distance >= LZ77_NUM_SPECIAL_DISTANCES)
     );
     assert!(same_tokens(&expand(&compressed), &input));
+}
+
+#[test]
+fn streaming_run_writer_preserves_contexts_and_channel_breaks() {
+    use super::{RunLzWriter, run_tokens_in_channels};
+
+    let mut channels = vec![Vec::new()];
+    for n in [1, 2, 3, 4, 5, 6, 19, 8192] {
+        let mut channel = Vec::new();
+        for value in [0, 7, u32::MAX, 0] {
+            channel.extend((0..n).map(|i| Token::new(i % 5, value)));
+        }
+        channels.push(channel);
+        channels.push(Vec::new());
+    }
+    channels.push(vec![Token::new(3, 0); 17]);
+    let mut writer = RunLzWriter::with_capacity(0);
+    for (i, channel) in channels.iter().enumerate() {
+        if i != 0 {
+            writer.finish_channel();
+        }
+        for &token in channel {
+            writer.push(token);
+        }
+    }
+    // No explicit channel break after the final copy.
+    assert!(
+        writer
+            .finish()
+            .into_iter()
+            .eq(run_tokens_in_channels(&channels))
+    );
 }
 
 #[test]

@@ -733,79 +733,84 @@ pub(crate) fn prepare_dc_entropy(
                         &mut scratch.dc_predictor,
                     )
                 };
-                // Arm A: the static tree with per-leaf predictor flips.
-                let flipped_tokens: Option<Vec<Vec<Token>>> = (dc_predictor_search
-                    && dc_gradient.iter().any(|&gradient| gradient))
-                .then(|| {
-                    wp_tokens_per_group
-                        .iter()
-                        .zip(&grad_tokens_per_group)
-                        .map(|(wp, grad)| {
-                            wp.iter()
-                                .zip(grad)
-                                .map(|(w, g)| {
-                                    if dc_gradient[w.context as usize] {
-                                        *g
-                                    } else {
-                                        *w
-                                    }
-                                })
-                                .collect()
-                        })
-                        .collect()
-                });
-                let dc_tokens_static = flipped_tokens.as_ref().unwrap_or(&wp_tokens_per_group);
-                let code_static = crate::entropy::optimize_entropy_code_ac_streams(
-                    dc_tokens_static
-                        .iter()
-                        .map(Vec::as_slice)
-                        .chain(meta_tokens_per_group.iter().map(Vec::as_slice)),
-                    K_NUM_DC_CONTEXTS,
-                    &mut scratch.huffman_pool,
-                    effort.huc_select,
-                    ctx.speed,
-                    Some(&ctx.thread_pool),
-                );
-                let tree_static = DcTreeChoice::Static(dc_gradient);
-                let best = if !effort.dc_learned_tree || use_dc_frame {
-                    (
-                        flipped_tokens.unwrap_or_else(|| std::mem::take(&mut wp_tokens_per_group)),
-                        meta_tokens_per_group,
-                        code_static,
-                        tree_static,
-                    )
-                } else {
-                    // Arm B: a per-image learned tree over WP error and channel, with
-                    // its own per-leaf predictor choice. Leaf renumbering shifts the
-                    // metadata contexts, so those tokens are remapped alongside.
-                    let learned = crate::dc_tree::learn_dc_tree(
+                // The learner needs both predictors with their original values.
+                // Afterwards the two buffers can hold the two arms directly.
+                let learned = (effort.dc_learned_tree && !use_dc_frame).then(|| {
+                    crate::dc_tree::learn_dc_tree(
                         num_dc_groups,
                         &wp_tokens_per_group,
                         &grad_tokens_per_group,
                         &props_per_group,
                         &meta_tokens_per_group,
                         &meta_props_per_group,
-                    );
-                    let dc_tokens_learned: Vec<Vec<Token>> = wp_tokens_per_group
-                        .iter()
-                        .zip(&grad_tokens_per_group)
+                    )
+                });
+                if let Some(tree) = &learned {
+                    for ((wp, grad), props) in wp_tokens_per_group
+                        .iter_mut()
+                        .zip(&mut grad_tokens_per_group)
                         .zip(&props_per_group)
-                        .map(|((wp, grad), props)| {
-                            wp.iter()
-                                .zip(grad)
-                                .zip(props)
-                                .map(|((w, g), &p)| {
-                                    let ctx = learned.dc_context[p as usize];
-                                    let value = if learned.leaf_gradient[ctx as usize] {
-                                        g.value
-                                    } else {
-                                        w.value
-                                    };
-                                    Token::new(u32::from(ctx), value)
-                                })
-                                .collect()
-                        })
-                        .collect();
+                    {
+                        for ((w, g), &p) in wp.iter_mut().zip(grad).zip(props) {
+                            // Read the learned choice before overwriting either input.
+                            let ctx = tree.dc_context[p as usize];
+                            let value = if tree.leaf_gradient[ctx as usize] {
+                                g.value
+                            } else {
+                                w.value
+                            };
+                            if dc_gradient[w.context as usize] {
+                                *w = *g;
+                            }
+                            *g = Token::new(u32::from(ctx), value);
+                        }
+                    }
+                } else if dc_predictor_search && dc_gradient.iter().any(|&gradient| gradient) {
+                    for (w, g) in wp_tokens_per_group
+                        .iter_mut()
+                        .flatten()
+                        .zip(grad_tokens_per_group.iter().flatten())
+                    {
+                        if dc_gradient[w.context as usize] {
+                            *w = *g;
+                        }
+                    }
+                }
+                let dc_tokens_static = &wp_tokens_per_group;
+                // Each static context picks a single predictor. Reuse its
+                // default HybridUint counts and add only the metadata.
+                let counted =
+                    (dc_predictor_search && !use_dc_frame && !effort.huc_select).then(|| {
+                        dc_gradient
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &grad)| {
+                                let counts = scratch.dc_predictor.counts
+                                    [i + usize::from(grad) * K_NUM_DC_CONTEXTS];
+                                crate::entropy::Histogram {
+                                    total_count: counts.iter().sum(),
+                                    counts,
+                                }
+                            })
+                            .collect()
+                    });
+                let (code_static, bits_static) = crate::entropy::optimize_dc_streams(
+                    dc_tokens_static
+                        .iter()
+                        .map(Vec::as_slice)
+                        .chain(meta_tokens_per_group.iter().map(Vec::as_slice)),
+                    K_NUM_DC_CONTEXTS,
+                    counted.map(|rows| (dc_tokens_static.len(), rows)),
+                    &mut scratch.huffman_pool,
+                    ctx.speed,
+                    &ctx.thread_pool,
+                );
+                let tree_static = DcTreeChoice::Static(dc_gradient);
+                let best = if let Some(learned) = learned {
+                    // Arm B: a per-image learned tree over WP error and channel, with
+                    // its own per-leaf predictor choice. Leaf renumbering shifts the
+                    // metadata contexts, so those tokens are remapped alongside.
+                    let dc_tokens_learned = std::mem::take(&mut grad_tokens_per_group);
                     let meta_tokens_learned: Vec<Vec<Token>> = meta_tokens_per_group
                         .iter()
                         .zip(&meta_props_per_group)
@@ -820,22 +825,26 @@ pub(crate) fn prepare_dc_entropy(
                                 .collect()
                         })
                         .collect();
-                    let code_learned = crate::entropy::optimize_entropy_code_ac_streams(
+                    let (code_learned, bits_learned) = crate::entropy::optimize_dc_streams(
                         dc_tokens_learned
                             .iter()
                             .map(Vec::as_slice)
                             .chain(meta_tokens_learned.iter().map(Vec::as_slice)),
                         learned.num_contexts,
+                        None,
                         &mut scratch.huffman_pool,
-                        effort.huc_select,
                         ctx.speed,
-                        Some(&ctx.thread_pool),
+                        &ctx.thread_pool,
                     );
                     let tree_learned = DcTreeChoice::Learned(learned.tokens);
                     let cost_static = header(&tree_static, &code_static.as_ref(), scratch)
-                        + payload(dc_tokens_static, &meta_tokens_per_group, &code_static);
+                        + bits_static.unwrap_or_else(|| {
+                            payload(dc_tokens_static, &meta_tokens_per_group, &code_static)
+                        });
                     let cost_learned = header(&tree_learned, &code_learned.as_ref(), scratch)
-                        + payload(&dc_tokens_learned, &meta_tokens_learned, &code_learned);
+                        + bits_learned.unwrap_or_else(|| {
+                            payload(&dc_tokens_learned, &meta_tokens_learned, &code_learned)
+                        });
                     if cost_learned + LEARNED_TREE_MARGIN_BITS < cost_static {
                         (
                             dc_tokens_learned,
@@ -845,13 +854,19 @@ pub(crate) fn prepare_dc_entropy(
                         )
                     } else {
                         (
-                            flipped_tokens
-                                .unwrap_or_else(|| std::mem::take(&mut wp_tokens_per_group)),
+                            std::mem::take(&mut wp_tokens_per_group),
                             meta_tokens_per_group,
                             code_static,
                             tree_static,
                         )
                     }
+                } else {
+                    (
+                        std::mem::take(&mut wp_tokens_per_group),
+                        meta_tokens_per_group,
+                        code_static,
+                        tree_static,
+                    )
                 };
                 match ma_arm {
                     Some((cost, dc_tokens, meta_tokens, code, tree)) => {

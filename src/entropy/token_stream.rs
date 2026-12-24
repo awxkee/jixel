@@ -43,7 +43,7 @@ impl AcToken {
     const MAX_CONTEXT: u32 = (1 << (32 - Self::VALUE_BITS)) - 1;
 
     #[inline]
-    fn unpack(self) -> Token {
+    pub(super) fn unpack(self) -> Token {
         Token::new(self.0 >> Self::VALUE_BITS, self.0 & Self::MAX_VALUE)
     }
 }

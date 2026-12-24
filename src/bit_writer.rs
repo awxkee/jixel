@@ -183,6 +183,43 @@ impl BitWriter {
     }
 }
 
+/// Batch short fields using overlapping whole-word stores. Only complete
+/// bytes are committed. Dropping the guard removes the temporary padding.
+pub(crate) struct FieldWriter<'a>(&'a mut BitWriter);
+
+impl BitWriter {
+    pub(crate) fn fields(&mut self) -> FieldWriter<'_> {
+        self.flush_full_bytes();
+        FieldWriter(self)
+    }
+}
+
+impl FieldWriter<'_> {
+    #[inline(always)]
+    pub(crate) fn write(&mut self, n: usize, bits: u64) {
+        debug_assert!(n <= BitWriter::MAX_BITS_PER_CALL && bits >> n == 0);
+        let w = &mut *self.0;
+        debug_assert!(w.accumulator_bits < 8);
+        let start = w.bits_written >> 3;
+        let value = w.accumulator | (bits << w.accumulator_bits);
+        if start + 8 > w.storage.len() {
+            w.storage.resize(start + 4096, 0);
+        }
+        w.storage[start..start + 8].copy_from_slice(&value.to_le_bytes());
+        // No field plus carry can fill a word, so the shift is at most 56.
+        let count = w.accumulator_bits + n;
+        w.accumulator = value >> (count & !7);
+        w.accumulator_bits = count & 7;
+        w.bits_written += n;
+    }
+}
+
+impl Drop for FieldWriter<'_> {
+    fn drop(&mut self) {
+        self.0.storage.truncate(self.0.bits_written >> 3);
+    }
+}
+
 impl Default for BitWriter {
     fn default() -> Self {
         Self::new()
@@ -259,6 +296,31 @@ mod tests {
                 assert_matches(writer, reference);
             }
         }
+    }
+
+    #[test]
+    fn overlapping_fields_interleave_with_ordinary_writes() {
+        let mut state = 1234567;
+        let mut writer = BitWriter::new();
+        let mut reference = ReferenceWriter::default();
+        for offset in 0..=56 {
+            let header = (1u64 << offset) - 1;
+            writer.write(offset, header);
+            reference.write(offset, header);
+            {
+                let mut fields = writer.fields();
+                for i in 0..160 {
+                    let n = (offset + i) % 57;
+                    let bits = next_random(&mut state) & ((1u64 << n) - 1);
+                    fields.write(n, bits);
+                    reference.write(n, bits);
+                }
+            }
+            assert_matches(&writer, &reference);
+        }
+        writer.zero_pad_to_byte();
+        reference.zero_pad_to_byte();
+        assert_eq!(writer.into_bytes(), reference.bytes);
     }
 
     #[test]

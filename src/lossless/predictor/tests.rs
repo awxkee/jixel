@@ -70,7 +70,11 @@ fn mixed_wp_contexts_preserve_other_channels_predictors_and_leaf_contexts() {
         contexts: [leaf_context; WP_CONTEXT_BUCKETS],
         shift: 6,
     };
-    for chan in [0, 3] {
+    for (chan, x0, y0, gw, gh) in [
+        (0, 0, 0, width, height),
+        (1, 3, 2, width - 4, height - 3),
+        (3, 0, 0, width, height),
+    ] {
         for pred in SLOW_PREDICTORS
             .into_iter()
             .filter(|&p| p != PREDICTOR_WEIGHTED)
@@ -78,35 +82,40 @@ fn mixed_wp_contexts_preserve_other_channels_predictors_and_leaf_contexts() {
             let mut predictors = [PREDICTOR_WEIGHTED; 4];
             predictors[chan] = pred;
             let mut actual = Vec::new();
+            let mut scratch = GradientScratch::default();
             tokenize_channel_with_wp(
                 &image,
                 Some(&alpha),
                 width,
-                0,
-                0,
-                width,
-                height,
+                x0,
+                y0,
+                gw,
+                gh,
                 3,
                 &predictors,
                 chan,
                 grad_pack_interior_scalar,
-                &mut GradientScratch::default(),
+                &mut scratch,
                 &mut actual,
                 WpParams::DEFAULT,
                 Some(&buckets),
             );
+            if chan < 3 {
+                // Color planes already provide i32 rows, even for a partial group.
+                assert!(scratch.cur.is_empty() && scratch.prev.is_empty());
+            }
             let mut expected = Vec::new();
             tokenize_plane_with_wp(
                 leaf_context,
                 |x, y| {
                     if chan == 3 {
-                        alpha.get_i32(y * width + x)
+                        alpha.get_i32((y0 + y) * width + x0 + x)
                     } else {
-                        image.plane_row(chan, y)[x]
+                        image.plane_row(chan, y0 + y)[x0 + x]
                     }
                 },
-                width,
-                height,
+                gw,
+                gh,
                 pred,
                 grad_pack_interior_scalar,
                 &mut GradientScratch::default(),

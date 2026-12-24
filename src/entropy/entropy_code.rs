@@ -225,7 +225,7 @@ impl FrozenTokenPrices {
     }
 
     /// Prices the adjacent `prev = 0/1` coefficient contexts together.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn token_bits_pair(&self, context: u32, value: u32) -> [f32; 2] {
         let cluster0 = self.context_map[context as usize] as usize;
         let cluster1 = self.context_map[context as usize + 1] as usize;
@@ -236,6 +236,11 @@ impl FrozenTokenPrices {
                 self.small_value_bits[cluster1 * Self::NUM_SMALL_VALUES + value],
             ];
         }
+        self.large_token_bits_pair(cluster0, cluster1, value)
+    }
+
+    #[inline(never)]
+    fn large_token_bits_pair(&self, cluster0: usize, cluster1: usize, value: u32) -> [f32; 2] {
         let (symbol0, extra0, _) = uint_encode_with_config(value, self.configs[cluster0]);
         let (symbol1, extra1, _) = uint_encode_with_config(value, self.configs[cluster1]);
         [

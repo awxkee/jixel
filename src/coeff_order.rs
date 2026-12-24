@@ -527,6 +527,20 @@ impl OrderStats {
         self.counts[slot][channel][raw_index] += 1;
     }
 
+    /// Tally every raw position, including LLF, and count the nonzeros
+    /// in the same contiguous pass. Both updates can run in SIMD lanes.
+    #[inline]
+    pub(crate) fn tally_nonzeros(&mut self, slot: usize, channel: usize, block: &[i32]) -> i32 {
+        let counts = &mut self.counts[slot][channel][..block.len()];
+        let mut total = 0;
+        for (count, &level) in counts.iter_mut().zip(block) {
+            let present = u32::from(level != 0);
+            *count += present;
+            total += present as i32;
+        }
+        total
+    }
+
     #[inline]
     pub(crate) fn tally_block(&mut self, slot: usize) {
         if self.counts[slot][0].is_empty() {
@@ -784,6 +798,28 @@ mod tests {
         assert_eq!(coeff_order_context(8), 4);
         assert_eq!(coeff_order_context(1 << 6), 7);
         assert_eq!(coeff_order_context(1 << 20), 7, "must clamp");
+    }
+
+    #[test]
+    fn combined_tally_counts_every_raw_position() {
+        let mut stats = OrderStats::new();
+        let mut expected = OrderStats::new();
+        for (slot, &(_, _, size)) in ORDER_SPECS.iter().enumerate() {
+            for stride in [1, 3, size] {
+                stats.tally_block(slot);
+                expected.tally_block(slot);
+                for c in 0..3 {
+                    let mut block = vec![0; size];
+                    for raw in (c..size).step_by(stride) {
+                        block[raw] = if raw % 2 == 0 { i32::MIN } else { 1 };
+                        expected.tally(slot, c, raw);
+                    }
+                    let count = stats.tally_nonzeros(slot, c, &block);
+                    assert_eq!(count as usize, block.iter().filter(|&&q| q != 0).count());
+                }
+            }
+        }
+        assert_eq!(stats.counts, expected.counts);
     }
 
     #[test]

@@ -244,8 +244,8 @@ effort_gates! {
     /// Final learns of sub-sampled sources keep the full leaf budget and split
     /// candidates (otherwise `MA_LITE_MAX_LEAVES` and `MA_LITE_CANDIDATES`).
     tree_deep_final,
-    /// Final learns sample their source afresh (otherwise they deepen the
-    /// ranking stage's sample set when it matches their own).
+    /// Resample for the final learn, except when a single source and
+    /// preset already supplied the same full-resolution ranking rows.
     tree_fresh_final_samples,
     tree_global_palette,
     /// Channels using only some of their levels code the ranks of those

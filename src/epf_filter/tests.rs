@@ -221,6 +221,53 @@ fn streamed_stages_match_scalar_oracle_with_mixed_blocks_all_tails_and_workers()
     }
 }
 #[test]
+fn proxy_luma_matches_full_filter_bits_across_strips_and_bands() {
+    let pool = ThreadPool::new(3);
+    let mut scratch = CoderScratch::default();
+    let (w, h) = (137usize, 99usize);
+    let image = image(w, h);
+    let blocks = FrameBlocks {
+        xsize: w.div_ceil(8),
+        ysize: h.div_ceil(8),
+        sigma_quant: (0..w.div_ceil(8) * h.div_ceil(8))
+            .map(|i| [-0.1, -1.0, -10.0, 0.0][i % 4])
+            .collect(),
+    };
+    for (name, kernels) in kernels::available() {
+        let mut epf = Epf::new(&pool, &image, &blocks);
+        epf.kernels = kernels;
+        epf.strip = 24;
+        let levels = |image: &Image3F, c| {
+            image
+                .plane_data(c)
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let filter = |iters| LoopFilter::new(iters, None, Some(0.46), Some([31.0, 6.0, 4.5]));
+        let expected =
+            [1, 2, 3].map(|iters| levels(epf.apply(&pool, &mut scratch, &filter(iters), 7), 1));
+        for (index, target) in expected.iter().enumerate() {
+            let y = epf.apply_impl(
+                &pool,
+                &mut scratch,
+                &filter(index as u32 + 1),
+                7,
+                Render::Luma,
+            );
+            assert_eq!(&levels(y, 1), target, "backend={name}, stage={index}");
+        }
+        for strip in [16, 24, 40, 64, 256] {
+            epf.strip = strip;
+            let expected =
+                [1, 2].map(|iters| levels(epf.apply(&pool, &mut scratch, &filter(iters), 7), 1));
+            let pair = epf.apply_impl(&pool, &mut scratch, &filter(2), 7, Render::PilotPair);
+            assert_eq!(levels(pair, 0), expected[0], "backend={name}, single pilot");
+            assert_eq!(levels(pair, 1), expected[1], "backend={name}, double pilot");
+        }
+    }
+}
+#[test]
 fn row_scratch_depends_on_width_and_workers_and_noop_does_not_allocate_output() {
     let mut size = None;
     let pool = ThreadPool::new(2);

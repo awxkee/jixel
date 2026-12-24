@@ -275,6 +275,51 @@ pub(super) fn ma_channel_sample_count(w: usize, h: usize, stride: usize) -> usiz
     (h / stride) * w + (h % stride) * (w / stride) + (h % stride).min(w % stride)
 }
 
+/// A slice of the same evenly spaced ordinals as
+/// `MaSamples::evenly_sampled_indices`, relative to one sampling job.
+/// Keep the fractional position in units of 1 / TARGET of a sample.
+#[derive(Clone, Copy)]
+pub(super) struct SampleWindow {
+    position: u64,
+    step: u64,
+}
+
+impl SampleWindow {
+    const TARGET: u64 = super::ma_source::MA_COARSE_TARGET_SAMPLES as u64;
+    pub(super) const ALL: Self = Self {
+        position: 0,
+        step: Self::TARGET,
+    };
+
+    /// Invert floor(i * total / TARGET) at both job boundaries. Only the
+    /// output count changes. The channel still visits the original pixels.
+    pub(super) fn coarse(start: usize, count: usize, total: usize) -> (Self, usize) {
+        let step = total as u64;
+        debug_assert!(step > Self::TARGET);
+        let begin = start as u64 * Self::TARGET;
+        let end = begin + count as u64 * Self::TARGET;
+        let first = begin.div_ceil(step);
+        let limit = end.div_ceil(step);
+        (
+            Self {
+                position: first * step - begin,
+                step,
+            },
+            (limit - first) as usize,
+        )
+    }
+
+    #[inline]
+    fn take(&mut self) -> bool {
+        let selected = self.position < Self::TARGET;
+        if selected {
+            self.position += self.step;
+        }
+        self.position -= Self::TARGET;
+        selected
+    }
+}
+
 /// Visit the selected pixels with residual tokens under every decoder predictor.
 pub(crate) fn sample_channel_ma<'a, T: Sample + 'a>(
     get_row: impl Fn(usize) -> &'a [T],
@@ -290,21 +335,56 @@ pub(crate) fn sample_channel_ma<'a, T: Sample + 'a>(
 ) where
     i64: From<T>,
 {
-    if use_wp {
-        sample_channel_ma_shared::<T, true>(
-            &get_row, gw, gh, chan, stream, refs, wp_params, stride, &mut push,
-        );
-    } else {
-        sample_channel_ma_shared::<T, false>(
-            &get_row, gw, gh, chan, stream, refs, wp_params, stride, &mut push,
-        );
-    }
+    sample_channel_window(
+        get_row,
+        gw,
+        gh,
+        chan,
+        stream,
+        refs,
+        wp_params,
+        use_wp,
+        stride,
+        SampleWindow::ALL,
+        |p, t, v| {
+            push(p, t, v);
+            true
+        },
+    );
+}
+
+/// Stop the job on the first rejected row. A narrow output buffer that
+/// cannot represent a property will be retried in wide storage.
+pub(super) fn sample_channel_window<'a, T: Sample + 'a>(
+    get_row: impl Fn(usize) -> &'a [T],
+    gw: usize,
+    gh: usize,
+    chan: u32,
+    stream: i32,
+    refs: &[MaRefPlane<'a>],
+    wp_params: WpParams,
+    use_wp: bool,
+    stride: usize,
+    window: SampleWindow,
+    mut push: impl FnMut([i32; NUM_MA_PROPS], [u8; NUM_MA_PREDS], i32) -> bool,
+) where
+    i64: From<T>,
+{
+    let sample = match (use_wp, window.step == SampleWindow::TARGET) {
+        (true, true) => sample_channel_ma_shared::<T, true, false>,
+        (false, true) => sample_channel_ma_shared::<T, false, false>,
+        (true, false) => sample_channel_ma_shared::<T, true, true>,
+        (false, false) => sample_channel_ma_shared::<T, false, true>,
+    };
+    sample(
+        &get_row, gw, gh, chan, stream, refs, wp_params, stride, window, &mut push,
+    );
 }
 
 // Share the loop across callback types: one getter call per row and one output
 // call per selected sample. Keep WP-on/off specializations so disabled WP work
 // is removed, especially for lossy modular sampling.
-fn sample_channel_ma_shared<'a, T: Sample + 'a, const USE_WP: bool>(
+fn sample_channel_ma_shared<'a, T: Sample + 'a, const USE_WP: bool, const COARSE: bool>(
     get_row: &dyn Fn(usize) -> &'a [T],
     gw: usize,
     gh: usize,
@@ -313,7 +393,8 @@ fn sample_channel_ma_shared<'a, T: Sample + 'a, const USE_WP: bool>(
     refs: &[MaRefPlane<'a>],
     wp_params: WpParams,
     stride: usize,
-    push: &mut dyn FnMut([i32; NUM_MA_PROPS], [u8; NUM_MA_PREDS], i32),
+    mut window: SampleWindow,
+    push: &mut dyn FnMut([i32; NUM_MA_PROPS], [u8; NUM_MA_PREDS], i32) -> bool,
 ) where
     i64: From<T>,
 {
@@ -321,7 +402,7 @@ fn sample_channel_ma_shared<'a, T: Sample + 'a, const USE_WP: bool>(
     let disabled = !USE_WP;
     // A row of fixed-predictor symbols fits in scratch. Give strided probes
     // their scalar path so they only calculate symbols at retained positions.
-    let mut dense = if stride == 1 && gw >= 16 {
+    let mut dense = if !COARSE && stride == 1 && gw >= 16 {
         T::ma_row_kernel(selected_row_kernels()).map(|kernel| (kernel, vec![[0; NUM_MA_PREDS]; gw]))
     } else {
         None
@@ -396,8 +477,11 @@ fn sample_channel_ma_shared<'a, T: Sample + 'a, const USE_WP: bool>(
             let local_gradient = (left + north - top_left) as i32;
 
             until_sample -= 1;
-            if until_sample == 0 {
+            let due = until_sample == 0;
+            if due {
                 until_sample = stride;
+            }
+            if due && (!COARSE || window.take()) {
                 let neighbors = PredictorNeighbors {
                     left,
                     top: north,
@@ -447,7 +531,9 @@ fn sample_channel_ma_shared<'a, T: Sample + 'a, const USE_WP: bool>(
                     }
                     tok
                 };
-                push(props, tok, value as i32);
+                if !push(props, tok, value as i32) {
+                    return;
+                }
             }
             previous_local_gradient = local_gradient;
             west_west = west;
@@ -733,4 +819,73 @@ pub(crate) fn tokenize_dc_channel(
             ));
         },
     );
+}
+
+#[test]
+fn coarse_windows_preserve_sample_ordinals_across_jobs() {
+    let target = super::ma_source::MA_COARSE_TARGET_SAMPLES;
+    for total in [target + 1, target * 2, target * 17 + 33] {
+        let mut start = 0;
+        let mut indices = Vec::new();
+        for end in [0, 1, 256, 257, 260, 1024, 32769, total - 1, total] {
+            let (mut window, selected) = SampleWindow::coarse(start, end - start, total);
+            let before = indices.len();
+            indices.extend((start..end).filter(|_| window.take()));
+            assert_eq!(indices.len() - before, selected);
+            start = end;
+        }
+        let expected: Vec<_> = (0..target)
+            .map(|i| (i as u64 * total as u64 / target as u64) as usize)
+            .collect();
+        assert_eq!(indices, expected);
+    }
+}
+
+#[test]
+fn coarse_windows_preserve_predictors_and_rotating_phase() {
+    let (w, h) = (257, 61);
+    let plane: Vec<_> = (0..w * h)
+        .map(|i| (i * 141 % 65536) as i32 - 32767)
+        .collect();
+    let refs = [MaRefPlane {
+        pixels: &plane,
+        stride: w,
+        x0: 0,
+        y0: 0,
+    }];
+    let target = super::ma_source::MA_COARSE_TARGET_SAMPLES;
+    for (stride, use_wp) in [(1, true), (1, false), (3, true), (9, false), (257, true)] {
+        let sample = |window| {
+            let mut result = Vec::new();
+            sample_channel_window(
+                |y| &plane[y * w..][..w],
+                w,
+                h,
+                1,
+                4,
+                &refs,
+                WpParams::DEFAULT,
+                use_wp,
+                stride,
+                window,
+                |p, t, v| {
+                    result.push((p, t, v));
+                    true
+                },
+            );
+            result
+        };
+        let all = sample(SampleWindow::ALL);
+        assert_eq!(all.len(), ma_channel_sample_count(w, h, stride));
+        let start = 257;
+        let total = target * 7 + 13;
+        let (window, count) = SampleWindow::coarse(start, all.len(), total);
+        let selected = sample(window);
+        let expected: Vec<_> = (0..target)
+            .filter_map(|i| ((i as u64 * total as u64 / target as u64) as usize).checked_sub(start))
+            .filter_map(|j| all.get(j).copied())
+            .collect();
+        assert_eq!(selected.len(), count);
+        assert_eq!(selected, expected);
+    }
 }

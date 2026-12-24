@@ -123,29 +123,17 @@ fn halley_cbrt_wasm<const SCALAR_ORDER: bool>(x: v128, a: v128) -> v128 {
 #[inline]
 #[target_feature(enable = "simd128")]
 fn integer_pow_1_3_wasm<const SCALAR_ORDER: bool>(hx: v128) -> v128 {
-    let scale = u32x4_splat(if SCALAR_ORDER { 0xaaaa_aaab } else { 341 });
-    let shift = if SCALAR_ORDER { 33 } else { 10 };
-
-    let lo64 = u64x2_shr(u64x2_extmul_low_u32x4(hx, scale), shift);
-    let hi64 = u64x2_shr(u64x2_extmul_high_u32x4(hx, scale), shift);
-    i8x16_shuffle::<
-        0,
-        1,
-        2,
-        3, // lo lane 0 low u32
-        8,
-        9,
-        10,
-        11, // lo lane 1 low u32
-        16,
-        17,
-        18,
-        19, // hi lane 0 low u32
-        24,
-        25,
-        26,
-        27, // hi lane 1 low u32
-    >(lo64, hi64)
+    // Prescale the fast multiplier so each high word is exactly
+    // floor(hx * 341 / 1024). Scalar order needs one more bit of shift.
+    let scale = u32x4_splat(if SCALAR_ORDER { 0xaaaa_aaab } else { 341 << 22 });
+    let lo = u64x2_extmul_low_u32x4(hx, scale);
+    let hi = u64x2_extmul_high_u32x4(hx, scale);
+    let high = i32x4_shuffle::<1, 3, 5, 7>(lo, hi);
+    if SCALAR_ORDER {
+        u32x4_shr(high, 1)
+    } else {
+        high
+    }
 }
 
 #[inline]
@@ -281,76 +269,67 @@ pub(crate) fn xyb_lattice_wasm(
     r.len() * 4
 }
 
-/// Transform one row-band into separate output planes.
+/// Transform a contiguous row band in place, loading each RGB vector before storing XYB.
 #[target_feature(enable = "simd128")]
-pub(crate) fn to_xyb_wasm_band(
-    m: &XybMatrix,
-    input: [&[f32]; 3],
-    output: [&mut [f32]; 3],
-    w: usize,
-) {
-    let [rp, gp, bp] = input;
-    let [xp, yp, out_bp] = output;
-    for (((((r_row, g_row), b_row), x_row), y_row), out_b_row) in rp
-        .chunks_exact(w)
-        .zip(gp.chunks_exact(w))
-        .zip(bp.chunks_exact(w))
-        .zip(xp.chunks_exact_mut(w))
-        .zip(yp.chunks_exact_mut(w))
-        .zip(out_bp.chunks_exact_mut(w))
-    {
-        let (r_chunks, r_tail) = r_row.as_chunks::<4>();
-        let (g_chunks, g_tail) = g_row.as_chunks::<4>();
-        let (b_chunks, b_tail) = b_row.as_chunks::<4>();
-        let (x_chunks, x_tail) = x_row.as_chunks_mut::<4>();
-        let (y_chunks, y_tail) = y_row.as_chunks_mut::<4>();
-        let (out_b_chunks, out_b_tail) = out_b_row.as_chunks_mut::<4>();
+pub(crate) fn to_xyb_wasm_band(m: &XybMatrix, [r, g, b]: [&mut [f32]; 3]) {
+    assert_eq!(r.len(), g.len());
+    assert_eq!(r.len(), b.len());
+    let (r_chunks, r_tail) = r.as_chunks_mut::<4>();
+    let (g_chunks, g_tail) = g.as_chunks_mut::<4>();
+    let (b_chunks, b_tail) = b.as_chunks_mut::<4>();
 
-        for (((((r4, g4), b4), x4), y4), out_b4) in r_chunks
-            .iter()
-            .zip(g_chunks.iter())
-            .zip(b_chunks.iter())
-            .zip(x_chunks.iter_mut())
-            .zip(y_chunks.iter_mut())
-            .zip(out_b_chunks.iter_mut())
-        {
-            let r = unsafe { v128_load(r4.as_ptr().cast()) };
-            let g = unsafe { v128_load(g4.as_ptr().cast()) };
-            let b = unsafe { v128_load(b4.as_ptr().cast()) };
+    for ((r4, g4), b4) in r_chunks.iter_mut().zip(g_chunks).zip(b_chunks) {
+        let r = unsafe { v128_load(r4.as_ptr().cast()) };
+        let g = unsafe { v128_load(g4.as_ptr().cast()) };
+        let b = unsafe { v128_load(b4.as_ptr().cast()) };
 
-            let (xv, yv, bv) = rgb_to_xyb_f32x4_wasm::<false>(m, r, g, b);
+        let (xv, yv, bv) = rgb_to_xyb_f32x4_wasm::<false>(m, r, g, b);
 
-            unsafe {
-                v128_store(x4.as_mut_ptr().cast(), xv);
-                v128_store(y4.as_mut_ptr().cast(), yv);
-                v128_store(out_b4.as_mut_ptr().cast(), bv);
-            }
-        }
-
-        if !r_tail.is_empty() {
-            let mut r4 = [0.0f32; 4];
-            let mut g4 = [0.0f32; 4];
-            let mut b4 = [0.0f32; 4];
-
-            r4[..r_tail.len()].copy_from_slice(r_tail);
-            g4[..g_tail.len()].copy_from_slice(g_tail);
-            b4[..b_tail.len()].copy_from_slice(b_tail);
-
-            let r = unsafe { v128_load(r4.as_ptr().cast()) };
-            let g = unsafe { v128_load(g4.as_ptr().cast()) };
-            let b = unsafe { v128_load(b4.as_ptr().cast()) };
-
-            let (xv, yv, bv) = rgb_to_xyb_f32x4_wasm::<false>(m, r, g, b);
-
-            unsafe {
-                v128_store(r4.as_mut_ptr().cast(), xv);
-                v128_store(g4.as_mut_ptr().cast(), yv);
-                v128_store(b4.as_mut_ptr().cast(), bv);
-            }
-
-            x_tail.copy_from_slice(&r4[..r_tail.len()]);
-            y_tail.copy_from_slice(&g4[..g_tail.len()]);
-            out_b_tail.copy_from_slice(&b4[..b_tail.len()]);
+        unsafe {
+            v128_store(r4.as_mut_ptr().cast(), xv);
+            v128_store(g4.as_mut_ptr().cast(), yv);
+            v128_store(b4.as_mut_ptr().cast(), bv);
         }
     }
+
+    if !r_tail.is_empty() {
+        let mut r4 = [0.0f32; 4];
+        let mut g4 = [0.0f32; 4];
+        let mut b4 = [0.0f32; 4];
+
+        r4[..r_tail.len()].copy_from_slice(r_tail);
+        g4[..g_tail.len()].copy_from_slice(g_tail);
+        b4[..b_tail.len()].copy_from_slice(b_tail);
+
+        let r = unsafe { v128_load(r4.as_ptr().cast()) };
+        let g = unsafe { v128_load(g4.as_ptr().cast()) };
+        let b = unsafe { v128_load(b4.as_ptr().cast()) };
+
+        let (xv, yv, bv) = rgb_to_xyb_f32x4_wasm::<false>(m, r, g, b);
+
+        unsafe {
+            v128_store(r4.as_mut_ptr().cast(), xv);
+            v128_store(g4.as_mut_ptr().cast(), yv);
+            v128_store(b4.as_mut_ptr().cast(), bv);
+        }
+
+        r_tail.copy_from_slice(&r4[..r_tail.len()]);
+        g_tail.copy_from_slice(&g4[..g_tail.len()]);
+        b_tail.copy_from_slice(&b4[..b_tail.len()]);
+    }
+}
+
+#[test]
+fn positive_cbrt_seed_matches_integer_formula() {
+    crate::xyb::check_cbrt_seed_bits::<4>(|input, scalar| unsafe {
+        let x = v128_load(input.as_ptr().cast());
+        let value = if scalar {
+            cbrt_seed_positive_wasm::<true>(x)
+        } else {
+            cbrt_seed_positive_wasm::<false>(x)
+        };
+        let mut out = [0.0; 4];
+        v128_store(out.as_mut_ptr().cast(), value);
+        out
+    });
 }

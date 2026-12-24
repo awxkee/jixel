@@ -404,6 +404,7 @@ pub(crate) fn reconstruct_dc_avx2(
 }
 
 #[target_feature(enable = "avx2")]
+#[cfg_attr(target_feature = "fma", target_feature(enable = "fma"))]
 fn search_fmla(a: __m256, b: __m256, c: __m256) -> __m256 {
     #[cfg(target_feature = "fma")]
     {

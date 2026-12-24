@@ -69,15 +69,166 @@ impl AcStrategyParams<'_> {
     }
 }
 
-struct SuperBlockContext<'a> {
-    params: AcStrategyParams<'a>,
-    meta_r: f32,
-    scope: SearchScope,
-    dct8_cost_y0: usize,
-    dct8_cost_stride: usize,
+/// Unbiased coefficient-model scores from the merge search, including
+/// the rectangular halves scored alongside each square. NaN marks a miss.
+#[derive(Default)]
+pub(crate) struct SquareCosts {
+    y0: usize,
+    width: usize,
+    dct8: Vec<f32>,
+    dct16: Vec<f32>,
+    tall: Vec<f32>,
+    wide: Vec<f32>,
+    dct32: Vec<f32>,
+}
+
+impl SquareCosts {
+    fn reset(&mut self, width: usize, (y0, y1): (usize, usize), leaf_first: bool, retile: bool) {
+        self.y0 = y0;
+        self.width = width;
+        let rows = y1 - y0;
+        self.dct8.clear();
+        self.dct16.clear();
+        self.tall.clear();
+        self.wide.clear();
+        self.dct32.clear();
+        // The non-leaf-first selector also needs DCT8 for sub-8 refinement.
+        if !leaf_first || retile {
+            self.dct8.resize(width * rows, f32::NAN);
+        }
+        if retile {
+            self.dct16.resize((width / 2) * (rows / 2), f32::NAN);
+            self.dct32.resize((width / 4) * (rows / 4), f32::NAN);
+        }
+    }
+
+    /// The square and both vertical pairs share the 16-point column pass.
+    /// The horizontal halves keep their own transform order but join
+    /// the same chroma decorrelation pass while the input is hot.
+    /// The layout planner uses integer field aggregation for the pairs,
+    /// regardless of the merge pass's choice of quantizer for the square.
+    fn price16(
+        &mut self,
+        sel: &SelectionContext<'_>,
+        scratch: &mut CoderScratch,
+        bx: usize,
+        by: usize,
+        qac: f32,
+        cmap_factor: [f32; 3],
+    ) -> f32 {
+        let p = sel.params;
+        let ctx = p.ctx;
+        let (px, py) = (p.dc_group_px + bx * 8, p.dc_group_py + by * 8);
+        if !self.tall.is_empty()
+            && px + 16 <= p.opsin.xsize()
+            && py + 16 <= p.opsin.ysize()
+            && let Some(pair) = crate::dct::dct16_with_halves()
+        {
+            let coeffs: &mut [[f32; 4096]; 3] = &mut scratch.strategy_coeffs;
+            for (i, dst) in coeffs.iter_mut().enumerate() {
+                let input = dct_input(p.opsin.plane(i), &mut scratch.transform_gather[..], px, py);
+                pair(input, dst.first_chunk_mut::<512>().unwrap());
+                for (j, block) in dst[512..768]
+                    .as_chunks_mut::<128>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
+                    let src = dct_input(
+                        p.opsin.plane(i),
+                        &mut scratch.transform_gather[..],
+                        px,
+                        py + j * 8,
+                    );
+                    (ctx.dct8x16)(src, block);
+                }
+            }
+            let [x, y, b] = coeffs;
+            apply_cfl(ctx, CflXyb { x, y, b }, 768, cmap_factor);
+            let cost = |strategy, off: usize, h, q| {
+                let (d, r) = fixed_dist_and_rate(
+                    ctx,
+                    strategy,
+                    coeffs.each_ref().map(|c| &c[off..off + 128 * h]),
+                    q,
+                    p.qm_mult_x,
+                    p.distance,
+                    2,
+                    h,
+                );
+                rd_cost(DistortionModel::Coefficient, p.distance, sel.meta_r, d, r)
+            };
+            for i in 0..2 {
+                let q = region_qac(sel.quant_field, bx + i, by, 1, 2, p.scale, p.distance);
+                self.tall[(by - self.y0) / 2 * self.width + bx + i] =
+                    cost(STRATEGY_DCT16X8, 256 + i * 128, 1, q);
+                let q = region_qac(sel.quant_field, bx, by + i, 2, 1, p.scale, p.distance);
+                self.wide[(by + i - self.y0) * (self.width / 2) + bx / 2] =
+                    cost(STRATEGY_DCT8X16, 512 + i * 128, 1, q);
+            }
+            return cost(STRATEGY_DCT16X16, 0, 2, qac);
+        }
+        strategy_cost(
+            ctx,
+            scratch,
+            STRATEGY_DCT16X16,
+            p.opsin,
+            px,
+            py,
+            qac,
+            p.qm_mult_x,
+            sel.meta_r,
+            p.distance,
+            cmap_factor,
+        )
+    }
+
+    fn save16(
+        &mut self,
+        selection: &SelectionContext<'_>,
+        x: usize,
+        y: usize,
+        qac: f32,
+        cost: f32,
+    ) {
+        if self.dct16.is_empty() {
+            return;
+        }
+        // The merge search aggregates scaled floats. The layout DP aggregates
+        // the integer field first, so a rounding boundary can change the step.
+        let p = selection.params;
+        if qac == region_qac(selection.quant_field, x, y, 2, 2, p.scale, p.distance) {
+            self.dct16[(y - self.y0) / 2 * (self.width / 2) + x / 2] = cost;
+        }
+    }
+
+    fn save32(&mut self, x: usize, y: usize, cost: f32) {
+        if !self.dct32.is_empty() {
+            self.dct32[(y - self.y0) / 4 * (self.width / 4) + x / 4] = cost;
+        }
+    }
+
+    fn get(&self, x: usize, y: usize, strategy: u8) -> Option<f32> {
+        // A tile can extend past the end of the band that owns its first row.
+        let row = y.checked_sub(self.y0)?;
+        let cost = match strategy {
+            STRATEGY_DCT => self.dct8.get(row * self.width + x),
+            STRATEGY_DCT8X16 if x & 1 == 0 => self.wide.get(row * (self.width / 2) + x / 2),
+            STRATEGY_DCT16X8 if y & 1 == 0 => self.tall.get(row / 2 * self.width + x),
+            STRATEGY_DCT16X16 if (x | y) & 1 == 0 => {
+                self.dct16.get(row / 2 * (self.width / 2) + x / 2)
+            }
+            STRATEGY_DCT32X32 if (x | y) & 3 == 0 => {
+                self.dct32.get(row / 4 * (self.width / 4) + x / 4)
+            }
+            _ => None,
+        }?;
+        cost.is_finite().then_some(*cost)
+    }
 }
 
 struct SuperBlockInput {
+    site_bias: Option<f32>,
     bx: usize,
     by: usize,
     qac: [[f32; 2]; 2],
@@ -236,7 +387,8 @@ fn record_upgrade32_candidates(
 }
 
 fn select_super_block(
-    context: &SuperBlockContext<'_>,
+    context: &SelectionContext<'_>,
+    squares: &mut SquareCosts,
     scratch: &mut CoderScratch,
     ac_strategy: &mut AcStrategyImage,
     input: SuperBlockInput,
@@ -263,6 +415,12 @@ fn select_super_block(
     let mut c8 = [[0.0f32; 2]; 2];
     for dy in 0..2 {
         for dx in 0..2 {
+            let slot = (by0 + dy - squares.y0) * squares.width + bx0 + dx;
+            let current = squares.dct8[slot];
+            if current.is_finite() {
+                c8[dy][dx] = current;
+                continue;
+            }
             c8[dy][dx] = strategy_cost(
                 ctx,
                 scratch,
@@ -276,9 +434,7 @@ fn select_super_block(
                 params.distance,
                 cmap_factor,
             );
-            scratch.dct8_costs
-                [(by0 + dy - context.dct8_cost_y0) * context.dct8_cost_stride + bx0 + dx] =
-                c8[dy][dx];
+            squares.dct8[slot] = c8[dy][dx];
         }
     }
 
@@ -328,20 +484,14 @@ fn select_super_block(
     let (h_bot, h_bot_raw) = rect_cost(px0, py0 + 8, STRATEGY_DCT8X16, qac[1][0].max(qac[1][1]));
 
     // The single DCT16X16 over all four.
-    let c16_raw = strategy_cost(
-        ctx,
-        scratch,
-        STRATEGY_DCT16X16,
-        params.opsin,
-        px0,
-        py0,
-        aggregate_qac_2x2(qac, params.scale, params.distance),
-        params.qm_mult_x,
-        context.meta_r,
-        params.distance,
-        cmap_factor,
-    );
-    let c16 = merge.bias_16x16 * merge.site_bias(params.opsin, px0, py0, 16) * c16_raw;
+    let qac16 = aggregate_qac_2x2(qac, params.scale, params.distance);
+    let c16_raw = squares.price16(context, scratch, bx0, by0, qac16, cmap_factor);
+    squares.save16(context, bx0, by0, qac16, c16_raw);
+    let c16 = merge.bias_16x16
+        * input
+            .site_bias
+            .unwrap_or_else(|| merge.site_bias(params.opsin, px0, py0, 16))
+        * c16_raw;
 
     let use_v_left = ac_strategy.can_place_strategy(bx0, by0, STRATEGY_DCT16X8)
         && merge_beats_dct8(v_left, dct8_left, merge.accept_pair);
@@ -612,27 +762,52 @@ fn find_quant_refinements(
             py,
             cmap,
         );
-        let mut cost = |q: u8| {
-            let qac = params.scale * q as f32;
-            let ReconCost {
-                distortion, rate, ..
-            } = reconstruction_dist_and_rate(
+        // The refinement candidates share the transform, matrices, and
+        // scoring weights. Only the quantizer varies in the fixed model.
+        let mut fixed = prices.is_none().then(|| {
+            recon_input(
                 ctx,
-                recon,
                 coeffs,
                 strategy,
                 params.opsin,
                 px,
                 py,
-                qac,
+                params.scale * current_q as f32,
                 params.qm_mult_x,
                 distance,
                 cmap,
                 cx,
                 cy,
                 false,
-                prices,
-            );
+                true,
+            )
+        });
+        let mut cost = |q: u8| {
+            let qac = params.scale * q as f32;
+            let ReconCost {
+                distortion, rate, ..
+            } = if let Some(input) = &mut fixed {
+                input.quantization.qac = qac;
+                (ctx.recon_dist_and_rate)(recon, input, &ctx.recon_error_kernels)
+            } else {
+                reconstruction_dist_and_rate(
+                    ctx,
+                    recon,
+                    coeffs,
+                    strategy,
+                    params.opsin,
+                    px,
+                    py,
+                    qac,
+                    params.qm_mult_x,
+                    distance,
+                    cmap,
+                    cx,
+                    cy,
+                    false,
+                    prices,
+                )
+            };
             rd_cost(
                 DistortionModel::Reconstruction,
                 distance,
@@ -997,16 +1172,157 @@ fn capture_children(
     }
 }
 
+/// The 4×4 quantizer and the risk gates use the same field values.
+fn merge_quant32(selection: &SelectionContext<'_>, bx: usize, by: usize) -> (f32, [f32; 5]) {
+    let p = selection.params;
+    let merge = p.ctx.merge;
+    let (mut q_min, mut q_max, mut sum) = (u8::MAX, 0u8, 0u32);
+    for iy in 0..4 {
+        for &q in &selection.quant_field.row(by + iy)[bx..bx + 4] {
+            q_min = q_min.min(q);
+            q_max = q_max.max(q);
+            sum += u32::from(q);
+        }
+    }
+    let qac = p.scale * f32::from(aggregate_quant(q_max.max(1), sum, 16, p.distance));
+    let gate = |accept| {
+        risk_gated(
+            merge.risk_k,
+            accept,
+            f32::from(q_min),
+            f32::from(q_max),
+            2.0,
+        )
+    };
+    let mut accept = [gate(merge.accept_32_rect); 5];
+    accept[0] = gate(merge.accept_32);
+    (qac, accept)
+}
+
+fn score_square32(
+    selection: &SelectionContext<'_>,
+    scratch: &mut CoderScratch,
+    (bx, by): (usize, usize),
+    cmap_factor: [f32; 3],
+    bias: f32,
+    children: [[f32; 2]; 2],
+    baseline: [[f32; 2]; 2],
+) -> (f32, [f32; 5]) {
+    let (qac, accept) = merge_quant32(selection, bx, by);
+    // The square must strictly beat both limits in choose_merge_partition.
+    // Keep the factors on the same sides of the comparison for rounding.
+    let limit = children
+        .iter()
+        .flatten()
+        .sum::<f32>()
+        .min(baseline.iter().flatten().sum::<f32>() * accept[0]);
+    let cost = merge_cost32(selection, scratch, bx, by, qac, cmap_factor, bias, limit);
+    (cost, accept)
+}
+
+/// For a full square with the fixed model, luma and the selection quantizer are
+/// independent of chroma. Both chroma costs are nonnegative, so the
+/// biased luma cost can rule out a merge before either chroma DCT.
+/// A nonfinite score remains a cache miss for any later search.
+#[allow(clippy::too_many_arguments)]
+fn merge_cost32(
+    selection: &SelectionContext<'_>,
+    scratch: &mut CoderScratch,
+    bx: usize,
+    by: usize,
+    qac: f32,
+    cmap_factor: [f32; 3],
+    bias: f32,
+    limit: f32,
+) -> f32 {
+    const STRATEGY: u8 = STRATEGY_DCT32X32;
+    let p = selection.params;
+    let ctx = p.ctx;
+    let (px, py) = (p.dc_group_px + bx * 8, p.dc_group_py + by * 8);
+    if !matches!(
+        ctx.speed,
+        crate::Speed::Fastest | crate::Speed::Fast | crate::Speed::Medium
+    ) || p.prices.is_some()
+        || !ctx.coding.is_xyb()
+        || px + 32 > p.opsin.xsize()
+        || py + 32 > p.opsin.ysize()
+    {
+        return strategy_cost(
+            ctx,
+            scratch,
+            STRATEGY,
+            p.opsin,
+            px,
+            py,
+            qac,
+            p.qm_mult_x,
+            selection.meta_r,
+            p.distance,
+            cmap_factor,
+        );
+    }
+    let mut transform = |c: usize, dst: &mut [f32; 4096]| {
+        let input = dct_input(p.opsin.plane(c), &mut scratch.transform_gather[..], px, py);
+        (ctx.dct32x32)(input, dst.first_chunk_mut::<1024>().unwrap());
+    };
+    let [x, y, b]: &mut [[f32; 4096]; 3] = &mut scratch.strategy_coeffs;
+    transform(1, y);
+    let qac = qac * selection_quantizer::scale(ctx, STRATEGY, y, qac, p.distance, selection.meta_r);
+    let scan_pos = crate::coeff_order::scan_pos_lut(32, 32);
+    let score = |c: usize, coeff: &[f32; 4096], qm_mult: f32| {
+        let (d, r) = channel_rd(
+            ctx.sse_and_rate,
+            ctx.rate_log2_lut,
+            scan_pos,
+            &coeff[..1024],
+            inverse_matrix_for(ctx, STRATEGY, c),
+            c,
+            ctx.dequant_bias(c),
+            qac,
+            qm_mult,
+            p.distance,
+            4,
+            4,
+        );
+        (ctx.channel_weight(c) * d, r)
+    };
+    let cost = |d, r| {
+        rd_cost(
+            DistortionModel::Coefficient,
+            p.distance,
+            selection.meta_r,
+            d,
+            r,
+        )
+    };
+    let (yd, yr) = score(1, y, 1.);
+    if bias * cost(yd, yr) >= limit {
+        return f32::INFINITY;
+    }
+    transform(0, x);
+    transform(2, b);
+    apply_cfl(ctx, CflXyb { x, y, b }, 1024, cmap_factor);
+    // As in fixed_dist_and_rate, add X, Y and B in that order.
+    let (xd, xr) = score(0, x, p.qm_mult_x);
+    let (bd, br) = score(2, b, ctx.b_qm_mul());
+    cost(xd + yd + bd, xr + yr + br)
+}
+
 fn select_band(
     selection: &SelectionContext<'_>,
     scratch: &mut CoderScratch,
     ac_strategy: &mut AcStrategyImage,
     band: (usize, usize),
-    chosen32: &mut Vec<Chosen32Cost>,
-    saved: &mut Vec<SavedChild>,
-    upgrades: &mut Vec<MergeUpgradeCandidate>,
-    gains: &mut Vec<f32>,
+    output: &mut AcStrategyBandScratch,
 ) {
+    let AcStrategyBandScratch {
+        chosen32,
+        saved_children: saved,
+        upgrade_candidates: upgrades,
+        sub8_gains: gains,
+        square_costs: squares,
+        ..
+    } = output;
     let params = selection.params;
     let ctx = params.ctx;
     let opsin = params.opsin;
@@ -1021,31 +1337,17 @@ fn select_band(
     let (y_begin, y_end) = band;
     let xsize = ac_strategy.xsize();
     let ysize = ac_strategy.ysize();
-    let super_block = SuperBlockContext {
-        params,
-        meta_r,
-        scope,
-        dct8_cost_y0: y_begin,
-        dct8_cost_stride: xsize,
-    };
     let merge = ctx.merge;
-    // First-pass DCT8 incumbents are consumed again by the sub-8 refinement.
-    // Keep only this worker's row band so parallel selection stays independent.
-    let costs_size = xsize * (y_end - y_begin);
-    if scratch.dct8_costs.len() != xsize * (y_end - y_begin) {
-        scratch.dct8_costs.clear();
-        scratch.dct8_costs.resize(costs_size, f32::NAN);
-    } else {
-        scratch.dct8_costs.fill(f32::NAN);
-    }
     let mut by = y_begin;
     while by + 1 < ysize && by < y_end {
         // A 4-block-tall band can host DCT32X32 only when 4-aligned and fitting.
         let four_row = scope.merge_32() && by.is_multiple_of(4) && by + 4 <= ysize;
+        let mut site_bias = merge.site_bias_row(params.opsin, params.dc_group_py + by * 8);
         let mut bx = 0;
         while bx + 1 < xsize {
             let four_col = bx % 4 == 0 && bx + 4 <= xsize;
             if four_row && four_col && ac_strategy.can_place_strategy(bx, by, STRATEGY_DCT32X32) {
+                let (bias16, m32) = site_bias(params.dc_group_px + bx * 8);
                 let mut children = [[0.0f32; 2]; 2];
                 let mut baseline = [[0.0f32; 2]; 2];
                 let mut prescreened = false;
@@ -1055,10 +1357,12 @@ fn select_band(
                         let sby = by + sy * 2;
                         let qac = block_qac_2x2(quant_field, sbx, sby, scale);
                         let costs = select_super_block(
-                            &super_block,
+                            selection,
+                            squares,
                             scratch,
                             ac_strategy,
                             SuperBlockInput {
+                                site_bias: Some(bias16[sy][sx]),
                                 bx: sbx,
                                 by: sby,
                                 qac,
@@ -1075,21 +1379,17 @@ fn select_band(
                     bx += 4;
                     continue;
                 }
-                let qac32 = region_qac(quant_field, bx, by, 4, 4, scale, distance);
                 let cmap_factor = cmap_factors(ctx.cfl_frame(), ytox_map, ytob_map, bx, by);
-                let cost32 = strategy_cost(
-                    ctx,
+                let (cost32, accept) = score_square32(
+                    selection,
                     scratch,
-                    STRATEGY_DCT32X32,
-                    opsin,
-                    params.dc_group_px + bx * 8,
-                    params.dc_group_py + by * 8,
-                    qac32,
-                    qm_mult_x,
-                    meta_r,
-                    distance,
+                    (bx, by),
                     cmap_factor,
+                    merge.bias_32x32 * m32,
+                    children,
+                    baseline,
                 );
+                squares.save32(bx, by, cost32);
                 // Two DCT32X16 (each 2 wide x 4 tall) tiling the region: left +
                 // right, and two DCT16X32 (each 4 wide x 2 tall): top + bottom.
                 // Skipped under `SearchScope::Squares`.
@@ -1124,12 +1424,6 @@ fn select_band(
                     record_upgrade32_candidates(upgrades, ac_strategy, bx, by, raw, children);
                 }
                 let sites = merge32_sites(bx, by);
-                let m32 = merge.site_bias(
-                    params.opsin,
-                    params.dc_group_px + bx * 8,
-                    params.dc_group_py + by * 8,
-                    32,
-                );
                 let mut costs = raw.map(|c| merge.bias_rect32 * m32 * c);
                 costs[0] = merge.bias_32x32 * m32 * cost32;
                 for (k, &(x, y, strategy)) in sites.iter().enumerate() {
@@ -1138,27 +1432,7 @@ fn select_band(
                     }
                 }
 
-                let (mut q_min, mut q_max) = (u8::MAX, 0u8);
-                for iy in 0..4 {
-                    for &q in &quant_field.row(by + iy)[bx..bx + 4] {
-                        q_min = q_min.min(q);
-                        q_max = q_max.max(q);
-                    }
-                }
-                let gate =
-                    |accept: f32| risk_gated(merge.risk_k, accept, q_min as f32, q_max as f32, 2.0);
-                let mask = choose_merge_partition(
-                    children,
-                    baseline,
-                    costs,
-                    [
-                        gate(merge.accept_32),
-                        gate(merge.accept_32_rect),
-                        gate(merge.accept_32_rect),
-                        gate(merge.accept_32_rect),
-                        gate(merge.accept_32_rect),
-                    ],
-                );
+                let mask = choose_merge_partition(children, baseline, costs, accept);
                 for (k, &(x, y, strategy)) in sites.iter().enumerate() {
                     if mask & (1 << k) == 0 {
                         continue;
@@ -1180,10 +1454,16 @@ fn select_band(
                 for sby in [by, by + 2] {
                     let qac = block_qac_2x2(quant_field, bx, sby, scale);
                     let _ = select_super_block(
-                        &super_block,
+                        selection,
+                        squares,
                         scratch,
                         ac_strategy,
-                        SuperBlockInput { bx, by: sby, qac },
+                        SuperBlockInput {
+                            site_bias: None,
+                            bx,
+                            by: sby,
+                            qac,
+                        },
                         saved,
                         upgrades,
                     );
@@ -1192,10 +1472,16 @@ fn select_band(
             } else {
                 let qac = block_qac_2x2(quant_field, bx, by, scale);
                 let _ = select_super_block(
-                    &super_block,
+                    selection,
+                    squares,
                     scratch,
                     ac_strategy,
-                    SuperBlockInput { bx, by, qac },
+                    SuperBlockInput {
+                        site_bias: None,
+                        bx,
+                        by,
+                        qac,
+                    },
                     saved,
                     upgrades,
                 );
@@ -1223,7 +1509,7 @@ fn select_band(
             if ac_strategy.raw_strategy(bx, by) != STRATEGY_DCT {
                 continue;
             }
-            let cached_dct8 = scratch.dct8_costs[(by - y_begin) * xsize + bx];
+            let cached_dct8 = squares.dct8[(by - y_begin) * xsize + bx];
             if let Some((cand, gain, _)) = evaluate_sub8_candidate(
                 params,
                 scratch,
@@ -1629,6 +1915,7 @@ fn learn_rate_prices(
             num_threads,
             None,
             SelectionPass::Pilot,
+            &[],
         );
         return RatePrices::learn(
             ctx,
@@ -1705,6 +1992,7 @@ fn learn_rate_prices(
         num_threads,
         None,
         SelectionPass::Pilot,
+        &[],
     );
     RatePrices::learn(
         ctx,
@@ -1721,6 +2009,98 @@ fn learn_rate_prices(
         Some(&layout),
         num_threads,
     )
+}
+
+pub(crate) struct Dct8Scores {
+    slopes: (i8, i8),
+    costs: [f32; 64],
+}
+
+/// The fixed coefficient model at Fastest and Fast can score all full DCT8 leaves
+/// immediately after their tile's closed-form CfL fit. Keep just the
+/// resulting costs. Partial blocks still use the ordinary padded transform.
+/// This fit has no causal slope predictor, so tiles can run independently.
+pub(crate) fn fit_and_score_dct8(
+    ctx: &EncodingContext,
+    scratch: &mut CoderScratch,
+    opsin: &Image3F,
+    px: usize,
+    py: usize,
+    quant: &ImageB,
+    scale: f32,
+    ytox: &mut ImageSB,
+    ytob: &mut ImageSB,
+    distance: f32,
+    x_qm_scale: u32,
+    num_threads: usize,
+) -> Vec<Dct8Scores> {
+    if !matches!(ctx.speed, crate::Speed::Fastest | crate::Speed::Fast)
+        || ctx.speed.effort().learned_rate
+        || use_dct8_only_for_content(ctx, distance)
+        || !ctx.coding.is_xyb()
+        || crate::color_correlation::cfl_slope_search(ctx)
+    {
+        return Vec::new();
+    }
+    let qm_mult_x = 1.25f32.powf(x_qm_scale as f32 - 2.0);
+    let width = ytox.xsize();
+    let full_w = ((opsin.xsize() - px) / 8).min(quant.xsize());
+    let full_h = ((opsin.ysize() - py) / 8).min(quant.ysize());
+    let scores = ctx.thread_pool.steal_map_with_threads(
+        scratch,
+        width * ytox.ysize(),
+        num_threads,
+        |i, scratch| {
+            let (x, y) = (i % width * 8, i / width * 8);
+            let coeffs: &mut [[f32; 4096]; 3] = &mut scratch.strategy_coeffs;
+            let w = full_w.saturating_sub(x).min(8);
+            let h = full_h.saturating_sub(y).min(8);
+            let slopes = crate::color_correlation::fit_dct8_tile(
+                ctx,
+                opsin,
+                px / 8 + x,
+                py / 8 + y,
+                w,
+                h,
+                distance,
+                coeffs,
+            );
+            let mut costs = [f32::NAN; 64];
+            let [a, l, b] = coeffs;
+            let cfl = ctx.cfl_frame();
+            let factors = [
+                crate::color_correlation::y_to_x_ratio(cfl, slopes.0),
+                0.0,
+                crate::color_correlation::y_to_b_ratio(cfl, slopes.1),
+            ];
+            apply_cfl(ctx, CflXyb { x: a, y: l, b }, h * w * 64, factors);
+            for dy in 0..h {
+                let row = quant.row(y + dy);
+                for dx in 0..w {
+                    let j = dy * w + dx;
+                    let qac = scale * row[x + dx] as f32;
+                    let (d, r) = fixed_dist_and_rate(
+                        ctx,
+                        STRATEGY_DCT,
+                        coeffs.each_ref().map(|c| &c[j * 64..j * 64 + 64]),
+                        qac,
+                        qm_mult_x,
+                        distance,
+                        1,
+                        1,
+                    );
+                    costs[dy * 8 + dx] =
+                        rd_cost(DistortionModel::Coefficient, distance, META_R, d, r);
+                }
+            }
+            Dct8Scores { slopes, costs }
+        },
+    );
+    for (i, tile) in scores.iter().enumerate() {
+        ytox.row_mut(i / width)[i % width] = tile.slopes.0;
+        ytob.row_mut(i / width)[i % width] = tile.slopes.1;
+    }
+    scores
 }
 
 pub(crate) fn fill_ac_strategy(
@@ -1740,6 +2120,7 @@ pub(crate) fn fill_ac_strategy(
     fine_fallbacks: &mut Vec<u8>,
     dp_regions: &mut Vec<crate::dc_group_data::DpRegion>,
     num_threads: usize,
+    dct8_scores: &[Dct8Scores],
 ) -> f32 {
     let learned = ctx.learned_rate
         && ctx.speed.effort().learned_rate
@@ -1779,6 +2160,7 @@ pub(crate) fn fill_ac_strategy(
         num_threads,
         prices,
         SelectionPass::Full,
+        dct8_scores,
     )
 }
 
@@ -1933,6 +2315,7 @@ fn select_transforms(
     num_threads: usize,
     prices: Option<std::sync::Arc<RatePrices>>,
     pass: SelectionPass,
+    dct8_scores: &[Dct8Scores],
 ) -> f32 {
     fine_rollbacks.clear();
     fine_fallbacks.clear();
@@ -1983,26 +2366,50 @@ fn select_transforms(
         LEAF_FIRST_MAX_DISTANCE
     };
     let leaf_first = distance <= leaf_first_max;
+    let retile_coefficient = pass == SelectionPass::Full
+        && speed.effort().layout_dp_coefficient
+        && !speed.effort().layout_retile
+        && ctx.coding.is_xyb();
     let run_band = |scratch: &mut CoderScratch,
                     output: &mut AcStrategyBandScratch,
                     strategy: &mut AcStrategyImage,
                     band: (usize, usize)| {
+        output
+            .square_costs
+            .reset(xsize, band, leaf_first, retile_coefficient);
+        // Medium fits CfL by search instead of closed-form regression.
+        // Its DCT8 scores are unavailable, but each full square can still
+        // share its column pass with the two vertical pairs for the DP.
+        let share_halves = !dct8_scores.is_empty()
+            || (speed == crate::Speed::Medium && retile_coefficient && prices.is_none());
+        if share_halves && crate::dct::dct16_with_halves().is_some() {
+            output
+                .square_costs
+                .tall
+                .resize(xsize * ((band.1 - band.0) / 2), f32::NAN);
+            output
+                .square_costs
+                .wide
+                .resize((xsize / 2) * (band.1 - band.0), f32::NAN);
+        }
+        if !dct8_scores.is_empty() {
+            // A band may start halfway through a tile row. Unscored
+            // edge blocks retain the miss sentinel and use padded input.
+            let stride = xsize.div_ceil(8);
+            for (row, costs) in output.square_costs.dct8.chunks_exact_mut(xsize).enumerate() {
+                let y = band.0 + row;
+                for (tx, dst) in costs.chunks_mut(8).enumerate() {
+                    let src = &dct8_scores[y / 8 * stride + tx].costs;
+                    let first = y % 8 * 8;
+                    dst.copy_from_slice(&src[first..first + dst.len()]);
+                }
+            }
+        }
         if leaf_first {
             leaf_first::select_band_leaf_first(&selection, scratch, strategy, band, output);
-            output.dct8_costs.clear();
             output.sub8_gains.clear();
         } else {
-            select_band(
-                &selection,
-                scratch,
-                strategy,
-                band,
-                &mut output.chosen32,
-                &mut output.saved_children,
-                &mut output.upgrade_candidates,
-                &mut output.sub8_gains,
-            );
-            output.dct8_costs.clone_from(&scratch.dct8_costs);
+            select_band(&selection, scratch, strategy, band, output);
         }
     };
     if !parallel_selection {
@@ -2197,11 +2604,7 @@ fn select_transforms(
 
     // Tiers without the reconstruction DP re-tile the merge search's tiles
     // under its own coefficient model before any reconstruction pass.
-    if pass == SelectionPass::Full
-        && speed.effort().layout_dp_coefficient
-        && !speed.effort().layout_retile
-        && ctx.coding.is_xyb()
-    {
+    if retile_coefficient {
         let band_count = pipeline.bands.len();
         layout_dp::retile_coefficient(
             &selection,
@@ -4012,8 +4415,8 @@ mod tests {
 
     use super::{
         AcStrategyParams, META_R, NO_CHILD_BLOCK, SearchScope, SelectionContext, aggregate_qac_2x2,
-        aggregate_quant, block_boundary_error_stats, cmap_factors, fill_ac_strategy, leaf_first,
-        strategy_cost, sub8_strategy_costs,
+        aggregate_quant, block_boundary_error_stats, cmap_factors, fill_ac_strategy,
+        fit_and_score_dct8, leaf_first, region_qac, strategy_cost, sub8_strategy_costs,
     };
     use crate::coder_scratch::{AcStrategyBandScratch, CoderScratch};
     use crate::dc_group_data::{
@@ -4147,6 +4550,7 @@ mod tests {
             &mut Vec::new(),
             &mut Vec::new(),
             1,
+            &[],
         );
         assert_eq!(strategies.raw_strategy(0, 0), STRATEGY_DCT32X32);
         for (_, _, strat) in strategies.iter_first_blocks() {
@@ -4172,6 +4576,259 @@ mod tests {
             }
         }
         opsin
+    }
+
+    #[test]
+    fn bounded_square_cost_preserves_merge_decisions() {
+        for speed in [
+            crate::Speed::Fastest,
+            crate::Speed::Fast,
+            crate::Speed::Medium,
+        ] {
+            check_bounded_square_cost_preserves_merge_decisions(speed);
+        }
+    }
+
+    fn check_bounded_square_cost_preserves_merge_decisions(speed: crate::Speed) {
+        let opsin = noise_opsin(71, 65, 0xfe_18_42);
+        let mut quant = ImageB::new_fill(8, 8, 1);
+        let x = ImageSB::new_fill(1, 1, -5);
+        let b = ImageSB::new_fill(1, 1, 9);
+        let mut scratch = CoderScratch::default();
+        for distance in [1., 2., 6.] {
+            let ctx = EncodingContext::new(
+                speed,
+                crate::Arbiter::Ssimulacra2,
+                crate::xyb::XybMatrix::SPEC,
+                distance,
+                1,
+            );
+            let factor = cmap_factors(ctx.cfl_frame(), &x, &b, 0, 0);
+            let scale = 1. / 32.;
+            for q in [1, 5, 29] {
+                quant.row_mut(3)[1] = q;
+                let sel = SelectionContext {
+                    params: AcStrategyParams {
+                        ctx: &ctx,
+                        opsin: &opsin,
+                        dc_group_px: 8,
+                        dc_group_py: 8,
+                        distance,
+                        scale,
+                        qm_mult_x: 1.25,
+                        ytox_map: &x,
+                        ytob_map: &b,
+                        prices: None,
+                    },
+                    quant_field: &quant,
+                    meta_r: META_R,
+                    scope: SearchScope::for_speed(ctx.speed),
+                };
+                let (qac, accept) = super::merge_quant32(&sel, 0, 0);
+                assert_eq!(qac, region_qac(&quant, 0, 0, 4, 4, scale, distance));
+                assert_eq!(
+                    accept[0],
+                    super::risk_gated(ctx.merge.risk_k, ctx.merge.accept_32, 1., f32::from(q), 2.)
+                );
+                let reference = strategy_cost(
+                    &ctx,
+                    &mut scratch,
+                    STRATEGY_DCT32X32,
+                    &opsin,
+                    8,
+                    8,
+                    qac,
+                    1.25,
+                    META_R,
+                    distance,
+                    factor,
+                );
+                let bias = 1.03125;
+                let score = reference * bias;
+                for limit in [0., score.next_down(), score, score.next_up(), f32::INFINITY] {
+                    let got =
+                        super::merge_cost32(&sel, &mut scratch, 0, 0, qac, factor, bias, limit);
+                    assert_eq!(got * bias < limit, score < limit);
+                    if limit == 0. {
+                        assert_eq!(got, f32::INFINITY);
+                    }
+                    if got.is_finite() {
+                        assert_eq!(got.to_bits(), reference.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_rectangles_match_independent_scores() {
+        for speed in [
+            crate::Speed::Fastest,
+            crate::Speed::Fast,
+            crate::Speed::Medium,
+        ] {
+            check_cached_rectangles_match_independent_scores(speed);
+        }
+    }
+
+    fn check_cached_rectangles_match_independent_scores(speed: crate::Speed) {
+        if crate::dct::dct16_with_halves().is_none() {
+            return;
+        }
+        let opsin = noise_opsin(49, 65, 0x3749_1128);
+        let mut quant = ImageB::new_fill(5, 6, 1);
+        quant.row_mut(4)[2..4].copy_from_slice(&[2, 9]);
+        quant.row_mut(5)[2..4].copy_from_slice(&[7, 4]);
+        let x = ImageSB::new_fill(1, 1, -5);
+        let b = ImageSB::new_fill(1, 1, 9);
+        let distance = 2.;
+        let scale = 1. / 32.;
+        let ctx = EncodingContext::new(
+            speed,
+            crate::Arbiter::Ssimulacra2,
+            crate::xyb::XybMatrix::SPEC,
+            distance,
+            1,
+        );
+        let mut scratch = CoderScratch::default();
+        let mut cache = super::SquareCosts::default();
+        cache.reset(5, (4, 6), true, true);
+        cache.tall.resize(5, f32::NAN);
+        cache.wide.resize(4, f32::NAN);
+        let sel = SelectionContext {
+            params: AcStrategyParams {
+                ctx: &ctx,
+                opsin: &opsin,
+                dc_group_px: 8,
+                dc_group_py: 16,
+                distance,
+                scale,
+                qm_mult_x: 1.25,
+                ytox_map: &x,
+                ytob_map: &b,
+                prices: None,
+            },
+            quant_field: &quant,
+            meta_r: META_R,
+            scope: SearchScope::for_speed(ctx.speed),
+        };
+        let factor = cmap_factors(ctx.cfl_frame(), &x, &b, 2, 4);
+        cache.price16(&sel, &mut scratch, 2, 4, 9. * scale, factor);
+        for i in 0..2 {
+            for (strategy, bx, by, w, h) in [
+                (STRATEGY_DCT16X8, 2 + i, 4, 1, 2),
+                (super::STRATEGY_DCT8X16, 2, 4 + i, 2, 1),
+            ] {
+                let want = strategy_cost(
+                    &ctx,
+                    &mut scratch,
+                    strategy,
+                    &opsin,
+                    8 + 8 * bx,
+                    16 + 8 * by,
+                    region_qac(&quant, bx, by, w, h, scale, distance),
+                    1.25,
+                    META_R,
+                    distance,
+                    factor,
+                );
+                assert_eq!(
+                    cache.get(bx, by, strategy).unwrap().to_bits(),
+                    want.to_bits()
+                );
+            }
+        }
+        assert!(cache.get(3, 4, super::STRATEGY_DCT8X16).is_none());
+        cache.reset(5, (4, 6), true, true);
+        assert!(cache.get(2, 4, super::STRATEGY_DCT8X16).is_none());
+    }
+
+    #[test]
+    fn fitted_tile_scores_match_separate_dct8_and_cfl() {
+        for speed in [crate::Speed::Fastest, crate::Speed::Fast] {
+            check_fitted_tile_scores_match_separate_dct8_and_cfl(speed);
+        }
+    }
+
+    fn check_fitted_tile_scores_match_separate_dct8_and_cfl(speed: crate::Speed) {
+        // Shift the group and leave both incomplete blocks and complete
+        // blocks in the last tile. Only the latter receive cached scores.
+        let opsin = noise_opsin(8 + 87, 16 + 93, 0x13_42_ab_79);
+        let mut quant = ImageB::new_fill(11, 12, 1);
+        for y in 0..12 {
+            for (x, q) in quant.row_mut(y).iter_mut().enumerate() {
+                *q = 1 + ((7 * x + 11 * y) % 17) as u8;
+            }
+        }
+        for distance in [1.0, 2.0] {
+            let ctx = EncodingContext::new(
+                speed,
+                crate::Arbiter::Ssimulacra2,
+                crate::xyb::XybMatrix::SPEC,
+                distance,
+                1,
+            );
+            let mut scratch = CoderScratch::default();
+            let mut x = ImageSB::new_fill(2, 2, 0);
+            let mut b = x.clone();
+            let mut ref_x = x.clone();
+            let mut ref_b = b.clone();
+            let scale = 1.0 / 32.0;
+            crate::color_correlation::fill_cmap(
+                &ctx,
+                &mut scratch,
+                &opsin,
+                1,
+                2,
+                11,
+                12,
+                &quant,
+                scale,
+                &mut ref_x,
+                &mut ref_b,
+                distance,
+                3,
+            );
+            let scores = fit_and_score_dct8(
+                &ctx,
+                &mut scratch,
+                &opsin,
+                8,
+                16,
+                &quant,
+                scale,
+                &mut x,
+                &mut b,
+                distance,
+                3,
+                1,
+            );
+            assert_eq!(x.as_slice(), ref_x.as_slice());
+            assert_eq!(b.as_slice(), ref_b.as_slice());
+            for by in 0..12 {
+                for bx in 0..11 {
+                    let got = scores[by / 8 * 2 + bx / 8].costs[by % 8 * 8 + bx % 8];
+                    if bx == 10 || by == 11 {
+                        assert!(got.is_nan());
+                        continue;
+                    }
+                    let want = strategy_cost(
+                        &ctx,
+                        &mut scratch,
+                        STRATEGY_DCT,
+                        &opsin,
+                        8 + bx * 8,
+                        16 + by * 8,
+                        region_qac(&quant, bx, by, 1, 1, scale, distance),
+                        1.25,
+                        META_R,
+                        distance,
+                        cmap_factors(ctx.cfl_frame(), &x, &b, bx, by),
+                    );
+                    assert_eq!(got.to_bits(), want.to_bits(), "block ({bx},{by})");
+                }
+            }
+        }
     }
 
     fn run_selector(speed: crate::Speed, distance: f32, threads: usize) -> (AcStrategyImage, f32) {
@@ -4224,6 +4881,7 @@ mod tests {
             &mut Vec::new(),
             &mut Vec::new(),
             threads,
+            &[],
         );
         (strategies, benefit, fine_rollbacks)
     }
@@ -4659,6 +5317,123 @@ mod tests {
             }
         }
         assert!(max_off < 1e-4, "DCT8 basis not orthogonal: {max_off}");
+    }
+
+    #[test]
+    fn joint_site_biases_match_independent_sites() {
+        for speed in [
+            crate::Speed::Fastest,
+            crate::Speed::Fast,
+            crate::Speed::Medium,
+        ] {
+            let merge =
+                crate::ac_strategy::MergeTuning::new(2.0, crate::Arbiter::Ssimulacra2, speed);
+            let mut opsin = noise_opsin(161, 67, 0x731b);
+            for scale in [1.0f32, 0.01, 0.0] {
+                for y in 0..opsin.ysize() {
+                    for value in opsin.plane_row_mut(1, y) {
+                        *value = *value * scale + 0.7;
+                    }
+                }
+                for y in [0, 32, 40] {
+                    let mut site_bias = merge.site_bias_row(&opsin, y);
+                    for x in [0, 32, 64, 96, 128, 132, 25] {
+                        let (pair, whole) = site_bias(x);
+                        assert_eq!(whole.to_bits(), merge.site_bias(&opsin, x, y, 32).to_bits());
+                        for (dy, row) in pair.into_iter().enumerate() {
+                            for (dx, bias) in row.into_iter().enumerate() {
+                                assert_eq!(
+                                    bias.to_bits(),
+                                    merge
+                                        .site_bias(&opsin, x + dx * 16, y + dy * 16, 16)
+                                        .to_bits()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn square_scores_match_the_coefficient_dp_across_selector_passes() {
+        let mut output = AcStrategyBandScratch::default();
+        let mut scratch = CoderScratch::default();
+        let opsin = noise_opsin(56, 72, 0x1abf);
+        let maps = ImageSB::new_fill(1, 2, 15);
+        let mut qf = ImageB::new_fill(7, 9, 1);
+        qf.row_mut(7)[5] = 23;
+        let band = (4, 8);
+        for (distance, leaf_first) in [(1.0, true), (4.0, false)] {
+            let ctx = EncodingContext::new(
+                crate::Speed::Fast,
+                crate::Arbiter::Ssimulacra2,
+                crate::xyb::XybMatrix::SPEC,
+                distance,
+                1,
+            );
+            let params = AcStrategyParams {
+                ctx: &ctx,
+                opsin: &opsin,
+                dc_group_px: 0,
+                dc_group_py: 0,
+                distance,
+                scale: 0.1,
+                qm_mult_x: 1.0,
+                ytox_map: &maps,
+                ytob_map: &maps,
+                prices: None,
+            };
+            let selection = SelectionContext {
+                params,
+                quant_field: &qf,
+                meta_r: META_R,
+                scope: SearchScope::SQUARES,
+            };
+            let mut map = AcStrategyImage::new(7, 9);
+            output.square_costs.reset(7, band, leaf_first, true);
+            if leaf_first {
+                leaf_first::select_band_leaf_first(
+                    &selection,
+                    &mut scratch,
+                    &mut map,
+                    band,
+                    &mut output,
+                );
+            } else {
+                super::select_band(&selection, &mut scratch, &mut map, band, &mut output);
+            }
+            let scores = &output.square_costs;
+            for (x, y, size, strategy) in [
+                (5, 7, 1, STRATEGY_DCT),
+                (4, 4, 2, STRATEGY_DCT16X16),
+                (0, 4, 4, STRATEGY_DCT32X32),
+            ] {
+                let expected = strategy_cost(
+                    &ctx,
+                    &mut scratch,
+                    strategy,
+                    &opsin,
+                    x * 8,
+                    y * 8,
+                    super::region_qac(&qf, x, y, size, size, params.scale, distance),
+                    params.qm_mult_x,
+                    META_R,
+                    distance,
+                    cmap_factors(ctx.cfl_frame(), &maps, &maps, x, y),
+                );
+                assert_eq!(
+                    scores.get(x, y, strategy).unwrap().to_bits(),
+                    expected.to_bits()
+                );
+            }
+            assert_eq!(scores.get(1, 4, STRATEGY_DCT16X16), None);
+            assert_eq!(scores.get(0, 8, STRATEGY_DCT), None);
+            // At d4 the scaled mean of [1, 1, 1, 23] rounds down to 6
+            // while the integer-domain DP rounds 6.5 up to 7.
+            assert_eq!(scores.get(4, 6, STRATEGY_DCT16X16).is_some(), leaf_first);
+        }
     }
 
     #[test]

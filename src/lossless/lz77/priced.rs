@@ -45,6 +45,22 @@ pub(in crate::lossless) struct LiteralPrices {
 }
 
 impl LiteralPrices {
+    pub(in crate::lossless) fn from_histograms(histograms: &[crate::entropy::Histogram]) -> Self {
+        let mut bits = Vec::with_capacity(histograms.len() * PRICE_SYMBOLS);
+        for histogram in histograms {
+            bits.extend(histogram.counts.iter().map(|&count| {
+                if count == 0 {
+                    0.0
+                } else {
+                    (histogram.total_count as f32 / count as f32).log2()
+                }
+            }));
+        }
+        Self { bits }
+    }
+
+    /// Independent token-by-token reference for the price table.
+    #[cfg(test)]
     pub(in crate::lossless) fn new<T: LiteralToken>(streams: &[&[T]], num_contexts: usize) -> Self {
         let mut counts = vec![0u32; num_contexts * PRICE_SYMBOLS];
         let mut totals = vec![0u32; num_contexts];

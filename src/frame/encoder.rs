@@ -39,12 +39,25 @@ use crate::encoding_context::EncodingContext;
 use crate::image::Image3F;
 use crate::util::EncodeError;
 
+/// Input for the VarDCT frame. The direct RGB8 path has already performed
+/// the opsin transform and cannot supply linear pixels for modular coding.
+pub(crate) enum FrameInput {
+    Linear(Image3F),
+    Xyb(Image3F),
+}
+
+impl From<Image3F> for FrameInput {
+    fn from(linear: Image3F) -> Self {
+        Self::Linear(linear)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_frame(
     ctx: &EncodingContext,
     scratch: &mut CoderScratch,
     distance: f32,
-    linear: Image3F,
+    input: impl Into<FrameInput>,
     coded: Option<Image3F>,
     is_achromatic: bool,
     alpha: Option<&AlphaPlane>,
@@ -54,28 +67,33 @@ pub(crate) fn encode_frame(
     integer_samples: bool,
     writer: &mut BitWriter,
 ) -> Result<bool, EncodeError> {
+    let (pixels, converted) = match input.into() {
+        FrameInput::Linear(image) => (image, false),
+        FrameInput::Xyb(image) => (image, true),
+    };
     let distp = compute_distance_params(distance);
     // Color under partial alpha codes coarser, unless invisible colors are
     // kept (`fill_invisible` off; also for CMYK, whose extra plane is K).
     if fill_invisible
         && let Some(alpha) =
-            alpha.filter(|a| !a.is_constant() && a.len() == linear.xsize() * linear.ysize())
+            alpha.filter(|a| !a.is_constant() && a.len() == pixels.xsize() * pixels.ysize())
     {
         let _ = ctx.alpha_aq.set(crate::adaptive_quant::alpha_block_factors(
             alpha,
-            linear.xsize(),
-            linear.ysize(),
+            pixels.xsize(),
+            pixels.ysize(),
         ));
         #[cfg(feature = "extraslow")]
         if ctx.speed.effort().aq_closed_loop() {
             let _ = ctx.judge_alpha.set(crate::adaptive_quant::judge_alpha(
                 alpha,
-                linear.xsize(),
-                linear.ysize(),
+                pixels.xsize(),
+                pixels.ysize(),
             ));
         }
     }
     if !ctx.coding.is_xyb() {
+        debug_assert!(!converted);
         // Non-XYB planes skip every XYB content heuristic: they read as
         // achromatic to the classifiers, and patches quantize on the XYB
         // lattice.
@@ -95,7 +113,7 @@ pub(crate) fn encode_frame(
                 coded.xsize(),
                 coded.ysize(),
                 crate::lossy_modular::plain_distance(ctx.coding, distance)
-                    * lm_texture_factor(&linear),
+                    * lm_texture_factor(&pixels),
                 ctx.extra_black,
                 ctx.speed,
                 &ctx.thread_pool,
@@ -117,11 +135,17 @@ pub(crate) fn encode_frame(
             crate::LossyModular::Auto if auto => modular(scratch),
             _ => None,
         };
-        let mut aq_source = to_xyb_image(ctx, scratch, linear);
-        if fill_invisible && let Some(alpha) = alpha {
-            crate::invisible::fill_invisible(&mut aq_source, alpha);
+        // Only adaptive masking uses an XYB copy of a non-XYB frame.
+        // A flat field needs neither the conversion nor the extra planes.
+        if distp.flat_quant_code().is_some() {
+            drop(pixels);
+        } else {
+            let mut aq_source = to_xyb_image(ctx, scratch, pixels);
+            if fill_invisible && let Some(alpha) = alpha {
+                crate::invisible::fill_invisible(&mut aq_source, alpha);
+            }
+            let _ = ctx.aq_source.set(aq_source);
         }
-        let _ = ctx.aq_source.set(aq_source);
         ctx.set_plain_matrices(&coded);
         ctx.set_cfl_frame(crate::coding::fit_cfl_frame(ctx.coding, &coded));
         let mut vardct_writer = BitWriter::new();
@@ -155,8 +179,13 @@ pub(crate) fn encode_frame(
         && (ctx.lossy_modular == crate::LossyModular::Force
             || (ctx.lossy_modular == crate::LossyModular::Auto
                 && ctx.speed.effort().lossy_modular_auto));
-    let texture = lossy_modular.then(|| lm_texture_factor(&linear));
-    let mut xyb = to_xyb_image(ctx, scratch, linear);
+    debug_assert!(!converted || !lossy_modular);
+    let texture = lossy_modular.then(|| lm_texture_factor(&pixels));
+    let mut xyb = if converted {
+        pixels
+    } else {
+        to_xyb_image(ctx, scratch, pixels)
+    };
     if fill_invisible && let Some(alpha) = alpha {
         crate::invisible::fill_invisible(&mut xyb, alpha);
     }

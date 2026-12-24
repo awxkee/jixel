@@ -413,7 +413,8 @@ pub(crate) fn reconstruct_dc_sse41(
 fn search_fmla(a: __m128, b: __m128, c: __m128) -> __m128 {
     #[cfg(target_feature = "fma")]
     {
-        _mm_fmadd_ps(a, b, c)
+        // SAFETY: this branch is only compiled for targets requiring FMA.
+        unsafe { _mm_fmadd_ps(a, b, c) }
     }
     #[cfg(not(target_feature = "fma"))]
     {

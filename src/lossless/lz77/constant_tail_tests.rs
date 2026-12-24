@@ -142,3 +142,82 @@ fn tail_writes_the_same_bits_as_materialized_zeros() {
         }
     }
 }
+
+#[test]
+fn packed_ans_sections_match_individual_fields() {
+    use crate::entropy::{ANS_TAB_SIZE, AnsCoder, uint_encode_with_config};
+    let tokens: Vec<_> = (0..1025u32)
+        .map(|i| match i % 7 {
+            // Stress the writer's 31-bit payload limit without expanding a copy.
+            4 if i % 3 == 0 => LzToken::lz77(0, u32::MAX - i * 131, 1),
+            4 => LzToken::lz77(0, i * 281, 1 + i * 13),
+            6 => LzToken::lz77(1, 0, 1),
+            0 | 1 => LzToken::pixel(1, 0),
+            _ => LzToken::pixel(0, (i * 131) & 32767),
+        })
+        .collect();
+    for refined in [false, true] {
+        let mut scratch = CoderScratch::lossless();
+        let code = super::build_lz_pixel_code_ans(
+            false,
+            std::iter::once(tokens.as_slice()),
+            2,
+            64,
+            refined,
+            true,
+            &mut scratch.lz_entropy,
+            &mut scratch.huffman_pool,
+        );
+        assert!(!code.use_prefix_code);
+        // Expand fields in decoder order. Associate ANS words in reverse,
+        // then write every word and payload separately without packing.
+        let cluster = |ctx: usize| code.context_map[ctx] as usize;
+        let literal = |h: usize, v| uint_encode_with_config(v, code.hybrid_uint_configs[h]);
+        for count in [0, 1, 5, 7, 31, tokens.len()] {
+            let mut fields = Vec::new();
+            for &t in &tokens[..count] {
+                let h = cluster(t.context as usize);
+                if t.is_lz77() {
+                    let (s, n, v) = super::lz77_length_encode(t.value);
+                    fields.push((h, (code.lz_min_symbol.max(64) + s, n, v), None));
+                    fields.push((cluster(2), literal(cluster(2), t.distance), None));
+                } else {
+                    fields.push((h, literal(h, t.value), None));
+                }
+            }
+            let mut coder = AnsCoder::new();
+            for (h, (s, _, _), word) in fields.iter_mut().rev() {
+                let size = ANS_TAB_SIZE as usize;
+                *word = coder.put_symbol(
+                    &code.ans_symbols[*h][*s as usize],
+                    &code.ans_reverse_maps[*h * size..][..size],
+                );
+            }
+            if count == tokens.len() {
+                assert!(
+                    fields
+                        .iter()
+                        .any(|&(_, (_, n, _), word)| n == 31 && word.is_some())
+                );
+            }
+            for offset in 0..64 {
+                let mut actual = BitWriter::new();
+                actual.write(offset / 2, 0);
+                actual.write(offset - offset / 2, 0);
+                let mut expected = actual.clone();
+                expected.write(32, u64::from(coder.state()));
+                for &(_, (_, n, bits), word) in &fields {
+                    if let Some(word) = word {
+                        expected.write(16, u64::from(word));
+                    }
+                    expected.write(n as usize, u64::from(bits));
+                }
+                write_lz_section(&tokens[..count], 2, &code, 64, &mut actual);
+                assert_eq!(actual.bits_written(), expected.bits_written());
+                actual.zero_pad_to_byte();
+                expected.zero_pad_to_byte();
+                assert_eq!(actual.into_bytes(), expected.into_bytes());
+            }
+        }
+    }
+}

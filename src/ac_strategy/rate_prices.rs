@@ -51,12 +51,11 @@
 use super::*;
 use crate::ac_context::{
     K_NON_ZERO_BUCKETS, K_NUM_FINE_BLOCK_CTXS, K_ZERO_DENSITY_CONTEXT_COUNT, fine_non_zero_context,
-    zero_density_context, zero_density_context_8x8,
 };
 use crate::adaptive_quant::{dirty_log2f, dirty_log2p1f};
 use crate::coeff_order::{CoeffOrders, OrderStats, derive_orders, order_slot_of};
 use crate::dc_group_data::{NUM_STRATEGIES, STRATEGY_CODE_LUT};
-use crate::entropy::{pack_signed, uint_encode};
+use crate::entropy::uint_encode;
 use crate::util::FastRound;
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
@@ -206,35 +205,22 @@ fn walk_block(
     let size = cx * cy * 64;
     let covered = cx * cy;
     let log2_covered = covered.trailing_zeros() as usize;
-    let width = cx * 8;
-    // Count one contiguous span so the reduction can vectorize across rows.
-    // Subtract LLF entries separately, retaining their original exclusion even
-    // for inputs whose low frequencies have not already been cleared.
-    let values = &block[..size];
-    let mut nzeros = values.iter().filter(|&&q| q != 0).count();
-    for row in values.chunks_exact(width).take(cy) {
-        nzeros -= row[..cx].iter().filter(|&&q| q != 0).count();
-    }
+    let nzeros = crate::group::num_nonzero_except_llf(block, cx, cy) as usize;
     let predicted = ((nzeros + covered - 1) >> log2_covered).min(32) as u32;
     emit(
         fine_non_zero_context(predicted, 0) as usize / K_NUM_FINE_BLOCK_CTXS,
         nzeros as u32,
     );
-    let scan = orders.scan_for(STRATEGY_CODE_LUT[strategy as usize], c);
-    let mut prev = usize::from(nzeros <= size / 16);
-    let mut remaining = nzeros;
-    let mut k = covered;
-    while k < size && remaining != 0 {
-        let coef = block[scan[k] as usize];
-        let context = if covered == 1 {
-            zero_density_context_8x8(remaining, k, prev)
-        } else {
-            zero_density_context(remaining, k, covered, log2_covered, prev)
-        };
-        emit(K_NON_ZERO_BUCKETS + context, pack_signed(coef));
-        prev = usize::from(coef != 0);
-        remaining -= usize::from(coef != 0);
-        k += 1;
+    if nzeros != 0 {
+        let scan = orders.scan_for(STRATEGY_CODE_LUT[strategy as usize], c);
+        crate::group::walk_ac_tokens(
+            &block[..size],
+            scan,
+            covered,
+            log2_covered,
+            nzeros,
+            |context, value| emit(K_NON_ZERO_BUCKETS + context, value),
+        );
     }
 }
 
@@ -405,25 +391,37 @@ fn price_contexts(counts: &mut [f32]) {
     }
 }
 
-/// Compact in place after pricing so pooling and floating-point arithmetic
-/// are unchanged. Only empty rows within the same channel/class/kind share.
-fn compact_price_rows(bits: &mut Vec<f32>, empty: &[bool]) -> Vec<u16> {
-    let mut pooled_rows = [None; 3 * QUANT_CLASSES * 2];
+/// Keep the first empty row of each pool and price the compacted
+/// counts. Removing later all-zero rows leaves the strictly positive
+/// pool sums and the order of their nonzero additions unchanged.
+fn price_compact_rows(bits: &mut Vec<f32>) -> Vec<u16> {
     let mut rows = Vec::with_capacity(ROWS);
     let mut stored = 0;
-    for (row, &empty) in empty.iter().enumerate() {
-        let pool = (row / CONTEXTS) * 2 + usize::from(row % CONTEXTS >= K_NON_ZERO_BUCKETS);
-        if empty && let Some(index) = pooled_rows[pool] {
-            rows.push(index);
-            continue;
+    for _ in 0..3 * QUANT_CLASSES {
+        for n in [K_NON_ZERO_BUCKETS, K_ZERO_DENSITY_CONTEXT_COUNT] {
+            let start = stored;
+            let mut empty = None;
+            for _ in 0..n {
+                let src = rows.len() * SYMBOLS;
+                // Counts start at +0.0 and only positive weights are added.
+                // An OR reduction also lets the compiler scan whole vectors.
+                if bits[src..src + SYMBOLS]
+                    .iter()
+                    .fold(0, |acc, v| acc | v.to_bits())
+                    == 0
+                {
+                    if let Some(index) = empty {
+                        rows.push(index);
+                        continue;
+                    }
+                    empty = Some(stored as u16);
+                }
+                bits.copy_within(src..src + SYMBOLS, stored * SYMBOLS);
+                rows.push(stored as u16);
+                stored += 1;
+            }
+            price_contexts(&mut bits[start * SYMBOLS..stored * SYMBOLS]);
         }
-        let index = stored as u16;
-        if empty {
-            pooled_rows[pool] = Some(index);
-        }
-        bits.copy_within(row * SYMBOLS..(row + 1) * SYMBOLS, stored * SYMBOLS);
-        rows.push(index);
-        stored += 1;
     }
     bits.truncate(stored * SYMBOLS);
     bits.shrink_to_fit();
@@ -582,6 +580,7 @@ impl RatePrices {
 
     /// Raw learned channel bits before `norm` and calibration. Quantizes at
     /// `qac`, while `class_qac` chooses the coding quantizer's entropy class.
+    /// On success `error` holds the coefficient errors for reconstruction.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn channel_rate_bits_with_class(
         &self,
@@ -595,6 +594,7 @@ impl RatePrices {
         distance: f32,
         cx: usize,
         cy: usize,
+        error: &mut [f32],
     ) -> Option<f32> {
         let table = self.tables[strategy as usize].as_ref()?;
         let size = cx * cy * 64;
@@ -603,18 +603,33 @@ impl RatePrices {
             if levels.len() < size {
                 levels.resize(4096, 0);
             }
-            quantize_channel(
-                ctx,
-                strategy,
-                c,
-                &coeffs[..size],
-                qac,
-                qm_mult_x,
-                distance,
-                cx,
-                cy,
-                &mut levels[..size],
-            );
+            let qm = match c {
+                0 => qm_mult_x,
+                2 => ctx.b_qm_mul(),
+                _ => 1.0,
+            };
+            // The learned model consumes the same rounded levels as reconstruction,
+            // with the low-frequency rectangle excluded from both outputs.
+            // SAFETY: dispatch checks CPU features and the kernel checks slice lengths.
+            unsafe {
+                crate::inflated_cost::recon_quantize_error_fn()(
+                    &coeffs[..size],
+                    inverse_matrix_of(ctx, strategy, c),
+                    matrix_for(ctx, strategy, c),
+                    qac * qm,
+                    ctx.dequant_bias(c),
+                    &crate::group::quantize_ac_thresholds_scaled(c, cx, cy, distance, qm),
+                    cx * 8,
+                    cy * 8,
+                    cx * 4,
+                    cx,
+                    cy,
+                    error,
+                    ctx.rate_log2_lut,
+                    &[],
+                    &mut levels[..size],
+                )
+            };
             Self::channel_bits(table, strategy, c, &levels[..size], cx, cy, qf_hi)
         }))
     }
@@ -768,22 +783,8 @@ impl RatePrices {
                 tally(&block, qf_hi, weight);
             }
         }
-        let empty_rows: Vec<bool> = counts
-            .as_chunks::<SYMBOLS>()
-            .0
-            .iter()
-            .map(|row| row.iter().all(|&count| count == 0.0))
-            .collect();
         let mut bits = counts;
-        let (slots, _) = bits.as_chunks_mut::<{ CONTEXTS * SYMBOLS }>();
-        for prices in slots {
-            // The nonzero counts and the coefficients are different
-            // alphabets; each kind pools its own contexts.
-            let split = K_NON_ZERO_BUCKETS * SYMBOLS;
-            price_contexts(&mut prices[..split]);
-            price_contexts(&mut prices[split..]);
-        }
-        let rows = compact_price_rows(&mut bits, &empty_rows);
+        let rows = price_compact_rows(&mut bits);
         let mut table = Table {
             bits,
             rows,
@@ -1005,6 +1006,7 @@ mod tests {
                             distance,
                             1,
                             1,
+                            &mut [0.0; 64],
                         )
                         .unwrap(),
                     token_price,
@@ -1074,6 +1076,7 @@ mod tests {
                         distance,
                         1,
                         1,
+                        &mut [0.0; 64],
                     )
                     .unwrap(),
                 expected,
@@ -1334,23 +1337,18 @@ mod tests {
     fn compact_prices_preserve_every_context_and_pool() {
         let mut dense = vec![0.0f32; ROWS * SYMBOLS];
         for (row, counts) in dense.as_chunks_mut::<SYMBOLS>().0.iter_mut().enumerate() {
-            if row % 7 == 0 {
+            // Exercise entirely empty, fully populated, and sparse pools.
+            if row >= CONTEXTS && (row < CONTEXTS + K_NON_ZERO_BUCKETS || row % 7 == 0) {
                 counts[row % SYMBOLS] = row as f32 + 0.25;
             }
         }
-        let empty: Vec<bool> = dense
-            .as_chunks::<SYMBOLS>()
-            .0
-            .iter()
-            .map(|row| row.iter().all(|&count| count == 0.0))
-            .collect();
+        let mut compact = dense.clone();
         for slot in dense.as_chunks_mut::<{ CONTEXTS * SYMBOLS }>().0 {
             let split = K_NON_ZERO_BUCKETS * SYMBOLS;
             price_contexts(&mut slot[..split]);
             price_contexts(&mut slot[split..]);
         }
-        let mut compact = dense.clone();
-        let rows = compact_price_rows(&mut compact, &empty);
+        let rows = price_compact_rows(&mut compact);
         assert!(compact.len() < dense.len() / 2);
         for (row, &stored) in rows.iter().enumerate() {
             let stored = usize::from(stored) * SYMBOLS;

@@ -84,118 +84,212 @@ fn apart(a: [u8; 3], b: [u8; 3]) -> u8 {
         .max(a[2].abs_diff(b[2]))
 }
 
-/// The colors of a frame with their pixel counts, most frequent first.
+/// A color can be within tolerance of at most 64 fills. Intersect the
+/// channel masks to get exactly those fills, in their original order.
+struct Fills {
+    colors: Vec<[u8; 3]>,
+    near: [[u64; 256]; 3],
+}
+
+impl Fills {
+    fn new() -> Self {
+        const { assert!(MAX_FILLS <= u64::BITS as usize) };
+        Self {
+            colors: Vec::new(),
+            near: [[0; 256]; 3],
+        }
+    }
+
+    fn add(&mut self, color: [u8; 3], tolerance: u8) {
+        let bit = 1u64 << self.colors.len();
+        self.colors.push(color);
+        for (channel, v) in self.near.iter_mut().zip(color) {
+            let lo = v.saturating_sub(tolerance);
+            let hi = v.saturating_add(tolerance);
+            for mask in &mut channel[lo as usize..=hi as usize] {
+                *mask |= bit;
+            }
+        }
+    }
+
+    #[inline]
+    fn matches(&self, [r, g, b]: [u8; 3]) -> u64 {
+        self.near[0][r as usize] & self.near[1][g as usize] & self.near[2][b as usize]
+    }
+
+    fn nearest(&self, color: [u8; 3]) -> Option<[u8; 3]> {
+        let mut mask = self.matches(color);
+        if mask == 0 {
+            return None;
+        }
+        let mut best = self.colors[mask.trailing_zeros() as usize];
+        mask &= mask - 1;
+        while mask != 0 {
+            let other = self.colors[mask.trailing_zeros() as usize];
+            if apart(other, color) < apart(best, color) {
+                best = other;
+            }
+            mask &= mask - 1;
+        }
+        Some(best)
+    }
+}
+
+const END: u16 = u16::MAX;
+struct Color {
+    rgb: [u8; 3],
+    count: u32,
+    next: u16,
+}
+
+/// Keep a stable index for each distinct color across tolerance trials.
+/// Every bucket compares the full RGB value, including on a collision.
 struct Colors {
-    counted: Vec<([u8; 3], u32)>,
+    heads: Vec<u16>,
+    entries: Vec<Color>,
+    ranked: Vec<u16>,
     pixels: usize,
 }
 
 impl Colors {
+    #[inline]
+    fn bucket(&self, color: [u8; 3]) -> usize {
+        let k = key(color);
+        // With 16 bucket bits the low two bytes are a permutation for
+        // each red value, so a chain holds at most 256 distinct colors.
+        ((k ^ (k >> 16).wrapping_mul(0x9e37)) as usize) & (self.heads.len() - 1)
+    }
+
+    #[inline]
+    fn index(&self, color: [u8; 3]) -> Option<usize> {
+        let mut i = self.heads[self.bucket(color)];
+        while i != END {
+            let entry = &self.entries[i as usize];
+            if entry.rgb == color {
+                return Some(i as usize);
+            }
+            i = entry.next;
+        }
+        None
+    }
+
     /// `None` when the frame has more than [`MAX_COLORS`] colors.
     fn new(pixels: &[[u8; 3]]) -> Option<Self> {
-        let mut counts: HashMap<u32, u32> = HashMap::new();
-        // Flat art is long runs of one color: one lookup a run.
+        const { assert!(MAX_COLORS < END as usize) };
+        let buckets = pixels.len().min(1 << 16).next_power_of_two();
+        let mut colors = Self {
+            heads: vec![END; buckets],
+            entries: Vec::new(),
+            ranked: Vec::new(),
+            pixels: pixels.len(),
+        };
         for run in pixels.chunk_by(|a, b| a == b) {
-            *counts.entry(key(run[0])).or_insert(0) += run.len() as u32;
-            if counts.len() > MAX_COLORS {
-                return None;
+            let rgb = run[0];
+            if let Some(i) = colors.index(rgb) {
+                colors.entries[i].count += run.len() as u32;
+            } else {
+                let i = colors.entries.len();
+                if i == MAX_COLORS {
+                    return None;
+                }
+                let bucket = colors.bucket(rgb);
+                let next = std::mem::replace(&mut colors.heads[bucket], i as u16);
+                colors.entries.push(Color {
+                    rgb,
+                    count: run.len() as u32,
+                    next,
+                });
             }
         }
-        let mut counted: Vec<([u8; 3], u32)> = counts
-            .into_iter()
-            .map(|(k, n)| ([(k >> 16) as u8, (k >> 8) as u8, k as u8], n))
-            .collect();
-        counted.sort_unstable_by_key(|&(color, n)| (std::cmp::Reverse(n), color));
-        Some(Self {
-            counted,
-            pixels: pixels.len(),
-        })
+        colors.ranked = (0..colors.entries.len() as u16).collect();
+        colors.ranked.sort_unstable_by_key(|&i| {
+            let e = &colors.entries[i as usize];
+            (std::cmp::Reverse(e.count), e.rgb)
+        });
+        Some(colors)
     }
 
     /// The fills at `tolerance`: frequent colors no closer than it to each
     /// other, each holding [`MIN_FILL_SHARE`] of the frame with the
     /// candidates around it.
-    fn fills(&self, tolerance: u8) -> Vec<[u8; 3]> {
-        let candidates = &self.counted[..self.counted.len().min(FILL_CANDIDATES)];
+    fn fills(&self, tolerance: u8) -> Fills {
+        let candidates = &self.ranked[..self.ranked.len().min(FILL_CANDIDATES)];
         let floor = MIN_FILL_SHARE * self.pixels as f64;
-        // The candidates by cell of a grid one tolerance wide: those
-        // around a color are in its cell and the 26 next to it.
-        let side = i32::from(tolerance) + 1;
-        let cell_of = |color: [u8; 3]| color.map(|value| i32::from(value) / side);
-        let mut cells: HashMap<[i32; 3], Vec<u16>> = HashMap::new();
-        for (index, &(color, _)) in candidates.iter().enumerate() {
-            cells.entry(cell_of(color)).or_default().push(index as u16);
+        // Bin into at most 32 cells per channel. Only visit cells
+        // intersecting the tolerance box, then test the exact distance.
+        let side = (usize::from(tolerance) + 1).max(8);
+        let dim = 256usize.div_ceil(side);
+        let cell = |[r, g, b]: [u8; 3]| {
+            ((r as usize / side) * dim + g as usize / side) * dim + b as usize / side
+        };
+        let mut heads = vec![END; dim * dim * dim];
+        let mut next = Vec::with_capacity(candidates.len());
+        for (rank, &i) in candidates.iter().enumerate() {
+            let slot = cell(self.entries[i as usize].rgb);
+            next.push(std::mem::replace(&mut heads[slot], rank as u16));
         }
-        let mut fills: Vec<[u8; 3]> = Vec::new();
-        for &(color, count) in candidates {
-            if fills.len() == MAX_FILLS {
+        let mut fills = Fills::new();
+        'candidate: for &i in candidates {
+            if fills.colors.len() == MAX_FILLS {
                 break;
             }
-            if fills.iter().any(|&fill| apart(fill, color) <= tolerance) {
+            let color = self.entries[i as usize].rgb;
+            if fills.matches(color) != 0 {
                 continue;
             }
-            let holds = f64::from(count) >= floor || {
-                let [r, g, b] = cell_of(color);
-                let mut held = 0u64;
-                for cell in (r - 1..=r + 1).flat_map(|r| {
-                    (g - 1..=g + 1).flat_map(move |g| (b - 1..=b + 1).map(move |b| [r, g, b]))
-                }) {
-                    for &other in cells.get(&cell).map_or(&[][..], Vec::as_slice) {
-                        let (other, n) = candidates[usize::from(other)];
-                        if apart(other, color) <= tolerance {
-                            held += u64::from(n);
+            if f64::from(self.entries[i as usize].count) >= floor {
+                fills.add(color, tolerance);
+                continue;
+            }
+            let range = |v: u8| {
+                v.saturating_sub(tolerance) as usize / side
+                    ..=v.saturating_add(tolerance) as usize / side
+            };
+            let mut held = 0u64;
+            for r in range(color[0]) {
+                for g in range(color[1]) {
+                    for b in range(color[2]) {
+                        let mut at = heads[(r * dim + g) * dim + b];
+                        while at != END {
+                            let e = &self.entries[candidates[at as usize] as usize];
+                            if apart(e.rgb, color) <= tolerance {
+                                held += u64::from(e.count);
+                                if held as f64 >= floor {
+                                    fills.add(color, tolerance);
+                                    continue 'candidate;
+                                }
+                            }
+                            at = next[at as usize];
                         }
                     }
                 }
-                held as f64 >= floor
-            };
-            if holds {
-                fills.push(color);
             }
         }
         fills
     }
 
-    /// The fill of every color within `tolerance` of one (the nearest).
-    fn fill_of(&self, fills: &[[u8; 3]], tolerance: u8) -> HashMap<u32, u8> {
-        let mut fill_of = HashMap::with_capacity(self.counted.len());
-        for &(color, _) in &self.counted {
-            let nearest = fills
-                .iter()
-                .enumerate()
-                .map(|(index, &fill)| (apart(fill, color), index))
-                .min();
-            if let Some((distance, index)) = nearest
-                && distance <= tolerance
-            {
-                fill_of.insert(key(color), index as u8);
-            }
+    /// Two-color and gray line art have their own exact paths. Keep the
+    /// detection fills so a page mask can reuse them.
+    fn palette_fills(&self) -> Option<Fills> {
+        if self.entries.len() <= 2
+            || self.entries.iter().all(|e| {
+                let [r, g, b] = e.rgb;
+                r == g && g == b
+            })
+        {
+            return None;
         }
-        fill_of
-    }
-
-    /// Whether most of the frame is within a few levels of a few colors.
-    fn is_flat_art(&self) -> bool {
         let fills = self.fills(DETECT_TOLERANCE);
-        if fills.len() < 2 {
-            return false;
+        if fills.colors.len() < 2 {
+            return None;
         }
-        let fill_of = self.fill_of(&fills, DETECT_TOLERANCE);
         let flat: u64 = self
-            .counted
+            .entries
             .iter()
-            .filter(|&&(color, _)| fill_of.contains_key(&key(color)))
-            .map(|&(_, n)| u64::from(n))
+            .filter(|e| fills.matches(e.rgb) != 0)
+            .map(|e| u64::from(e.count))
             .sum();
-        flat as f64 >= MIN_FLAT_SHARE * self.pixels as f64
-    }
-
-    /// Flat art the palette is for: two colors and gray line art take
-    /// exact paths of their own.
-    fn is_palette_art(&self) -> bool {
-        self.counted.len() > 2
-            && !self.counted.iter().all(|&([r, g, b], _)| r == g && g == b)
-            && self.is_flat_art()
+        (flat as f64 >= MIN_FLAT_SHARE * self.pixels as f64).then_some(fills)
     }
 
     /// The frame with every pixel within `tolerance` of a fill replaced by
@@ -203,17 +297,21 @@ impl Colors {
     /// spacing.
     fn quantize(&self, pixels: &[[u8; 3]], tolerance: u8) -> Vec<[u8; 3]> {
         let fills = self.fills(tolerance);
-        let fill_of = self.fill_of(&fills, tolerance);
         let step = u16::from(tolerance) + 1;
-        let mut out: Vec<[u8; 3]> = Vec::with_capacity(pixels.len());
+        let mapped: Vec<_> = self
+            .entries
+            .iter()
+            .map(|e| {
+                fills.nearest(e.rgb).unwrap_or_else(|| {
+                    e.rgb
+                        .map(|v| ((u16::from(v) + step / 2) / step * step).min(255) as u8)
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(pixels.len());
         for run in pixels.chunk_by(|a, b| a == b) {
-            let color = match fill_of.get(&key(run[0])) {
-                Some(&fill) => fills[usize::from(fill)],
-                None => {
-                    run[0].map(|value| ((u16::from(value) + step / 2) / step * step).min(255) as u8)
-                }
-            };
-            out.resize(out.len() + run.len(), color);
+            let index = self.index(run[0]).expect("colors of this frame");
+            out.resize(out.len() + run.len(), mapped[index]);
         }
         out
     }
@@ -235,41 +333,52 @@ fn area_error(
     width: usize,
     height: usize,
 ) -> (f32, f32) {
-    let means = |side: usize| -> Vec<f32> {
-        let (columns, rows) = (width / side, height / side);
-        let mut sums = vec![[0i32; 3]; columns];
-        let mut out = Vec::with_capacity(columns * rows);
-        for block_row in 0..rows {
-            sums.fill([0; 3]);
-            for y in block_row * side..(block_row + 1) * side {
-                let row = y * width..y * width + columns * side;
-                for (sum, (a, b)) in sums.iter_mut().zip(
-                    original[row.clone()]
-                        .chunks_exact(side)
-                        .zip(quantized[row].chunks_exact(side)),
-                ) {
-                    for (p, q) in a.iter().zip(b) {
-                        for c in 0..3 {
-                            sum[c] += i32::from(q[c]) - i32::from(p[c]);
-                        }
+    // Accumulate signed differences only once. Four complete 8x8
+    // blocks give a 16x16 sum exactly, before taking any absolute values.
+    let columns = width / 8;
+    let rows = height / 8;
+    let mut sums = vec![[0i32; 3]; columns];
+    let mut coarse = vec![[0i32; 3]; columns / 2];
+    let mut fine = Vec::with_capacity(columns * rows);
+    let mut largest = 0i32;
+    for block_row in 0..rows {
+        sums.fill([0; 3]);
+        for y in block_row * 8..(block_row + 1) * 8 {
+            let row = y * width..y * width + columns * 8;
+            let pixels = original[row.clone()]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(quantized[row].as_chunks::<8>().0);
+            for (sum, (a, b)) in sums.iter_mut().zip(pixels) {
+                for (p, q) in a.iter().zip(b) {
+                    for c in 0..3 {
+                        sum[c] += i32::from(q[c]) - i32::from(p[c]);
                     }
                 }
             }
-            out.extend(sums.iter().map(|sum| {
-                sum.iter().map(|v| v.abs()).max().unwrap_or(0) as f32 / (side * side) as f32
-            }));
         }
-        out
-    };
-    let mut fine = means(8);
+        fine.extend(
+            sums.iter()
+                .map(|s| s[0].abs().max(s[1].abs()).max(s[2].abs()) as f32 / 64.),
+        );
+        for (sum, pair) in coarse.iter_mut().zip(sums.as_chunks::<2>().0) {
+            for c in 0..3 {
+                sum[c] += pair[0][c] + pair[1][c];
+                if block_row % 2 == 1 {
+                    largest = largest.max(sum[c].abs());
+                    sum[c] = 0;
+                }
+            }
+        }
+    }
     let frequent = if fine.is_empty() {
         0.0
     } else {
         let at = (fine.len() * 99 / 100).min(fine.len() - 1);
         *fine.select_nth_unstable_by(at, f32::total_cmp).1
     };
-    let largest = means(16).into_iter().fold(0.0f32, f32::max);
-    (frequent, largest)
+    (frequent, largest as f32 / 256.)
 }
 
 pub(crate) fn detail_error(
@@ -413,11 +522,16 @@ const SLOW_SHARE: f64 = 0.85;
 /// Which of `pixels` sit within a few levels of one of the fill colors of
 /// `page`, a part of them. `None` when the page is not flat art.
 pub(crate) fn fill_mask(page: &[[u8; 3]], pixels: &[[u8; 3]]) -> Option<Vec<bool>> {
-    let colors = Colors::new(page).filter(Colors::is_palette_art)?;
-    let fill_of = colors.fill_of(&colors.fills(DETECT_TOLERANCE), DETECT_TOLERANCE);
+    let colors = Colors::new(page)?;
+    let fills = colors.palette_fills()?;
+    // A pixel outside the page may be close to a fill without being
+    // a page color. Such a pixel was absent from the original map.
     let mut mask = Vec::with_capacity(pixels.len());
     for run in pixels.chunk_by(|a, b| a == b) {
-        mask.resize(mask.len() + run.len(), fill_of.contains_key(&key(run[0])));
+        mask.resize(
+            mask.len() + run.len(),
+            fills.matches(run[0]) != 0 && colors.index(run[0]).is_some(),
+        );
     }
     Some(mask)
 }
@@ -433,9 +547,7 @@ pub(crate) fn palette_frame(
     distance: f32,
 ) -> Option<std::borrow::Cow<'_, [[u8; 3]]>> {
     let colors = Colors::new(pixels)?;
-    if !colors.is_palette_art() {
-        return None;
-    }
+    colors.palette_fills()?;
     // The widest tolerance up to the distance's own within the limits: the
     // error of whole areas grows with the tolerance, steeply once two
     // fills merge. No tolerance at all is the frame itself.
@@ -542,4 +654,69 @@ pub(crate) fn search<E>(
         _ => last,
     };
     Ok((coded.len() <= lossy).then_some(coded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn medium_palette_collisions_order_and_limit() {
+        let a = [0, 0, 0];
+        let b = [1, 0x9e, 0x37];
+        let colors = Colors::new(&[b, a, b, a, b, [0, 0, 1], [0, 0, 1]]).unwrap();
+        assert_eq!(colors.bucket(a), colors.bucket(b));
+        assert_eq!(colors.fills(0).colors, [b, a, [0, 0, 1]]);
+        let pixels: Vec<_> = (0..=MAX_COLORS)
+            .map(|i| [0, (i >> 8) as u8, i as u8])
+            .collect();
+        assert!(Colors::new(&pixels[..MAX_COLORS]).is_some());
+        assert!(Colors::new(&pixels).is_none());
+    }
+
+    #[test]
+    fn medium_palette_masks_preserve_distance_ties_and_page_membership() {
+        for tolerance in [0, 1, 2, 24] {
+            let mut fills = Fills::new();
+            for i in 0..MAX_FILLS as u8 {
+                fills.add([i * 4, 0, 255], tolerance);
+            }
+            for r in 0..=255 {
+                for color in [[r, 0, 255], [r, 2, 254], [r, 24, 230]] {
+                    let expected = fills
+                        .colors
+                        .iter()
+                        .copied()
+                        .min_by_key(|&f| apart(f, color))
+                        .filter(|&f| apart(f, color) <= tolerance);
+                    assert_eq!(fills.nearest(color), expected);
+                }
+            }
+        }
+        let page = [[10; 3], [20; 3], [0, 5, 3]];
+        assert_eq!(
+            fill_mask(&page, &[[10; 3], [10, 11, 10]]),
+            Some(vec![true, false])
+        );
+    }
+
+    #[test]
+    fn medium_palette_neighbor_counts_cross_cells() {
+        let mut page = vec![[255; 3]; 3000];
+        page.extend([[7; 3], [9; 3], [16; 3]]);
+        // At least two pixels are needed. The pair crosses a bin boundary.
+        let colors = Colors::new(&page).unwrap();
+        assert_eq!(colors.fills(2).colors, [[255; 3], [7; 3]]);
+        assert_eq!(colors.fills(1).colors, [[255; 3]]);
+    }
+
+    #[test]
+    fn medium_palette_coarse_error_combines_signed_blocks() {
+        let mut pixels = [[255; 3]; 17 * 17];
+        for row in pixels.as_chunks_mut::<17>().0.iter_mut().take(16) {
+            row[..8].fill([96; 3]);
+            row[8..16].fill([106; 3]);
+        }
+        assert_eq!(area_error(&[[100; 3]; 17 * 17], &pixels, 17, 17), (6., 1.));
+    }
 }

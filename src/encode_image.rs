@@ -260,9 +260,13 @@ pub enum Speed {
     UltraFast,
     /// 16×16 merges on quiet blocks only, prefix-clustered contexts and the
     /// DC predictor choice. Large lossy frames fit a DC tree with a fixed
-    /// 32-leaf limit and use fast ANS refinement. Lossless is coded as at `Fast`.
+    /// 32-leaf limit and use fast ANS refinement. Large lossless RGB8 photos
+    /// can use sampled prefix codes. For faster decoding of these photos
+    /// select [`DecodingSpeed::Fast`] to avoid per-pixel gradient contexts.
     Fastest,
-    /// Square transforms only; lossless uses no learned context trees.
+    /// Square transforms only. Lossless uses no learned context trees.
+    /// On large RGB8 photos, [`DecodingSpeed::Fast`] can use 128×128 groups
+    /// with shared prefix codes. The default keeps weighted prediction.
     #[default]
     Fast,
     /// `Fast`'s square transforms and coefficient-model layout search with
@@ -2860,12 +2864,9 @@ fn encode_rgb_frame(
         config.color_encoding.primaries,
         config.intensity_target,
     );
-    let ctx = lossy_context(config, distance, XybMatrix::SPEC, width * height);
+    let mut ctx = lossy_context(config, distance, XybMatrix::SPEC, width * height);
     let mut scratch = Box::<CoderScratch>::default();
-    let linear = linearize_rgb::<_, _, 3>(input, width, height, &ctx, &mut scratch, &transform);
-    let mut ctx = ctx;
     ctx.set_coding(config.coding_transform, distance);
-    apply_yellow_opsin(&mut ctx, &linear, distance);
     let cfg = EncodeConfigImpl::with_distance(distance)
         .with_progressive_from(config)
         .with_icc_profile(config.icc_profile.clone())
@@ -2877,6 +2878,32 @@ fn encode_rgb_frame(
         .with_color_encoding(config.color_encoding)
         .with_intensity_target(config.intensity_target)
         .with_num_threads(config.num_threads);
+    // The yellow selector and lossy-modular texture estimate both need
+    // linear RGB. Otherwise a single band pass can decode straight to XYB.
+    if ctx.coding.is_xyb()
+        && !ctx.speed.effort().yellow_opsin
+        && !ctx.speed.effort().lossy_modular_auto
+        && ctx.lossy_modular != LossyModular::Force
+        && let Some(lut) = transform.rgb8_linear_lut()
+        && let Some(convert) = crate::xyb::selected_rgb8_to_xyb(&ctx.xyb, lut)
+    {
+        let mut xyb = Image3F::new(width, height);
+        let pixels = input.as_chunks::<3>().0;
+        for_each_linear_band(&mut xyb, &ctx, &mut scratch, |start, planes| {
+            let src = &pixels[start..start + planes[0].len()];
+            // SAFETY: dispatch checked the CPU features of the selected kernel.
+            unsafe { convert(&ctx.xyb, lut, src, planes) };
+        });
+        return encode_with_coded_planes(
+            crate::frame::FrameInput::Xyb(xyb),
+            None,
+            &cfg,
+            &ctx,
+            &mut scratch,
+        );
+    }
+    let linear = linearize_rgb::<_, _, 3>(input, width, height, &ctx, &mut scratch, &transform);
+    apply_yellow_opsin(&mut ctx, &linear, distance);
     encode_samples_lossy(
         Samples::U8 {
             data: input,
@@ -5230,13 +5257,18 @@ fn encode_with_context(
 /// `coded` carries the planes of a non-XYB frame when they are not the
 /// sRGB rendition of `input`, which then only steers adaptive quantization.
 pub(crate) fn encode_with_coded_planes(
-    input: Image3F,
+    input: impl Into<crate::frame::FrameInput>,
     coded: Option<Image3F>,
     config: &EncodeConfigImpl,
     ctx: &EncodingContext,
     scratch: &mut CoderScratch,
 ) -> Result<Vec<u8>, EncodeError> {
-    let (width, height) = (input.xsize(), input.ysize());
+    let input = input.into();
+    let (width, height) = match &input {
+        crate::frame::FrameInput::Linear(image) | crate::frame::FrameInput::Xyb(image) => {
+            (image.xsize(), image.ysize())
+        }
+    };
     if width == 0 || height == 0 {
         return Err(EncodeError::EmptyImage);
     }

@@ -223,7 +223,7 @@ pub(in crate::lossless) fn tokenize_runs_with_wp(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tokenize_channel_with_wp(
+pub(in crate::lossless) fn tokenize_channel_with_wp(
     linear: &Image3Si,
     alpha: Option<&AlphaPlane>,
     xsize: usize,
@@ -303,19 +303,6 @@ pub(super) fn tokenize_channel_with_wp(
                 out,
                 wp_params,
                 &mut gradient.wp,
-            );
-        } else if predictors[chan] == PREDICTOR_GRADIENT {
-            // Keep the existing staged SIMD path for color gradients.
-            tokenize_plane_with_wp(
-                ctx,
-                |gx, gy| linear.plane_row(chan, y0 + gy)[x0 + gx],
-                gw,
-                gh,
-                PREDICTOR_GRADIENT,
-                grad_pack_fn,
-                gradient,
-                out,
-                wp_params,
             );
         } else {
             tokenize_plane_rows(

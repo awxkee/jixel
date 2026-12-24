@@ -27,6 +27,9 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+mod residual;
+pub(crate) use residual::{Shape as ResidualShape, cluster_residuals};
+
 use super::dlog2::f_log2;
 use super::histogram::Histogram;
 use super::huffman_tree::{HuffmanNode, create_huffman_tree};
@@ -74,7 +77,7 @@ impl<const MAX_CONTEXTS: usize> Default for FixedClusterScratch<MAX_CONTEXTS> {
     }
 }
 
-type CountsBitCostFn = fn(&[u32; ALPHABET_SIZE], u32) -> f32;
+type CountsBitCostFn = fn(&[u32], u32) -> f32;
 
 #[inline]
 #[cfg_attr(
@@ -84,7 +87,7 @@ type CountsBitCostFn = fn(&[u32; ALPHABET_SIZE], u32) -> f32;
     ),
     allow(dead_code)
 )]
-fn counts_bit_cost_scalar(counts: &[u32; ALPHABET_SIZE], total_count: u32) -> f32 {
+fn counts_bit_cost_scalar(counts: &[u32], total_count: u32) -> f32 {
     debug_assert_ne!(total_count, 0);
     let log_total = dirty_log2f(total_count as f32);
     let mut cost = 0.0f32;
@@ -133,7 +136,7 @@ fn select_counts_bit_cost_fn() -> CountsBitCostFn {
     counts_bit_cost_scalar
 }
 
-fn counts_bit_cost(counts: &[u32; ALPHABET_SIZE], total_count: u32) -> f32 {
+fn counts_bit_cost(counts: &[u32], total_count: u32) -> f32 {
     if total_count == 0 {
         return 0.0;
     }
@@ -204,7 +207,7 @@ fn add_counts(dst: &mut [u32; ALPHABET_SIZE], src: &[u32; ALPHABET_SIZE]) {
     }
 }
 
-fn histogram_add(a: &mut Histogram, b: &Histogram) {
+pub(crate) fn histogram_add(a: &mut Histogram, b: &Histogram) {
     add_counts(&mut a.counts, &b.counts);
     a.total_count += b.total_count;
 }
@@ -216,19 +219,38 @@ fn histogram_sub(a: &mut Histogram, b: &Histogram) {
     a.total_count -= b.total_count;
 }
 
+// A merge cannot introduce new symbols. Keep the occupied prefix aligned
+// to whole SIMD groups so every count stays in its original reduction lane.
+fn histogram_width(input: &[Histogram]) -> usize {
+    let mut width = 0;
+    for h in input {
+        if h.total_count == 0 {
+            continue;
+        }
+        if let Some(i) = h.counts[width..].iter().rposition(|&c| c != 0) {
+            width += (i + 1).next_multiple_of(8);
+            if width == ALPHABET_SIZE {
+                break;
+            }
+        }
+    }
+    width
+}
+
+#[inline]
 fn histogram_distance(
     a: &Histogram,
     b: &Histogram,
     a_cost: f32,
     b_cost: f32,
-    scratch: &mut [u32; ALPHABET_SIZE],
+    scratch: &mut [u32],
 ) -> f32 {
     if a.total_count == 0 || b.total_count == 0 {
         return 0.0;
     }
-
-    *scratch = a.counts;
-    add_counts(scratch, &b.counts);
+    for ((dst, &x), &y) in scratch.iter_mut().zip(&a.counts).zip(&b.counts) {
+        *dst = x + y;
+    }
     counts_bit_cost(scratch, a.total_count + b.total_count) - a_cost - b_cost
 }
 
@@ -404,7 +426,7 @@ pub(crate) fn cluster_histograms(
     context_map: &mut Vec<u8>,
     huffman_pool: &mut Vec<HuffmanNode>,
 ) {
-    cluster_histograms_inner(
+    *histograms = cluster_histograms_inner(
         histograms,
         context_map,
         false,
@@ -418,13 +440,47 @@ pub(crate) fn cluster_histograms(
 /// `isolate_single_symbol` gives every single-symbol histogram its own cluster
 /// before seeding; see `cluster_histograms_inner`.
 pub(crate) fn cluster_histograms_with_pool(
-    histograms: &mut Vec<Histogram>,
+    histograms: &[Histogram],
     context_map: &mut Vec<u8>,
     huffman_pool: &mut Vec<HuffmanNode>,
     isolate_single_symbol: bool,
     max_clusters: usize,
     pool: Option<&ThreadPool>,
-) {
+) -> Vec<Histogram> {
+    // Fastest's fixed AC layout has 7,425 contexts, mostly empty.
+    // Every empty input joins seed zero. Retain the first such input
+    // in order, since it can affect stable first-occurrence numbering.
+    if histograms.len() >= 2048
+        && max_clusters == FAST_CLUSTERS_LIMIT
+        && !isolate_single_symbol
+        && let Some(empty) = histograms.iter().position(|h| h.total_count == 0)
+    {
+        let indices: Vec<_> = histograms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| (h.total_count != 0 || i == empty).then_some(i))
+            .collect();
+        if indices.len() <= histograms.len() / 2 {
+            let active: Vec<_> = indices.iter().map(|&i| histograms[i].clone()).collect();
+            let mut map = Vec::new();
+            let clustered = cluster_histograms_inner(
+                &active,
+                &mut map,
+                false,
+                false,
+                max_clusters,
+                huffman_pool,
+                pool,
+            );
+            // Every context preceding the first empty one is populated.
+            context_map.clear();
+            context_map.resize(histograms.len(), map[empty]);
+            for (i, cluster) in indices.into_iter().zip(map) {
+                context_map[i] = cluster;
+            }
+            return clustered;
+        }
+    }
     cluster_histograms_inner(
         histograms,
         context_map,
@@ -433,7 +489,7 @@ pub(crate) fn cluster_histograms_with_pool(
         max_clusters,
         huffman_pool,
         pool,
-    );
+    )
 }
 
 /// `max_clusters` (at most `CLUSTERS_LIMIT`) bounds the clusters produced,
@@ -791,26 +847,25 @@ fn assign_prefix_histograms_parallel(
 }
 
 fn cluster_histograms_inner(
-    histograms: &mut Vec<Histogram>,
+    inp: &[Histogram],
     context_map: &mut Vec<u8>,
     refined: bool,
     isolate_single_symbol: bool,
     max_clusters: usize,
     huffman_pool: &mut Vec<HuffmanNode>,
     pool: Option<&ThreadPool>,
-) {
-    if histograms.len() <= 1 {
+) -> Vec<Histogram> {
+    if inp.len() <= 1 {
         context_map.clear();
-        context_map.resize(histograms.len(), 0);
-        return;
+        context_map.resize(inp.len(), 0);
+        return inp.to_vec();
     }
 
     const UNMAPPED: u8 = u8::MAX;
 
-    let max_histograms = CLUSTERS_LIMIT.min(max_clusters).min(histograms.len());
+    let max_histograms = CLUSTERS_LIMIT.min(max_clusters).min(inp.len());
     let unassigned = max_histograms as u8;
 
-    let inp = core::mem::take(histograms);
     let n = inp.len();
     let mut symbols: Vec<u8> = vec![unassigned; n];
 
@@ -841,10 +896,9 @@ fn cluster_histograms_inner(
         }
     }
     if largest_count == 0 {
-        *histograms = vec![Histogram::new()];
         context_map.clear();
         context_map.resize(n, 0);
-        return;
+        return vec![Histogram::new()];
     }
 
     let mut out: Vec<Histogram> = Vec::with_capacity(max_histograms);
@@ -887,6 +941,7 @@ fn cluster_histograms_inner(
         }
     }
 
+    let width = histogram_width(inp);
     // Seed distances are independent. The reduction below still runs in
     // input order, including the floating-point saving and first-best ties.
     let mut workers = pool
@@ -925,7 +980,7 @@ fn cluster_histograms_inner(
                             last_hist,
                             in_costs[i],
                             last_cost,
-                            &mut scratch,
+                            &mut scratch[..width],
                         );
                     }
                 }
@@ -945,7 +1000,7 @@ fn cluster_histograms_inner(
             let d = if let Some((_, _, distances)) = &workers {
                 distances[i]
             } else {
-                histogram_distance(hist, last_hist, in_cost, last_cost, &mut scratch)
+                histogram_distance(hist, last_hist, in_cost, last_cost, &mut scratch[..width])
             };
             if d < *dist {
                 if *dist != f32::MAX {
@@ -973,7 +1028,7 @@ fn cluster_histograms_inner(
 
     if !refined {
         if !assign_prefix_histograms_parallel(
-            &inp,
+            inp,
             &in_costs,
             &mut out,
             &mut out_costs,
@@ -991,12 +1046,17 @@ fn cluster_histograms_inner(
                 }
                 let mut best = 0usize;
                 let mut best_dist =
-                    histogram_distance(hist, &out[0], in_cost, out_costs[0], &mut scratch);
+                    histogram_distance(hist, &out[0], in_cost, out_costs[0], &mut scratch[..width]);
                 for (j, (candidate, &candidate_cost)) in
                     out.iter().zip(out_costs.iter()).enumerate().skip(1)
                 {
-                    let d =
-                        histogram_distance(hist, candidate, in_cost, candidate_cost, &mut scratch);
+                    let d = histogram_distance(
+                        hist,
+                        candidate,
+                        in_cost,
+                        candidate_cost,
+                        &mut scratch[..width],
+                    );
                     if d < best_dist {
                         best = j;
                         best_dist = d;
@@ -1019,11 +1079,17 @@ fn cluster_histograms_inner(
 
             let mut best = 0usize;
             let mut best_dist =
-                histogram_distance(hist, &out[0], in_cost, out_costs[0], &mut scratch);
+                histogram_distance(hist, &out[0], in_cost, out_costs[0], &mut scratch[..width]);
             for (j, (candidate, &candidate_cost)) in
                 out.iter().zip(out_costs.iter()).enumerate().skip(1)
             {
-                let d = histogram_distance(hist, candidate, in_cost, candidate_cost, &mut scratch);
+                let d = histogram_distance(
+                    hist,
+                    candidate,
+                    in_cost,
+                    candidate_cost,
+                    &mut scratch[..width],
+                );
                 if d < best_dist {
                     best = j;
                     best_dist = d;
@@ -1128,10 +1194,10 @@ fn cluster_histograms_inner(
         }
     }
 
-    *histograms = reordered;
     context_map.clear();
     context_map.reserve(symbols.len());
     context_map.extend(symbols.iter().map(|&symbol| remap[symbol as usize]));
+    reordered
 }
 
 /// Order-0 bits the signaled context map saves when clusters holding `a` and
@@ -1562,6 +1628,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn histogram_prefix_preserves_full_distance() {
+        let mut scratch = [u32::MAX; ALPHABET_SIZE];
+        assert_eq!(histogram_width(&[Histogram::new()]), 0);
+        for last in 0..ALPHABET_SIZE {
+            for step in [1, 9, ALPHABET_SIZE] {
+                let mut input = [Histogram::new(), Histogram::new()];
+                for i in (0..=last).step_by(step) {
+                    input[0].counts[i] = 1 + i as u32 * 37;
+                }
+                input[1].counts[last] = 16_777_217;
+                for h in &mut input {
+                    h.total_count = h.counts.iter().sum();
+                }
+                let width = histogram_width(&input);
+                assert_eq!(width, (last + 1).next_multiple_of(8));
+                let [a, b] = &input;
+                let mut both = a.clone();
+                histogram_add(&mut both, b);
+                let (ca, cb) = (histogram_bit_cost(a), histogram_bit_cost(b));
+                let expected = histogram_bit_cost(&both) - ca - cb;
+                let got = histogram_distance(a, b, ca, cb, &mut scratch[..width]);
+                assert_eq!(got.to_bits(), expected.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_ac_clustering_preserves_empty_context_order() {
+        let mut input = vec![Histogram::new(); crate::ac_context::K_NUM_AC_CONTEXTS];
+        for offset in [None, Some(1), Some(0)] {
+            if let Some(first) = offset {
+                for i in (first..input.len()).step_by(113) {
+                    let h = &mut input[i];
+                    h.counts[i % 13] = 100 + i as u32;
+                    h.counts[25] = 10;
+                    h.total_count = 110 + i as u32;
+                }
+            }
+            let mut expected_map = Vec::new();
+            let expected = cluster_histograms_inner(
+                &input,
+                &mut expected_map,
+                false,
+                false,
+                FAST_CLUSTERS_LIMIT,
+                &mut Vec::new(),
+                None,
+            );
+            let mut map = vec![17; input.len() + 1];
+            let actual = cluster_histograms_with_pool(
+                &input,
+                &mut map,
+                &mut Vec::new(),
+                false,
+                FAST_CLUSTERS_LIMIT,
+                None,
+            );
+            assert_eq!(map, expected_map);
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(expected) {
+                assert_eq!(a.total_count, b.total_count);
+                assert_eq!(a.counts, b.counts);
+            }
+        }
+    }
+
+    #[test]
     fn single_symbol_context_does_not_derail_seeding() {
         // A grayscale JPEG's all-zero chroma: one single-symbol context far
         // larger than the rest. Merging another single-symbol context into it
@@ -1593,8 +1726,8 @@ mod tests {
         }
 
         let mut map = Vec::new();
-        cluster_histograms_with_pool(
-            &mut histograms,
+        let _ = cluster_histograms_with_pool(
+            &histograms,
             &mut map,
             &mut Vec::new(),
             true,
@@ -1787,11 +1920,11 @@ mod tests {
     }
 
     fn assert_fixed_matches_allocating(n: usize, refined: bool) {
-        let mut expected = inputs(n);
+        let inputs_for_expected = inputs(n);
         let mut expected_map = Vec::new();
         let mut expected_pool = Vec::with_capacity(1024);
-        cluster_histograms_inner(
-            &mut expected,
+        let expected = cluster_histograms_inner(
+            &inputs_for_expected,
             &mut expected_map,
             refined,
             false,

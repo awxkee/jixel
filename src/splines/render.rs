@@ -7,6 +7,7 @@ use super::{
 };
 use crate::adaptive_quant::dirty_log2f;
 use crate::encoding_context::EncodingContext;
+#[cfg(test)]
 use crate::image::Image3F;
 use crate::shared_sort::SharedSort;
 use crate::simd::scaled_add::{AddScaledFn, add_scaled_scalar};
@@ -30,11 +31,66 @@ impl DotPlacement {
         let start = (y as i32 - self.y0) as usize * side + (x as i32 - self.x0) as usize;
         for (row, source) in rows.into_iter().zip(planes.chunks_exact(side * side)) {
             let src = &source[start..][..row.len()];
-            if row.len() < 8 {
-                add_scaled_scalar(row, src, sign);
-            } else {
-                (self.add_scaled)(row, src, sign);
+            add_dot_row(row, src, sign, self.add_scaled);
+        }
+    }
+}
+
+#[inline]
+fn add_dot_row(row: &mut [f32], src: &[f32], sign: f32, add_scaled: AddScaledFn) {
+    if row.len() < 8 {
+        add_scaled_scalar(row, src, sign);
+    } else {
+        add_scaled(row, src, sign);
+    }
+}
+
+/// A batch can borrow its templates until all bands finish. Each placement
+/// needs only the center and one template for both steps of a replacement.
+#[derive(Clone, Copy)]
+pub(super) struct DotDraw<'a> {
+    pub(super) center: Point<i32>,
+    pub(super) template: &'a super::dots::DotTemplate,
+}
+
+impl DotDraw<'_> {
+    pub(super) fn draw_band(
+        self,
+        band: &mut [&mut [f32]; 3],
+        first: usize,
+        stride: usize,
+        add_scaled: AddScaledFn,
+        replace: bool,
+    ) {
+        let end = first + band[0].len() / stride;
+        let mut draw = |radius: i32, planes: &[f32], sign| {
+            let side = (2 * radius + 1) as usize;
+            let (x, y) = (self.center.x - radius, self.center.y - radius);
+            let left = x.max(0) as usize;
+            let right = (x + side as i32).clamp(0, stride as i32) as usize;
+            let top = y.max(first as i32) as usize;
+            let bottom = (y + side as i32).clamp(0, end as i32) as usize;
+            if left >= right || top >= bottom {
+                return;
             }
+            let start = (top as i32 - y) as usize * side + (left as i32 - x) as usize;
+            let pos = (top - first) * stride + left;
+            let width = right - left;
+            for j in 0..bottom - top {
+                for (dst, src) in band.iter_mut().zip(planes.chunks_exact(side * side)) {
+                    let row = &mut dst[pos + j * stride..][..width];
+                    add_dot_row(row, &src[start + j * side..][..width], sign, add_scaled);
+                }
+            }
+        };
+        let t = self.template;
+        draw(
+            t.trial_radius,
+            &t.trial_xyb,
+            if replace { 1.0 } else { -1.0 },
+        );
+        if replace && !t.empty {
+            draw(t.radius, &t.xyb, -1.0);
         }
     }
 }
@@ -49,6 +105,7 @@ pub(crate) struct Sample {
 }
 
 impl Sample {
+    #[cfg(test)]
     #[inline]
     fn row(&self, kernel: RenderRowFn, y: usize, x0: usize, rows: [&mut [f32]; 3], sign: f32) {
         kernel(self, y as f32 - self.position.y, x0, rows, self.amp * sign);
@@ -92,6 +149,7 @@ impl Sample {
     }
 }
 
+#[cfg(test)]
 pub(crate) type RenderRowFn = fn(&Sample, f32, usize, [&mut [f32]; 3], f32);
 /// The tile callback receives an absolute, half-open sample window clipped
 /// to the tile at `(tx, ty)`. Pixels outside that window are left alone.
@@ -103,6 +161,7 @@ pub(crate) struct RenderPlan {
     dot: Option<DotPlacement>,
     pub(crate) bounds: Option<PixelBox>,
     width: usize,
+    #[cfg(test)]
     row: RenderRowFn,
     tile: RenderTileFn,
 }
@@ -118,7 +177,7 @@ impl RenderPlan {
         if super::dots::is_dot(sp) {
             return Self::dot(
                 ctx,
-                sp,
+                sp.points[0],
                 Arc::new(super::dots::DotTemplate::new(
                     ctx.spline_kernels,
                     super::dots::template_key(sp),
@@ -150,6 +209,7 @@ impl RenderPlan {
             dot: None,
             bounds: None,
             width: w,
+            #[cfg(test)]
             row: ctx.spline_kernels.render_row,
             tile: ctx.spline_kernels.render_tile,
         };
@@ -209,27 +269,28 @@ impl RenderPlan {
     /// quantized pixels before it is accepted.
     pub(crate) fn dot(
         ctx: &EncodingContext,
-        sp: &QuantizedSpline,
+        center: Point<i32>,
         template: Arc<super::dots::DotTemplate>,
         w: usize,
         h: usize,
     ) -> Self {
-        Self::dot_impl(ctx, sp, template, w, h, false)
+        Self::dot_impl(ctx, center, template, w, h, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn quantized_dot(
         ctx: &EncodingContext,
-        sp: &QuantizedSpline,
+        center: Point<i32>,
         template: Arc<super::dots::DotTemplate>,
         w: usize,
         h: usize,
     ) -> Self {
-        Self::dot_impl(ctx, sp, template, w, h, true)
+        Self::dot_impl(ctx, center, template, w, h, true)
     }
 
     fn dot_impl(
         ctx: &EncodingContext,
-        sp: &QuantizedSpline,
+        center: Point<i32>,
         template: Arc<super::dots::DotTemplate>,
         w: usize,
         h: usize,
@@ -240,13 +301,14 @@ impl RenderPlan {
         } else {
             (template.trial_radius, template.trial_side)
         };
-        let x0 = sp.points[0].x - radius;
-        let y0 = sp.points[0].y - radius;
+        let x0 = center.x - radius;
+        let y0 = center.y - radius;
         let mut plan = Self {
             samples: Vec::new(),
             dot: None,
             bounds: None,
             width: w,
+            #[cfg(test)]
             row: ctx.spline_kernels.render_row,
             tile: ctx.spline_kernels.render_tile,
         };
@@ -267,6 +329,7 @@ impl RenderPlan {
         plan
     }
 
+    #[cfg(test)]
     pub(crate) fn draw(&self, image: &mut Image3F, sign: f32) {
         if let Some(dot) = &self.dot {
             let (x0, y0, x1, y1) = self.bounds.unwrap();
@@ -296,36 +359,11 @@ impl RenderPlan {
         }
     }
 
-    /// `draw` of a dot clipped to the rows of `band`, whose planes start at
-    /// image row `first`. Rows are drawn whole, so each pixel sees the same
-    /// additions as in `draw`.
-    pub(crate) fn draw_dot_band(&self, band: &mut [&mut [f32]; 3], first: usize, sign: f32) {
-        let Some(dot) = &self.dot else {
-            return;
-        };
-        let (x0, y0, x1, y1) = self.bounds.unwrap();
-        let rows = band[0].len() / self.width;
-        for y in y0.max(first)..(y1 + 1).min(first + rows) {
-            let at = (y - first) * self.width;
-            let [rx, ry, rb] = band;
-            dot.row(
-                y,
-                x0,
-                [
-                    &mut rx[at + x0..=at + x1],
-                    &mut ry[at + x0..=at + x1],
-                    &mut rb[at + x0..=at + x1],
-                ],
-                sign,
-            );
-        }
-    }
-
     pub(crate) fn tiled(self) -> TiledSpline {
         let blocks_w = self.width.div_ceil(8);
         if self.dot.is_some() {
             let (x0, y0, x1, y1) = self.bounds.unwrap();
-            let mut tiles = Vec::new();
+            let mut tiles = Vec::with_capacity((x1 / 8 - x0 / 8 + 1) * (y1 / 8 - y0 / 8 + 1));
             for by in y0 / 8..=y1 / 8 {
                 tiles.extend((x0 / 8..=x1 / 8).map(|bx| Tile {
                     cell: by * blocks_w + bx,
@@ -428,6 +466,7 @@ impl TiledSpline {
         self.plan.bounds
     }
 
+    #[cfg(test)]
     pub(crate) fn draw(&self, image: &mut Image3F, sign: f32) {
         self.plan.draw(image, sign);
     }
@@ -483,17 +522,13 @@ mod tests {
                 ));
                 for y in 0..8 {
                     for x in 0..8 {
-                        let mut sp = QuantizedSpline {
-                            points: vec![Point::new(16 + x, 16 + y)],
-                            dct: [[0; 32]; 4],
-                        };
-                        sp.dct[3][0] = sigma;
-                        sp.dct[1][0] = level;
-                        sp.dct[0][0] = -3;
-                        sp.dct[2][0] = 2;
+                        let center = Point::new(16 + x, 16 + y);
                         let atlas = super::super::dots::build_dot_patches(
                             ctx.spline_kernels,
-                            &[sp.clone()],
+                            &[super::super::dots::Dot {
+                                center,
+                                key: template.key,
+                            }],
                         );
                         let mut expected = Image3F::new(w, h);
                         for reference in atlas.references() {
@@ -516,7 +551,7 @@ mod tests {
                         }
                         let mut actual = Image3F::new(w, h);
                         let plan =
-                            RenderPlan::quantized_dot(&ctx, &sp, template.clone(), w, h).tiled();
+                            RenderPlan::quantized_dot(&ctx, center, template.clone(), w, h).tiled();
                         for tile in &plan.tiles {
                             let mut pixels = [[0.; 64]; 3];
                             plan.draw_tile(tile, &mut pixels, -1.0);

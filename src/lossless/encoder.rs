@@ -488,16 +488,18 @@ impl<'a> CoreFrame<'a> {
     }
 
     /// Whether the frame's pooled residual code is rANS in place of prefix
-    /// codes: a regular 8-bit RGB frame at Fastest or Fast. Over 64 images it
-    /// coded 1.5-2 % smaller for 4-9 % of the encode and no file grew, so the
-    /// two are not raced.
+    /// codes: a regular 8-bit RGB frame at Fastest or Fast.
     fn fast_rgb_ans(&self) -> bool {
         let tier = match self.settings.speed {
             crate::Speed::Fastest => true,
             crate::Speed::Fast => self.use_wp,
             _ => false,
         };
-        tier && self.settings.max_bits == 8
+        tier && self.regular_rgb8()
+    }
+
+    fn regular_rgb8(&self) -> bool {
+        self.settings.max_bits == 8
             && self.num_color == 3
             && self.alpha.is_none()
             && !self.settings.near_lossless
