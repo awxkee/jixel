@@ -2,7 +2,7 @@ use jixel::{JpegTranscodeConfig, encode_jpeg_lossless_with_config};
 
 const MAX_FUZZ_PIXELS: usize = 1 << 18;
 
-fn declared_area(data: &[u8]) -> Option<usize> {
+fn has_oversized_frame(data: &[u8]) -> bool {
     let mut i = 2usize;
     while i + 9 < data.len() {
         if data[i] != 0xFF {
@@ -10,19 +10,22 @@ fn declared_area(data: &[u8]) -> Option<usize> {
             continue;
         }
         let marker = data[i + 1];
-        // SOF0/1/2 are the only frame headers the transcoder accepts.
-        if matches!(marker, 0xC0..=0xC2) {
+        if matches!(marker, 0xC0..=0xC2 | 0xC9 | 0xCA) {
             let height = usize::from(data[i + 5]) << 8 | usize::from(data[i + 6]);
             let width = usize::from(data[i + 7]) << 8 | usize::from(data[i + 8]);
-            return Some(width.saturating_mul(height));
+            if width.saturating_mul(height) > MAX_FUZZ_PIXELS {
+                return true;
+            }
         }
-        i += 2;
+        i += 1;
     }
-    None
+    false
 }
 
-fn check_container(out: &[u8]) {
-    const SIGNATURE: &[u8] = &[0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A];
+fn check_container(out: &[u8], reconstruction: bool) {
+    const SIGNATURE: &[u8] = &[
+        0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+    ];
     assert!(
         out.starts_with(SIGNATURE),
         "output does not begin with the JXL signature box"
@@ -31,6 +34,7 @@ fn check_container(out: &[u8]) {
     let mut pos = 0usize;
     let mut seen_jbrd = false;
     let mut seen_codestream = false;
+    let mut seen_gain_map = false;
 
     while pos < out.len() {
         assert!(
@@ -62,13 +66,19 @@ fn check_container(out: &[u8]) {
         match &kind {
             b"jbrd" => seen_jbrd = true,
             b"jxlc" | b"jxlp" => seen_codestream = true,
+            b"jhgm" => seen_gain_map = true,
             _ => {}
         }
         pos += size;
     }
 
     assert_eq!(pos, out.len(), "boxes do not tile the buffer exactly");
-    assert!(seen_jbrd, "no jbrd box: the JPEG could not be reconstructed");
+    // An arithmetic Ultra HDR base skips reconstruction when jhgm carries
+    // the gain map. Explicitly disabling reconstruction always omits jbrd.
+    assert!(
+        seen_jbrd == reconstruction || (reconstruction && seen_gain_map),
+        "unexpected JPEG reconstruction state"
+    );
     assert!(seen_codestream, "no codestream box");
 }
 
@@ -78,7 +88,8 @@ fn fuzz_transcode(data: &[u8]) {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         return;
     }
-    if declared_area(data).is_some_and(|area| area > MAX_FUZZ_PIXELS) {
+    // Check secondary gain map frames too: they are now transcoded as well.
+    if has_oversized_frame(data) {
         return;
     }
 
@@ -87,16 +98,15 @@ fn fuzz_transcode(data: &[u8]) {
     // or unsupported JPEG is a valid outcome.
     let config = JpegTranscodeConfig::default();
     if let Ok(out) = encode_jpeg_lossless_with_config(data, &config) {
-        check_container(&out);
+        check_container(&out, true);
     }
 
     let bare = config.with_jpeg_reconstruction(false);
     if let Ok(out) = encode_jpeg_lossless_with_config(data, &bare) {
-        // Without a container the output is a raw codestream.
-        assert!(
-            out.starts_with(&[0xFF, 0x0A]),
-            "bare output does not begin with the JXL codestream signature"
-        );
+        // Gain maps and metadata still require a container without jbrd.
+        if !out.starts_with(&[0xFF, 0x0A]) {
+            check_container(&out, false);
+        }
     }
 }
 

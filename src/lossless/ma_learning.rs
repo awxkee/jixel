@@ -33,17 +33,20 @@ use super::GroupLayout;
 use super::context::PROP_WP;
 use super::ma_sampling::{MaRefPlane, ma_channel_sample_count, sample_channel_ma};
 use super::ma_source::{
-    CoarseLearn, LearnedCandidate, MA_COARSE_MAX_LEAVES, MA_COARSE_TARGET_SAMPLES,
-    MA_DEEPEN_MIN_SAVINGS, MA_FINAL_SPLIT_COST_BITS, MA_LITE_CANDIDATES, MA_LITE_MAX_LEAVES,
-    MA_MIN_NODE_SAMPLES, MA_PRUNE_LEAF_BITS, MA_PRUNE_MIN_NODE_SAMPLES, MA_PRUNE_SPLIT_COST_BITS,
-    MA_SIDE_PREDS, MA_SPLIT_COST_BITS, MA_WIDE_SIDE_PREDS, MaSource, MaTransform, ac_stream_id,
-    with_ma_pixels,
+    CoarseLearn, DENSE_NO_WP_MAX_COST, LearnedCandidate, MA_COARSE_MAX_LEAVES,
+    MA_COARSE_TARGET_SAMPLES, MA_DEEPEN_MIN_LEAVES, MA_DEEPEN_MIN_SAVINGS, MA_DENSE_SAMPLING,
+    MA_FINAL_SPLIT_COST_BITS, MA_FINE_CANDIDATES, MA_LITE_CANDIDATES, MA_LITE_MAX_LEAVES,
+    MA_LITE_SAMPLING, MA_MIN_NODE_SAMPLES, MA_NO_WP_CHANNELS, MA_PRUNE_LEAF_BITS,
+    MA_PRUNE_MIN_NODE_SAMPLES, MA_PRUNE_SPLIT_COST_BITS, MA_SHARED_MAX_BITS_PER_VALUE,
+    MA_SHARED_MIN_NODE_SAMPLES, MA_SHARED_NEW_TABLE_BITS, MA_SHARED_OWN_BITS,
+    MA_SHARED_SPLIT_COST_BITS, MA_SHARED_TABLES, MA_SIDE_PREDS, MA_SPLIT_COST_BITS,
+    MA_WIDE_SIDE_PREDS, MaSource, MaTransform, ac_stream_id, with_ma_pixels,
 };
 use super::tree::emit_learned_tree;
 use crate::coder_scratch::CoderScratch;
 use crate::ma_tree::{
-    LearnedTree, MaLearnParams, MaNode, MaSamples, NUM_MA_PREDS, NUM_MA_PROPS, deepen_ma_tree,
-    learn_ma_tree, learn_ma_tree_indexed,
+    LearnedTree, MaLearnParams, MaNode, MaSamples, NUM_MA_PREDS, NUM_STORED_PROPS, SharedTables,
+    deepen_ma_tree, learn_ma_tree, learn_ma_tree_indexed,
 };
 use crate::thread_pool::ThreadPool;
 use crate::weighted_predictor::WpParams;
@@ -77,11 +80,11 @@ fn unpack_signed(token: u32) -> i32 {
 /// leaf's residuals does not change its own entropy, but it centers the
 /// distribution, which lets ANS clustering merge leaves by shape rather than
 /// by bias and keeps small residuals inside the hybrid-uint's exact symbols.
-pub(super) fn leaf_offsets<'a>(
+pub(super) fn leaf_offsets<'a, T: crate::ma_tree::MaProperty + 'a>(
     tree: &LearnedTree,
     leaf_ctx: &[u32],
     num_ctx: u32,
-    samples: impl Iterator<Item = (&'a [i32; NUM_MA_PROPS], &'a [u8; NUM_MA_PREDS])>,
+    samples: impl Iterator<Item = (&'a [T; NUM_STORED_PROPS], &'a [u8; NUM_MA_PREDS])>,
 ) -> Vec<i32> {
     const BINS: usize = 2 * MA_LEAF_OFFSET_LIMIT as usize + 1;
     let mut hist = vec![[0u32; BINS]; num_ctx as usize];
@@ -121,6 +124,11 @@ pub(super) fn leaf_offsets<'a>(
         .collect()
 }
 
+/// Flat planes (`MaSource::flat_planes`) are sampled at this many
+/// times the stride: enough samples for the tree to route them to their own
+/// leaf (unsampled, their zero residuals fell into the alpha and luma leaves.
+const FLAT_PLANE_STRIDE_MUL: usize = 8;
+
 /// Sampling stride for tree learning; odd to avoid column aliasing.
 fn ma_sample_stride(total_px: usize, target_samples: usize, full_sample_limit: usize) -> usize {
     let mut stride = total_px.div_ceil(target_samples).max(1);
@@ -151,7 +159,7 @@ pub(super) fn gate_ma_tree(
     }
     // Rejected trees do not need the sample-routing pass.
     if let Some(samples) = samples {
-        cand.set_leaf_offsets(samples.props.iter().zip(&samples.tok).step_by(4));
+        cand.set_leaf_offsets(samples, 4);
     }
     Some(cand)
 }
@@ -201,6 +209,7 @@ pub(super) fn finish_ma_candidate(
         flat_real,
         estimated_savings,
         constant_ctx: None,
+        raced: None,
     }
 }
 
@@ -240,11 +249,34 @@ pub(super) fn ma_learn_params(
         min_node: MA_MIN_NODE_SAMPLES,
         allow_wp: use_wp,
         allowed_preds: u16::MAX,
+        flat_preds: crate::lossless::predictor::FLAT_PREDICTOR_MASK,
         side_preds: MA_SIDE_PREDS,
         max_candidates,
         modal_offsets,
         prune_leaf_bits: 0.0,
+        channel_first: true,
+        no_wp_channels: MA_NO_WP_CHANNELS,
+        index_first_depth: 0,
+        shared_tables: None,
+        fine_candidates: MA_FINE_CANDIDATES,
     }
+}
+
+/// `MaSource::value_tree`: Zero-predictor leaves without offsets. Applied
+/// after `with_ma_prune`, whose growth settings stay.
+pub(super) fn with_value_tree(mut params: MaLearnParams, value_tree: bool) -> MaLearnParams {
+    if value_tree {
+        params.allowed_preds = 1 << crate::ma_tree::PRED_ZERO;
+        params.modal_offsets = false;
+        params.allow_wp = false;
+    }
+    params
+}
+
+/// `MaSource::index_first_depth`.
+pub(super) fn with_index_first(mut params: MaLearnParams, depth: u16) -> MaLearnParams {
+    params.index_first_depth = depth;
+    params
 }
 
 /// A final learn of a palette index source (`modal_offsets`) grows then
@@ -273,6 +305,8 @@ fn learn_ma_coarse(
     max_leaves: usize,
     max_candidates: usize,
     leaf_offsets: bool,
+    value_tree: bool,
+    index_first_depth: u16,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> Option<CoarseLearn> {
@@ -281,19 +315,53 @@ fn learn_ma_coarse(
     }
     if samples.len() <= MA_COARSE_TARGET_SAMPLES {
         let best_first = || {
-            ma_learn_params(
-                min_symbol,
-                max_leaves,
-                max_candidates,
-                stride as f64,
-                use_wp,
-                !leaf_offsets,
+            with_index_first(
+                with_value_tree(
+                    ma_learn_params(
+                        min_symbol,
+                        max_leaves,
+                        max_candidates,
+                        stride as f64,
+                        use_wp,
+                        !leaf_offsets,
+                    ),
+                    value_tree,
+                ),
+                index_first_depth,
             )
         };
-        let params = with_ma_prune(best_first(), stride as f64);
+        let mut params = with_value_tree(with_ma_prune(best_first(), stride as f64), value_tree);
         let pruned = params.prune_leaf_bits > 0.0;
+        // A source sampled in full here has no final learn and takes that
+        // learn's split cost. Its tree goes to the frame race without the
+        // gate, whose overhead model is for trees of large frames: a 32 px
+        // photo's 9 contexts were priced at 2400 bits and cost 460, which
+        // left the frame to a fixed tree 4 % larger.
+        let whole = !pruned && stride == 1;
+        if whole {
+            params.split_cost_bits = MA_FINAL_SPLIT_COST_BITS;
+        }
         let leaf_price = ma_leaf_price(&params, stride as f64);
         let tree = learn_ma_tree(&samples, params, pool, scratch);
+        if whole {
+            if tree.est_bits.partial_cmp(&tree.flat_bits) != Some(std::cmp::Ordering::Less) {
+                return None;
+            }
+            let mut candidate = finish_ma_candidate(tree, 1.0, leaf_price);
+            if leaf_offsets {
+                candidate.set_leaf_offsets(&samples, 4);
+            }
+            return Some(CoarseLearn {
+                samples,
+                stride,
+                max_candidates,
+                leaf_offsets,
+                value_tree,
+                index_first_depth,
+                candidate,
+                deepen: false,
+            });
+        }
         let candidate = match gate_ma_tree(
             tree,
             stride as f64,
@@ -319,6 +387,8 @@ fn learn_ma_coarse(
             stride,
             max_candidates,
             leaf_offsets,
+            value_tree,
+            index_first_depth,
             candidate,
             deepen: false,
         });
@@ -328,13 +398,19 @@ fn learn_ma_coarse(
     let coarse_tree = learn_ma_tree_indexed(
         &samples,
         coarse_indices,
-        ma_learn_params(
-            min_symbol,
-            MA_COARSE_MAX_LEAVES,
-            max_candidates,
-            coarse_scale,
-            use_wp,
-            !leaf_offsets,
+        with_index_first(
+            with_value_tree(
+                ma_learn_params(
+                    min_symbol,
+                    MA_COARSE_MAX_LEAVES,
+                    max_candidates,
+                    coarse_scale,
+                    use_wp,
+                    !leaf_offsets,
+                ),
+                value_tree,
+            ),
+            index_first_depth,
         ),
         pool,
         scratch,
@@ -342,19 +418,26 @@ fn learn_ma_coarse(
     let candidate = gate_ma_tree(coarse_tree, coarse_scale, None, None)?;
     let coarse_leaves = candidate.tree.nodes.len().div_ceil(2);
     let coarse_savings = 1.0 - candidate.est_real / candidate.flat_real;
-    let deepen = coarse_leaves == MA_COARSE_MAX_LEAVES && coarse_savings >= MA_DEEPEN_MIN_SAVINGS;
+    let deepen = coarse_leaves >= MA_DEEPEN_MIN_LEAVES && coarse_savings >= MA_DEEPEN_MIN_SAVINGS;
     Some(CoarseLearn {
         samples,
         stride,
         max_candidates,
         leaf_offsets,
+        value_tree,
+        index_first_depth,
         candidate,
         deepen,
     })
 }
 
+/// Share of the flat estimate a deep tree must save, before its header, to
+/// be raced on coded size when the header model fails it.
+const MA_RACE_MIN_SAVINGS: f64 = 0.05;
+
 /// Second stage: re-score the coarse tree on the full probe and keep growing
-/// it, falling back to the coarse tree when the deep one fails its gate.
+/// it, falling back to the coarse tree when the deep one fails its gate (and
+/// carrying the deep one along when it is worth racing).
 pub(super) fn finish_ma_learn(
     speed: crate::Speed,
     coarse: CoarseLearn,
@@ -367,27 +450,42 @@ pub(super) fn finish_ma_learn(
     if !coarse.deepen {
         return coarse.candidate;
     }
-    let mut params = with_ma_prune(
-        ma_learn_params_final(
-            min_symbol,
-            max_leaves,
-            coarse.max_candidates,
+    let mut params = with_value_tree(
+        with_ma_prune(
+            ma_learn_params_final(
+                min_symbol,
+                max_leaves,
+                coarse.max_candidates,
+                coarse.stride as f64,
+                use_wp,
+                !coarse.leaf_offsets,
+            ),
             coarse.stride as f64,
-            use_wp,
-            !coarse.leaf_offsets,
         ),
-        coarse.stride as f64,
+        coarse.value_tree,
     );
+    params.index_first_depth = coarse.index_first_depth;
     if !speed.effort().tree_deep_final && coarse.stride > 1 {
         params.max_leaves = params.max_leaves.min(MA_LITE_MAX_LEAVES);
         params.max_candidates = params.max_candidates.min(MA_LITE_CANDIDATES);
     }
     // Palette index sources keep the narrow side search: like extra split
     // candidates, it overfits their near-deterministic contexts.
-    if coarse.leaf_offsets && speed.effort().tree_wide_side_preds {
+    if coarse.leaf_offsets && speed.effort().tree_wide_side_preds() {
         params.side_preds = MA_WIDE_SIDE_PREDS;
     }
     let leaf_price = ma_leaf_price(&params, coarse.stride as f64);
+    let scale = coarse.stride as f32;
+    // Slow and slower only: at Medium the phase halved the decode speed of
+    // two line drawings (their estimates pick the frame there).
+    params.shared_tables = speed.effort().tree_dense_sampling.then_some(SharedTables {
+        tables: MA_SHARED_TABLES,
+        new_table_bits: MA_SHARED_NEW_TABLE_BITS,
+        own_bits: MA_SHARED_OWN_BITS / scale,
+        split_cost_bits: MA_SHARED_SPLIT_COST_BITS / scale,
+        min_node: MA_SHARED_MIN_NODE_SAMPLES,
+        max_bits_per_sample: MA_SHARED_MAX_BITS_PER_VALUE,
+    });
     let (deep_tree, samples) = deepen_ma_tree(
         coarse.samples,
         params,
@@ -395,13 +493,21 @@ pub(super) fn finish_ma_learn(
         pool,
         scratch,
     );
-    gate_ma_tree(
-        deep_tree,
-        coarse.stride as f64,
-        coarse.leaf_offsets.then_some(&samples),
-        leaf_price,
-    )
-    .unwrap_or(coarse.candidate)
+    let mut deep = finish_ma_candidate(deep_tree, coarse.stride as f64, leaf_price);
+    let gated = deep.est_real < deep.flat_real;
+    if !gated && deep.tree.est_bits >= deep.tree.flat_bits * (1.0 - MA_RACE_MIN_SAVINGS) {
+        return coarse.candidate;
+    }
+    if coarse.leaf_offsets {
+        deep.set_leaf_offsets(&samples, 4);
+    }
+    if gated {
+        return deep;
+    }
+    LearnedCandidate {
+        raced: Some(Box::new(deep)),
+        ..coarse.candidate
+    }
 }
 
 /// Presets are ranked only when the weighted predictor matters to the
@@ -434,7 +540,7 @@ fn wp_matters(stage: &CoarseLearn) -> bool {
     let mut wp_rows = 0usize;
     for props in stage.samples.props.iter().step_by(16) {
         rows += 1;
-        if tree.lookup(props).1 as usize == crate::ma_tree::PRED_WEIGHTED {
+        if tree.lookup(&props).1 as usize == crate::ma_tree::PRED_WEIGHTED {
             wp_rows += 1;
         }
     }
@@ -442,7 +548,7 @@ fn wp_matters(stage: &CoarseLearn) -> bool {
 }
 
 /// Rank the WP presets of `source` by their first-stage learns, starting
-/// from `first` (already learned under `first_params`), the rest in order
+/// from `first` (the result already computed under `first_params`), the rest in order
 /// of how often they win; a preset trailing the best first stage seen by
 /// more than `RANK_COARSE_PRUNE` is dropped. Without `all_presets` only
 /// `first` is scored. Returns (best bits, best coarse bits, preset) and, with
@@ -478,11 +584,12 @@ pub(super) fn rank_presets(
     }
     let mut first = first;
     for preset in order {
-        let stage = match first.take() {
-            Some(stage) => Some(stage),
-            None => rank_coarse(
+        let stage = if preset == first_params {
+            first.take()
+        } else {
+            rank_coarse(
                 source, xsize, ysize, min_symbol, preset, use_wp, layout, sampling, pool, scratch,
-            ),
+            )
         };
         let Some(stage) = stage else {
             continue;
@@ -500,6 +607,50 @@ pub(super) fn rank_presets(
         }
     }
     (best_bits, best_coarse, best_params, best_stage)
+}
+
+/// Whether `source`'s final learn should take the dense sample budget
+/// without the Weighted Predictor: the source can spare the predictor when
+/// a pair of first-stage learns at the lite budget, with and without it,
+/// are within `DENSE_NO_WP_MAX_COST`. `None` when the dense budget samples
+/// no more than the ranking's: a source sampled in full has nothing to gain.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dense_no_wp_final(
+    source: &MaSource<'_>,
+    xsize: usize,
+    ysize: usize,
+    min_symbol: u32,
+    wp_params: WpParams,
+    layout: GroupLayout,
+    rank_sampling: (usize, usize),
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> Option<bool> {
+    let sampled = source.sampled_values(&source.flat_planes());
+    let stride = |(target, limit): (usize, usize)| ma_sample_stride(sampled, target, limit);
+    if stride(rank_sampling) == stride(MA_DENSE_SAMPLING) {
+        return None;
+    }
+    let mut estimate = |use_wp: bool| {
+        learn_ma_candidate(
+            source,
+            xsize,
+            ysize,
+            layout,
+            min_symbol,
+            wp_params,
+            use_wp,
+            source.max_leaves(),
+            MA_LITE_SAMPLING,
+            pool,
+            scratch,
+        )
+        .map(|stage| stage.candidate.est_real)
+    };
+    Some(match (estimate(true), estimate(false)) {
+        (Some(with_wp), Some(without)) => without <= with_wp * DENSE_NO_WP_MAX_COST,
+        _ => false,
+    })
 }
 
 /// Sample every stream of `source` under `layout` (group-local coordinates
@@ -525,7 +676,12 @@ pub(super) fn learn_ma_candidate(
     let num_groups = xsize_groups * ysize.div_ceil(gdim);
     let placement = source.placement(layout, num_groups == 1);
     let max_candidates = source.max_candidates();
-    let stride = ma_sample_stride(source.total_values(), target_samples, full_sample_limit);
+    let flat = source.flat_planes();
+    let stride = ma_sample_stride(
+        source.sampled_values(&flat),
+        target_samples,
+        full_sample_limit,
+    );
 
     // Sampling jobs: global streams first, then group-major / channel-minor.
     struct Job<'a> {
@@ -538,12 +694,26 @@ pub(super) fn learn_ma_candidate(
         y0: usize,
         w: usize,
         h: usize,
+        stride: usize,
     }
+    let flat_stride = (stride * FLAT_PLANE_STRIDE_MUL) | 1;
+    let job_stride = |channel: usize| {
+        if flat[channel] { flat_stride } else { stride }
+    };
     let num_dc_groups = xsize.div_ceil(layout.lf_dim()) * ysize.div_ceil(layout.lf_dim());
     let mut jobs: Vec<Job> = Vec::new();
+    // A packed palette has two meta channels of a few samples each. A
+    // subsampled learn keeps one of them or none, and a node holding a
+    // single stray sample of another channel may only split on the channel,
+    // which never pays: the tree would stop at its root. Their values code
+    // under whatever leaves the index image's tree routes them to.
+    // Level palettes are a few hundred samples beside a photograph's
+    // planes and code under the first color channels' leaves as well.
+    let skip_meta = matches!(source.transform, MaTransform::PackedPalette { .. })
+        || !source.level_palettes.is_empty();
     for p in placement.iter().filter(|p| p.global) {
         let ch = &source.channels[p.channel];
-        if ch.constant.is_some() {
+        if ch.constant.is_some() || (skip_meta && ch.meta) {
             continue;
         }
         jobs.push(Job {
@@ -556,12 +726,13 @@ pub(super) fn learn_ma_candidate(
             y0: 0,
             w: ch.w,
             h: ch.h,
+            stride: job_stride(p.channel),
         });
     }
     if num_groups > 1 {
         for group_index in 0..num_groups {
-            let x0 = (group_index % xsize_groups) * gdim;
-            let y0 = (group_index / xsize_groups) * gdim;
+            let x0 = (group_index % xsize_groups) * source.group_columns(gdim);
+            let y0 = (group_index / xsize_groups) * source.group_rows(gdim);
             if let Some(over) = source.group_override(group_index) {
                 // A palettised group codes its own channels whole; reference
                 // properties would compare a color table with an index
@@ -577,6 +748,7 @@ pub(super) fn learn_ma_candidate(
                         y0: 0,
                         w: ch.w,
                         h: ch.h,
+                        stride,
                     });
                 }
                 continue;
@@ -594,8 +766,9 @@ pub(super) fn learn_ma_candidate(
                     group_override: None,
                     x0,
                     y0,
-                    w: gdim.min(ch.w - x0),
-                    h: gdim.min(ch.h - y0),
+                    w: source.group_columns(gdim).min(ch.w - x0),
+                    h: source.group_rows(gdim).min(ch.h - y0),
+                    stride: job_stride(p.channel),
                 });
             }
         }
@@ -605,52 +778,73 @@ pub(super) fn learn_ma_candidate(
     // row phase gives this exact count, including narrow and partial groups.
     let counts: Vec<usize> = jobs
         .iter()
-        .map(|job| ma_channel_sample_count(job.w, job.h, stride))
+        .map(|job| ma_channel_sample_count(job.w, job.h, job.stride))
         .collect();
     let total_samples = counts.iter().sum();
+    let leaf_offsets = matches!(source.transform, MaTransform::Rct(_));
     let mut samples = MaSamples {
-        props: vec![[0; NUM_MA_PROPS]; total_samples],
+        props: crate::ma_tree::MaProperties::zeroed(total_samples),
         tok: vec![[0; NUM_MA_PREDS]; total_samples],
-        val: vec![0; total_samples],
+        // RCT trees fit leaf offsets from routed residual symbols. Only the
+        // modal leaves of other sources need the original sample value.
+        val: if leaf_offsets {
+            Vec::new()
+        } else {
+            vec![0; total_samples]
+        },
     };
-    let mut props = samples.props.as_mut_slice();
-    let mut tok = samples.tok.as_mut_slice();
-    let mut val = samples.val.as_mut_slice();
-    let mut ranges = Vec::with_capacity(jobs.len());
-    for count in counts {
-        let (p, rest_p) = props.split_at_mut(count);
-        let (t, rest_t) = tok.split_at_mut(count);
-        let (v, rest_v) = val.split_at_mut(count);
-        ranges.push((p, t, v));
-        (props, tok, val) = (rest_p, rest_t, rest_v);
+    loop {
+        let overflow = crate::ma_tree::with_ma_properties!(&mut samples.props, |props| {
+            let mut props = props.as_mut_slice();
+            let mut tok = samples.tok.as_mut_slice();
+            let mut val = samples.val.as_mut_slice();
+            let mut ranges = Vec::with_capacity(jobs.len());
+            for &count in &counts {
+                let (p, rest_p) = props.split_at_mut(count);
+                let (t, rest_t) = tok.split_at_mut(count);
+                let (v, rest_v) = val.split_at_mut(if leaf_offsets { 0 } else { count });
+                ranges.push((p, t, v, false));
+                (props, tok, val) = (rest_p, rest_t, rest_v);
+            }
+            pool.steal_for_each_mut(scratch, &mut ranges, |i, range, _scratch| {
+                let job = &jobs[i];
+                let ch = source.channel_at(job.group_override, job.channel);
+                let mut rows = range.0.iter_mut().zip(range.1.iter_mut());
+                let mut values = range.2.iter_mut();
+                with_ma_pixels!(ch, |pixels| sample_channel_ma(
+                    |y| &pixels[(job.y0 + y) * ch.w + job.x0..][..job.w],
+                    job.w,
+                    job.h,
+                    job.chan_id,
+                    job.stream,
+                    &job.refs,
+                    wp_params,
+                    use_wp,
+                    job.stride,
+                    |p, t, v| {
+                        let (props, tok) = rows.next().expect("sample count");
+                        range.3 |= !crate::ma_tree::write_property_row(props, p);
+                        *tok = t;
+                        if let Some(val) = values.next() {
+                            *val = v;
+                        }
+                    },
+                ));
+                debug_assert!(rows.next().is_none());
+                debug_assert!(values.next().is_none());
+            });
+            ranges.iter().any(|range| range.3)
+        });
+        if !overflow {
+            break;
+        }
+        // Retrying in wide storage preserves the exact sampling phases and
+        // order. Release the narrow buffer before allocating its replacement;
+        // the wide fallback does not keep both full property arrays alive.
+        samples.props = crate::ma_tree::MaProperties::Wide(Vec::new());
+        samples.props =
+            crate::ma_tree::MaProperties::Wide(vec![[0; NUM_STORED_PROPS]; total_samples]);
     }
-    pool.steal_for_each_mut(scratch, &mut ranges, |i, range, _scratch| {
-        let job = &jobs[i];
-        let ch = source.channel_at(job.group_override, job.channel);
-        let mut rows = range
-            .0
-            .iter_mut()
-            .zip(range.1.iter_mut())
-            .zip(range.2.iter_mut());
-        with_ma_pixels!(ch, |pixels| sample_channel_ma(
-            |y| &pixels[(job.y0 + y) * ch.w + job.x0..][..job.w],
-            job.w,
-            job.h,
-            job.chan_id,
-            job.stream,
-            &job.refs,
-            wp_params,
-            use_wp,
-            stride,
-            |p, t, v| {
-                let ((props, tok), val) = rows.next().expect("sample count");
-                *props = p;
-                *tok = t;
-                *val = v;
-            },
-        ));
-        debug_assert!(rows.next().is_none());
-    });
     learn_ma_coarse(
         samples,
         stride,
@@ -658,22 +852,17 @@ pub(super) fn learn_ma_candidate(
         use_wp,
         max_leaves,
         max_candidates,
-        matches!(source.transform, MaTransform::Rct(_)),
+        leaf_offsets,
+        source.value_tree,
+        source.index_first_depth(),
         pool,
         scratch,
     )
 }
 
 /// Leaf budget of the ranking learns: the first-stage budget, also for
-/// sample sets small enough to be learned directly (at most
-/// `MA_COARSE_TARGET_SAMPLES` rows, i.e. images under ~20k pixels), where a
-/// 96-leaf learn per preset and candidate was most of a small icon's encode
-/// time (a 128x128 icon: 0.21 s single-threaded, 0.14 s of it ranking).
+/// sample sets small enough to be learned directly.
 const MA_RANK_LEAVES: usize = MA_COARSE_MAX_LEAVES;
-
-/// The estimator's RCT runner-up is scored by the ranking learner when its
-/// estimated cost is within this factor of the best.
-pub(super) const RCT_RANK_MARGIN: f32 = 1.02;
 
 /// A ranking candidate whose 32-leaf coarse estimate trails the best coarse
 /// estimate seen so far by more than this is not scored further.
@@ -682,9 +871,7 @@ pub(super) const RANK_COARSE_PRUNE: f64 = 1.005;
 /// First ranking stage of `source`: its coarse learn under `layout` at
 /// `sampling`, the final learn's budget. The 32-leaf first stage
 /// only sees `MA_COARSE_TARGET_SAMPLES` evenly spaced rows of the set, yet
-/// sampling just twice that many rows at a wider stride mis-ranked presets
-/// on a third of Kodak (+0.22% overall, k01 +1.3%): the preset margins are
-/// 0.3-0.6% and need the denser set's row phases.
+/// sampling just twice that many rows at a wider stride mis-ranked presets.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rank_coarse(
     source: &MaSource<'_>,

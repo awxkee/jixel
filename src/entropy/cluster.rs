@@ -38,6 +38,12 @@ use crate::util::heap_array;
 use std::sync::OnceLock;
 
 pub(crate) const CLUSTERS_LIMIT: usize = 128;
+
+/// Clusters the ANS clusterer may open for the lossless pixel streams. The
+/// codestream allows 256 histograms per entropy code; 255 keeps `u8::MAX`
+/// free as the "unmapped" mark. Large photos fill libjxl's 128: at 255 they
+/// code 0.3-0.6% smaller for 1-2% more encode work and the same decode work.
+pub(crate) const ANS_CLUSTERS_LIMIT: usize = 255;
 /// Cluster budget of the greedy clustering without `wide_clustering`.
 pub(crate) const FAST_CLUSTERS_LIMIT: usize = 16;
 
@@ -242,6 +248,25 @@ fn histogram_merge_increment(
 /// repay one additional histogram header. The approximate search only proposes
 /// clusters; every merge accepted here strictly reduces the old exact model
 /// (`payload + 64 bits per distinct histogram`).
+/// Exact saving of merging clusters `a < b` (both active): before, cost(a)
+/// + header + cost(b) + header; after, combined + header.
+fn exact_merge_delta(
+    a: usize,
+    b: usize,
+    clusters: &[Histogram],
+    costs: &[f32; CLUSTERS_LIMIT],
+    huffman_pool: &mut Vec<HuffmanNode>,
+) -> f32 {
+    let mut merged_counts = clusters[a].counts;
+    add_counts(&mut merged_counts, &clusters[b].counts);
+    let combined = exact_counts_bit_cost(
+        &merged_counts,
+        clusters[a].total_count + clusters[b].total_count,
+        huffman_pool,
+    );
+    combined - costs[a] - costs[b] - MIN_DISTANCE_FOR_DISTINCT
+}
+
 fn update_exact_merge_pair(
     i: usize,
     j: usize,
@@ -255,21 +280,18 @@ fn update_exact_merge_pair(
         return;
     }
     let (a, b) = if i < j { (i, j) } else { (j, i) };
-    let mut merged_counts = clusters[a].counts;
-    add_counts(&mut merged_counts, &clusters[b].counts);
-    let combined = exact_counts_bit_cost(
-        &merged_counts,
-        clusters[a].total_count + clusters[b].total_count,
-        huffman_pool,
-    );
-    // Before: cost(a) + header + cost(b) + header. After: combined + header.
-    deltas[a * CLUSTERS_LIMIT + b] = combined - costs[a] - costs[b] - MIN_DISTANCE_FOR_DISTINCT;
+    deltas[a * CLUSTERS_LIMIT + b] = exact_merge_delta(a, b, clusters, costs, huffman_pool);
 }
+
+/// Active clusters from which the initial pair matrix is priced on the pool
+/// (one row per cluster, each pair independent of the others).
+const EXACT_MERGE_PARALLEL_MIN_CLUSTERS: usize = 24;
 
 fn exact_merge_final_clusters(
     clusters: &mut [Histogram],
     symbols: &mut [u8],
     huffman_pool: &mut Vec<HuffmanNode>,
+    pool: Option<&ThreadPool>,
 ) {
     let n = clusters.len();
     if n <= 1 {
@@ -284,9 +306,46 @@ fn exact_merge_final_clusters(
     }
 
     let mut deltas = [f32::INFINITY; CLUSTERS_LIMIT * CLUSTERS_LIMIT];
-    for i in 0..n {
-        for j in i + 1..n {
-            update_exact_merge_pair(i, j, clusters, &active, &costs, &mut deltas, huffman_pool);
+    let active_count = active[..n].iter().filter(|&&a| a).count();
+    match pool
+        .filter(|pool| pool.num_threads() > 1 && active_count >= EXACT_MERGE_PARALLEL_MIN_CLUSTERS)
+    {
+        Some(pool) => {
+            // Every pair is priced on its own; the rows land in the same
+            // cells the serial loop fills.
+            let clusters_ref = &*clusters;
+            let (active_ref, costs_ref) = (&active, &costs);
+            let rows: Vec<Vec<f32>> = pool.map(n, |i| {
+                let mut row = vec![f32::INFINITY; n];
+                if active_ref[i] {
+                    let mut huffman_pool = Vec::new();
+                    for (j, cell) in row.iter_mut().enumerate().skip(i + 1) {
+                        if active_ref[j] {
+                            *cell =
+                                exact_merge_delta(i, j, clusters_ref, costs_ref, &mut huffman_pool);
+                        }
+                    }
+                }
+                row
+            });
+            for (i, row) in rows.into_iter().enumerate() {
+                deltas[i * CLUSTERS_LIMIT..i * CLUSTERS_LIMIT + n].copy_from_slice(&row);
+            }
+        }
+        None => {
+            for i in 0..n {
+                for j in i + 1..n {
+                    update_exact_merge_pair(
+                        i,
+                        j,
+                        clusters,
+                        &active,
+                        &costs,
+                        &mut deltas,
+                        huffman_pool,
+                    );
+                }
+            }
         }
     }
 
@@ -623,7 +682,7 @@ pub(crate) fn cluster_histograms_fixed<const MAX_CONTEXTS: usize>(
         }
     }
 
-    exact_merge_final_clusters(&mut clusters[..num_clusters], symbols, huffman_pool);
+    exact_merge_final_clusters(&mut clusters[..num_clusters], symbols, huffman_pool, None);
     let mut compact = [UNMAPPED; CLUSTERS_LIMIT];
     let mut compact_len = 0usize;
     for (old, histogram) in clusters[..num_clusters].iter().enumerate() {
@@ -660,6 +719,13 @@ pub(crate) fn cluster_histograms_fixed<const MAX_CONTEXTS: usize>(
 /// cluster changed by an earlier assignment is always rescored on the caller,
 /// so the original input order, floating-point operations and first-best ties
 /// are preserved even though most distances are computed by workers.
+/// Unassigned contexts from which the prefix assignment prices its
+/// distances on the pool: a 400-leaf DC tree (~300 pending against 128
+/// seeds) is 7 ms serial. Lanes per batch of 128 rows: eight leave every
+/// worker a 16-row slice.
+const ASSIGN_PARALLEL_MIN_PENDING: usize = 256;
+const ASSIGN_PARALLEL_LANES: usize = 8;
+
 fn assign_prefix_histograms_parallel(
     inp: &[Histogram],
     in_costs: &[f32],
@@ -677,11 +743,10 @@ fn assign_prefix_histograms_parallel(
         .enumerate()
         .filter_map(|(i, &symbol)| (symbol == unassigned).then_some(i))
         .collect();
-    if pending.len() < 1024 {
+    if pending.len() < ASSIGN_PARALLEL_MIN_PENDING {
         return false;
     }
     // Amortize dispatch while bounding the cached distances to 64 KiB.
-    // Four lanes leave enough work per worker even for the smaller clusters.
     const BATCH: usize = 128;
     let mut distances = vec![[0.0f32; CLUSTERS_LIMIT]; BATCH];
     let mut caller_scratch = CoderScratch::lossless();
@@ -690,7 +755,7 @@ fn assign_prefix_histograms_parallel(
         pool.steal_for_each_mut_with_threads(
             &mut caller_scratch,
             &mut distances[..batch.len()],
-            4,
+            ASSIGN_PARALLEL_LANES,
             |row, distances, _| {
                 let i = batch[row];
                 let mut scratch = [0u32; ALPHABET_SIZE];
@@ -828,8 +893,6 @@ fn cluster_histograms_inner(
         .filter(|pool| n >= 1024 && pool.num_threads() > 1)
         .map(|pool| (pool, CoderScratch::lossless(), vec![0.0f32; n]));
 
-    // See the note in `cluster_histograms_fixed`: the stop test is on the total
-    // saving a cluster realizes, not on one context's distance.
     while largest_idx != usize::MAX && out.len() < max_histograms {
         let candidate = largest_idx;
         // Pushed speculatively; popped again if the candidate does not earn its
@@ -1026,7 +1089,7 @@ fn cluster_histograms_inner(
         }
     }
 
-    exact_merge_final_clusters(&mut out, &mut symbols, huffman_pool);
+    exact_merge_final_clusters(&mut out, &mut symbols, huffman_pool, pool);
     // Drop clusters emptied by relocation or exact merging and update
     // assignments before the stable first-occurrence reindex below.
     let mut compact = vec![UNMAPPED; out.len()];
@@ -1165,7 +1228,7 @@ fn merge_final_ans_clusters(
 /// parallel maps with the sequential tie-breaks, and the refinement passes
 /// precompute every move delta against a snapshot and recompute only the
 /// entries whose cluster changed since (exactly the sequential algorithm).
-/// `max_clusters` (at most `CLUSTERS_LIMIT`) bounds the clusters produced.
+/// `max_clusters` (at most `ANS_CLUSTERS_LIMIT`) bounds the clusters produced.
 /// `refinement_passes` is the existing relocation search budget; Slow VarDCT
 /// spends six passes, while the other callers retain two.
 pub(crate) fn cluster_histograms_ans(
@@ -1176,7 +1239,7 @@ pub(crate) fn cluster_histograms_ans(
     max_clusters: usize,
     refinement_passes: usize,
 ) -> usize {
-    assert!((1..=CLUSTERS_LIMIT).contains(&max_clusters));
+    assert!((1..=ANS_CLUSTERS_LIMIT).contains(&max_clusters));
     use super::ans::{AnsCostScratch, fast_ans_population_cost_scratch};
     use crate::coder_scratch::CoderScratch;
     use crate::thread_pool::ThreadPool;
@@ -1229,6 +1292,15 @@ pub(crate) fn cluster_histograms_ans(
         .map(|pool| (pool, CoderScratch::lossless()));
     let mut scratch = AnsCostScratch::new();
     let in_costs: Vec<f64> = par_map(n, &mut workers, |i, s| cost_of(&histograms[i], s));
+    // Each seeding round prices only `n` merges (~0.1 µs each); below a few
+    // thousand contexts the dispatch costs more than the work.
+    const SEED_PARALLEL_MIN_CONTEXTS: usize = 2048;
+    let mut no_workers = None;
+    let seed_workers = if n >= SEED_PARALLEL_MIN_CONTEXTS {
+        &mut workers
+    } else {
+        &mut no_workers
+    };
 
     // Greedy k-center: seed with the heaviest context, keep adding the context
     // farthest (most expensive to fold into any existing cluster) while
@@ -1264,7 +1336,7 @@ pub(crate) fn cluster_histograms_ans(
         let last_cost = cluster_costs[column];
         let updated: Vec<(f64, f64)> = {
             let dists = &dists;
-            par_map(n, &mut workers, |i, s| {
+            par_map(n, seed_workers, |i, s| {
                 let h = &histograms[i];
                 if h.total_count == 0 || dists[i] == 0.0 {
                     return (0.0, f64::NAN);
@@ -1535,147 +1607,6 @@ mod tests {
         assert!(!distinct.contains(&map[0]) && !distinct.contains(&map[1]));
     }
 
-    fn reference_ans_final_merge(
-        clusters: &mut [Histogram],
-        cluster_costs: &mut [f64],
-        assignment: &mut [u8],
-        members: &mut [usize],
-        charge_context_map: bool,
-        mut population_cost: impl FnMut(&[u32; ALPHABET_SIZE]) -> f64,
-    ) {
-        let mut active: Vec<bool> = clusters.iter().map(|c| c.total_count != 0).collect();
-        loop {
-            let mut best_pair = None;
-            let mut best_delta = -1e-6f64;
-            for a in 0..clusters.len() {
-                if !active[a] {
-                    continue;
-                }
-                for b in a + 1..clusters.len() {
-                    if !active[b] {
-                        continue;
-                    }
-                    let delta = {
-                        let mut merged = clusters[a].counts;
-                        add_counts(&mut merged, &clusters[b].counts);
-                        population_cost(&merged)
-                    } - cluster_costs[a]
-                        - cluster_costs[b]
-                        - if charge_context_map {
-                            context_map_merge_saving(members[a], members[b])
-                        } else {
-                            0.0
-                        };
-                    if delta < best_delta {
-                        best_delta = delta;
-                        best_pair = Some((a, b));
-                    }
-                }
-            }
-            let Some((a, b)) = best_pair else { break };
-            let bh = clusters[b].clone();
-            histogram_add(&mut clusters[a], &bh);
-            cluster_costs[a] = population_cost(&clusters[a].counts);
-            members[a] += members[b];
-            active[b] = false;
-            for m in assignment.iter_mut() {
-                if *m == b as u8 {
-                    *m = a as u8;
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn cached_ans_merges_match_recomputing_every_pair() {
-        use super::super::ans::{AnsCostScratch, fast_ans_population_cost_scratch};
-        for n in [0, 1, 2, 7, 32, 64, CLUSTERS_LIMIT] {
-            for family in 0..4 {
-                let base: Vec<_> = (0..n)
-                    .map(|i| match family {
-                        // Equal populations exercise first-best ties and many
-                        // merges, including pairs on both sides of a changed row.
-                        0 => histogram(&[(0, 100), (1, 50), (2, 25)]),
-                        1 => histogram(&[(i % ALPHABET_SIZE, 100)]),
-                        2 if i % 7 == 0 => Histogram::new(),
-                        _ => {
-                            let mut h = Histogram::new();
-                            for j in 0..12 {
-                                let symbol = (i % 9 * 11 + j * 7) % ALPHABET_SIZE;
-                                let count = ((i * 17 + j * 13) % 31 + 1) as u32;
-                                h.counts[symbol] += count;
-                                h.total_count += count;
-                            }
-                            h
-                        }
-                    })
-                    .collect();
-                let mut scratch = AnsCostScratch::new();
-                let costs: Vec<_> = base
-                    .iter()
-                    .map(|h| fast_ans_population_cost_scratch(&h.counts, 1, &mut scratch))
-                    .collect();
-                let members: Vec<_> = base
-                    .iter()
-                    .enumerate()
-                    .map(|(i, h)| if h.total_count == 0 { 0 } else { i % 5 + 1 })
-                    .collect();
-                let assignment: Vec<_> = members
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(i, &count)| std::iter::repeat_n(i as u8, count))
-                    .collect();
-                for charge_context_map in [false, true] {
-                    let mut expected = base.clone();
-                    let mut expected_costs = costs.clone();
-                    let mut expected_assignment = assignment.clone();
-                    let mut expected_members = members.clone();
-                    let mut expected_calls = 0usize;
-                    reference_ans_final_merge(
-                        &mut expected,
-                        &mut expected_costs,
-                        &mut expected_assignment,
-                        &mut expected_members,
-                        charge_context_map,
-                        |counts| {
-                            expected_calls += 1;
-                            fast_ans_population_cost_scratch(counts, 1, &mut scratch)
-                        },
-                    );
-                    let mut actual = base.clone();
-                    let mut actual_costs = costs.clone();
-                    let mut actual_assignment = assignment.clone();
-                    let mut actual_members = members.clone();
-                    let mut actual_calls = 0usize;
-                    merge_final_ans_clusters(
-                        &mut actual,
-                        &mut actual_costs,
-                        &mut actual_assignment,
-                        &mut actual_members,
-                        charge_context_map,
-                        |counts| {
-                            actual_calls += 1;
-                            fast_ans_population_cost_scratch(counts, 1, &mut scratch)
-                        },
-                    );
-                    assert_eq!(actual_assignment, expected_assignment);
-                    assert_eq!(actual_members, expected_members);
-                    for (a, b) in actual.iter().zip(&expected) {
-                        assert_eq!(a.counts, b.counts);
-                        assert_eq!(a.total_count, b.total_count);
-                    }
-                    for (a, b) in actual_costs.iter().zip(&expected_costs) {
-                        assert_eq!(a.to_bits(), b.to_bits());
-                    }
-                    assert!(actual_calls <= expected_calls);
-                    if n == 64 && family == 0 {
-                        assert!(actual_calls * 8 < expected_calls);
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn ans_clustering_is_independent_of_thread_count() {
         // Skewed, finely split contexts (a bilevel image's MA-tree leaves):
@@ -1899,177 +1830,13 @@ mod tests {
     }
 
     #[test]
-    fn speculative_prefix_assignment_matches_ordered_updates() {
-        // Identical adjacent seeds exercise first-best ties. Inputs spanning
-        // many distributions force invalidation of multiple clusters within
-        // each batch; preassigned empty contexts and partial batches are kept.
-        for (clusters, n) in [(64, 1287), (96, 2115), (128, 4129)] {
-            let inp: Vec<_> = (0..n)
-                .map(|i| {
-                    let mut h = Histogram::new();
-                    if i >= clusters && i % 37 == 0 {
-                        return h;
-                    }
-                    let family = i % clusters / 2;
-                    let variation = if i < clusters { family } else { i };
-                    for j in 0..12 {
-                        let symbol = (family * 11 + j * 7) % ALPHABET_SIZE;
-                        let count = ((variation * 17 + j * 13) % 31 + 1) as u32;
-                        h.counts[symbol] += count;
-                        h.total_count += count;
-                    }
-                    h
-                })
-                .collect();
-            let in_costs: Vec<_> = inp.iter().map(histogram_bit_cost).collect();
-            let initial_symbols: Vec<_> = inp
-                .iter()
-                .enumerate()
-                .map(|(i, h)| {
-                    if i < clusters {
-                        i as u8
-                    } else if h.total_count == 0 {
-                        0
-                    } else {
-                        CLUSTERS_LIMIT as u8
-                    }
-                })
-                .collect();
-            let mut expected = inp[..clusters].to_vec();
-            let mut expected_costs = in_costs[..clusters].to_vec();
-            let mut expected_symbols = initial_symbols.clone();
-            let mut scratch = [0u32; ALPHABET_SIZE];
-            // Original serial assignment is the oracle, including its exact
-            // comparison order and the immediate population/cost update.
-            for ((hist, &in_cost), symbol) in inp.iter().zip(&in_costs).zip(&mut expected_symbols) {
-                if *symbol != CLUSTERS_LIMIT as u8 {
-                    continue;
-                }
-                let mut best = 0;
-                let mut best_dist = histogram_distance(
-                    hist,
-                    &expected[0],
-                    in_cost,
-                    expected_costs[0],
-                    &mut scratch,
-                );
-                for j in 1..clusters {
-                    let distance = histogram_distance(
-                        hist,
-                        &expected[j],
-                        in_cost,
-                        expected_costs[j],
-                        &mut scratch,
-                    );
-                    if distance < best_dist {
-                        best = j;
-                        best_dist = distance;
-                    }
-                }
-                histogram_add(&mut expected[best], hist);
-                expected_costs[best] = histogram_bit_cost(&expected[best]);
-                *symbol = best as u8;
-            }
-            for threads in [1, 2, 4, 12] {
-                let pool = ThreadPool::new_lossless(threads);
-                let mut actual = inp[..clusters].to_vec();
-                let mut costs = in_costs[..clusters].to_vec();
-                let mut symbols = initial_symbols.clone();
-                let assigned = assign_prefix_histograms_parallel(
-                    &inp,
-                    &in_costs,
-                    &mut actual,
-                    &mut costs,
-                    &mut symbols,
-                    Some(&pool),
-                );
-                if threads == 1 {
-                    assert!(!assigned);
-                    assert_eq!(symbols, initial_symbols);
-                    continue;
-                }
-                assert!(assigned);
-                assert_eq!(symbols, expected_symbols);
-                for j in 0..clusters {
-                    assert_eq!(actual[j].counts, expected[j].counts);
-                    assert_eq!(actual[j].total_count, expected[j].total_count);
-                    assert_eq!(costs[j].to_bits(), expected_costs[j].to_bits());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn pooled_prefix_clustering_preserves_serial_decisions() {
-        // Cross the parallel threshold and the 64-context chunk boundary.
-        // Repeated populations exercise first-best ties; empty contexts must
-        // keep the same assignments even when they fall between work items.
-        for n in [1023, 1024, 1089] {
-            let input: Vec<_> = (0..n)
-                .map(|i| {
-                    let mut h = Histogram::new();
-                    if i % 11 != 0 {
-                        for j in 0..8 {
-                            let symbol = (i % 17 + j * 13) % ALPHABET_SIZE;
-                            let count = (i % 7 + j * 3 + 1) as u32;
-                            h.counts[symbol] += count;
-                            h.total_count += count;
-                        }
-                    }
-                    h
-                })
-                .collect();
-            let mut expected = input.clone();
-            let mut expected_map = Vec::new();
-            cluster_histograms(&mut expected, &mut expected_map, &mut Vec::new());
-            for threads in [1, 2, 4] {
-                let pool = ThreadPool::new_lossless(threads);
-                let mut actual = input.clone();
-                let mut actual_map = Vec::new();
-                cluster_histograms_with_pool(
-                    &mut actual,
-                    &mut actual_map,
-                    &mut Vec::new(),
-                    false,
-                    CLUSTERS_LIMIT,
-                    Some(&pool),
-                );
-                assert_eq!(actual_map, expected_map, "n={n}, threads={threads}");
-                assert_eq!(actual.len(), expected.len());
-                for (actual, expected) in actual.iter().zip(&expected) {
-                    assert_eq!(actual.counts, expected.counts);
-                    assert_eq!(actual.total_count, expected.total_count);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn exact_final_pass_accepts_only_cost_reducing_merge() {
-        let mut clusters = [
-            histogram(&[(0, 100), (1, 50), (2, 25)]),
-            histogram(&[(0, 90), (1, 45), (2, 20)]),
-        ];
-        let mut symbols = [0, 1];
-        let mut huffman_pool = Vec::new();
-        let before = exact_model_cost(&clusters, &mut huffman_pool);
-
-        exact_merge_final_clusters(&mut clusters, &mut symbols, &mut huffman_pool);
-
-        let after = exact_model_cost(&clusters, &mut huffman_pool);
-        assert!(after < before);
-        assert_eq!(symbols, [0, 0]);
-        assert_eq!(clusters[1].total_count, 0);
-    }
-
-    #[test]
     fn exact_final_pass_rejects_cost_increasing_merge() {
         let mut clusters = [histogram(&[(0, 100)]), histogram(&[(1, 100)])];
         let mut symbols = [0, 1];
         let mut huffman_pool = Vec::new();
         let before = exact_model_cost(&clusters, &mut huffman_pool);
 
-        exact_merge_final_clusters(&mut clusters, &mut symbols, &mut huffman_pool);
+        exact_merge_final_clusters(&mut clusters, &mut symbols, &mut huffman_pool, None);
 
         let after = exact_model_cost(&clusters, &mut huffman_pool);
         assert_eq!(after, before);

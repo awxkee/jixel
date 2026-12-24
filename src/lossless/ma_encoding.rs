@@ -29,6 +29,7 @@
 
 //! Learned-tree frame and section encoding.
 
+use super::encoder::TreeSearch;
 use super::frame::keep_smaller_writer;
 use super::groups::group_lz_threads;
 use super::header::{write_frame_header_modular_kind, write_patch_dictionary, write_toc_entry};
@@ -36,9 +37,7 @@ use super::lz77::{
     ConstantTail, build_lz_pixel_code_tails, estimate_coded_bits, write_lz_section_tail,
     write_tree_lz77,
 };
-use super::ma_local::{
-    LOCAL_TREE_MAX_BITS_PER_VALUE, LOCAL_TREE_MIN_GLOBAL_LEAVES, write_local_tree_sections,
-};
+use super::ma_local::{LOCAL_TREE_MAX_BITS_PER_VALUE, write_local_tree_sections};
 use super::ma_lookup::MaLookup;
 use super::ma_sampling::tokenize_channel_ma;
 use super::ma_source::{
@@ -86,7 +85,7 @@ pub(super) fn write_learned_tree_frame(
     wp_params: WpParams,
     use_wp: bool,
     cand: &LearnedCandidate,
-    local_trees: bool,
+    tree_search: TreeSearch,
     writer: &mut BitWriter,
 ) -> f64 {
     let gdim = layout.dim();
@@ -170,6 +169,7 @@ pub(super) fn write_learned_tree_frame(
                     TreeStreams::Literals(streams) => {
                         let stream = streams.into_iter().next().expect("one stream");
                         write_learned_single_variant(
+                            frame_kind,
                             speed,
                             &stream,
                             tail,
@@ -187,6 +187,7 @@ pub(super) fn write_learned_tree_frame(
                     TreeStreams::Lz(streams) => {
                         let stream = streams.into_iter().next().expect("one stream");
                         write_learned_single_variant(
+                            frame_kind,
                             speed,
                             &stream,
                             tail,
@@ -243,9 +244,12 @@ pub(super) fn write_learned_tree_frame(
         }
         group_constant.map_or(ConstantTail::NONE, |(p, _)| {
             let ch = &source.channels[p.channel];
-            let x0 = (group_index % xsize_groups) * gdim;
-            let y0 = (group_index / xsize_groups) * gdim;
-            cand.constant_tail(gdim.min(ch.w - x0), gdim.min(ch.h - y0))
+            let x0 = (group_index % xsize_groups) * source.group_columns(gdim);
+            let y0 = (group_index / xsize_groups) * source.group_rows(gdim);
+            cand.constant_tail(
+                source.group_columns(gdim).min(ch.w - x0),
+                source.group_rows(gdim).min(ch.h - y0),
+            )
         })
     };
     let group_tokens: Vec<RawTokens> = pool.steal_map_with_threads(
@@ -253,8 +257,8 @@ pub(super) fn write_learned_tree_frame(
         num_ac_groups,
         group_lz_threads(speed, pool),
         |group_index, _scratch| {
-            let x0 = (group_index % xsize_groups) * gdim;
-            let y0 = (group_index / xsize_groups) * gdim;
+            let x0 = (group_index % xsize_groups) * source.group_columns(gdim);
+            let y0 = (group_index / xsize_groups) * source.group_rows(gdim);
             if let Some(over) = source.group_override(group_index) {
                 let num_values = over.channels.iter().map(|ch| ch.w * ch.h).sum();
                 let mut toks = RawTokens::with_capacity(num_values);
@@ -275,14 +279,15 @@ pub(super) fn write_learned_tree_frame(
                 .iter()
                 .map(|p| {
                     let ch = &source.channels[p.channel];
-                    gdim.min(ch.w - x0) * gdim.min(ch.h - y0)
+                    source.group_columns(gdim).min(ch.w - x0)
+                        * source.group_rows(gdim).min(ch.h - y0)
                 })
                 .sum();
             let mut toks = RawTokens::with_capacity(num_values);
             for p in &group_placement {
                 let ch = &source.channels[p.channel];
-                let gw = gdim.min(ch.w - x0);
-                let gh = gdim.min(ch.h - y0);
+                let gw = source.group_columns(gdim).min(ch.w - x0);
+                let gh = source.group_rows(gdim).min(ch.h - y0);
                 tokenize(
                     p,
                     ac_stream_id(num_dc_groups, group_index),
@@ -321,6 +326,7 @@ pub(super) fn write_learned_tree_frame(
             match variant {
                 TreeStreams::Literals(streams) => {
                     write_learned_grouped_variant(
+                        frame_kind,
                         speed,
                         &streams,
                         &tails,
@@ -340,6 +346,7 @@ pub(super) fn write_learned_tree_frame(
                 }
                 TreeStreams::Lz(streams) => {
                     write_learned_grouped_variant(
+                        frame_kind,
                         speed,
                         &streams,
                         &tails,
@@ -362,13 +369,14 @@ pub(super) fn write_learned_tree_frame(
         best.expect("learned-tree sections")
     });
 
-    // Local per-group trees (libjxl's streaming layout) compete on size.
-    let local_gate = local_trees
-        && cand.num_ctx as usize >= LOCAL_TREE_MIN_GLOBAL_LEAVES
+    // Local per-group trees (libjxl's streaming layout) compete on size,
+    // whole frame or group by group.
+    let local_gate = matches!(tree_search, TreeSearch::Full)
         && cand.est_real <= LOCAL_TREE_MAX_BITS_PER_VALUE * source.total_values() as f64;
     if !has_global_stream
         && local_gate
         && let Some(local) = write_local_tree_sections(
+            frame_kind,
             speed,
             source,
             &placement,
@@ -384,10 +392,31 @@ pub(super) fn write_learned_tree_frame(
             scratch,
         )
     {
+        debug_assert_eq!(local.len(), sections.len());
         let global_bits: usize = sections.iter().map(BitWriter::bits_written).sum();
         let local_bits: usize = local.iter().map(BitWriter::bits_written).sum();
-        if local_bits < global_bits {
-            sections = local;
+        // Hybrid: the global tree and histograms stay in the DC-global
+        // section; each AC group section is self-contained either way
+        // (its own use_global_tree bit), so it takes the smaller one.
+        let first_ac = 2 + num_dc_groups;
+        let hybrid_bits = global_bits
+            - (first_ac..sections.len())
+                .map(|i| {
+                    sections[i]
+                        .bits_written()
+                        .saturating_sub(local[i].bits_written())
+                })
+                .sum::<usize>();
+        if local_bits <= hybrid_bits {
+            if local_bits < global_bits {
+                sections = local;
+            }
+        } else if hybrid_bits < global_bits {
+            for (i, section) in local.into_iter().enumerate().skip(first_ac) {
+                if section.bits_written() < sections[i].bits_written() {
+                    sections[i] = section;
+                }
+            }
         }
     }
 
@@ -471,6 +500,7 @@ pub(super) fn tokenize_ma_rect(
 
 #[allow(clippy::too_many_arguments)]
 fn write_learned_single_variant<T: lz77::LzTokenSource>(
+    frame_kind: ModularFrameKind<'_>,
     speed: crate::Speed,
     stream: &[T],
     tail: ConstantTail,
@@ -487,7 +517,7 @@ fn write_learned_single_variant<T: lz77::LzTokenSource>(
     let num_ctx = cand.num_ctx;
     let distance_ctx = num_ctx;
     let code = build_lz_pixel_code_tails(
-        speed.effort().lz_exhaustive_entropy,
+        speed.effort().lz_exhaustive_entropy(),
         &[stream],
         &[tail],
         num_ctx as usize,
@@ -498,13 +528,7 @@ fn write_learned_single_variant<T: lz77::LzTokenSource>(
         &mut scratch.lz_entropy,
         &mut scratch.huffman_pool,
     );
-    let estimate = estimate_coded_bits(
-        &[stream],
-        distance_ctx,
-        &code,
-        min_symbol,
-        pool.num_threads(),
-    );
+    let estimate = estimate_coded_bits(&[stream], distance_ctx, &code, min_symbol, Some(pool));
     if estimate >= *best_estimate * VARIANT_WRITE_TOLERANCE {
         return;
     }
@@ -513,7 +537,7 @@ fn write_learned_single_variant<T: lz77::LzTokenSource>(
     if let Some(dictionary) = dictionary {
         body.append(dictionary);
     }
-    body.write(1, 1); // dc_quant all_default = 1
+    super::header::write_dc_quant(frame_kind, &mut body);
     body.write(1, 0); // has_tree = 0 (local tree in GroupHeader)
     body.write(1, 0); // use_global_tree = 0
     write_wp_header(wp_params, &mut body);
@@ -532,6 +556,7 @@ fn write_learned_single_variant<T: lz77::LzTokenSource>(
 
 #[allow(clippy::too_many_arguments)]
 fn write_learned_grouped_variant<T: lz77::LzTokenSource>(
+    frame_kind: ModularFrameKind<'_>,
     speed: crate::Speed,
     streams: &[Vec<T>],
     tails: &[ConstantTail],
@@ -553,7 +578,7 @@ fn write_learned_grouped_variant<T: lz77::LzTokenSource>(
     let num_sections = 1 + num_dc_groups + 1 + num_ac_groups;
     let slices: Vec<&[T]> = streams.iter().map(Vec::as_slice).collect();
     let code = build_lz_pixel_code_tails(
-        speed.effort().lz_exhaustive_entropy,
+        speed.effort().lz_exhaustive_entropy(),
         &slices,
         tails,
         num_ctx as usize,
@@ -564,8 +589,7 @@ fn write_learned_grouped_variant<T: lz77::LzTokenSource>(
         &mut scratch.lz_entropy,
         &mut scratch.huffman_pool,
     );
-    let estimate =
-        estimate_coded_bits(&slices, distance_ctx, &code, min_symbol, pool.num_threads());
+    let estimate = estimate_coded_bits(&slices, distance_ctx, &code, min_symbol, Some(pool));
     if estimate >= *best_estimate * VARIANT_WRITE_TOLERANCE {
         return;
     }
@@ -575,7 +599,7 @@ fn write_learned_grouped_variant<T: lz77::LzTokenSource>(
     if let Some(dictionary) = dictionary {
         sections[0].append(dictionary);
     }
-    sections[0].write(1, 1); // dc_quant all_default = 1
+    super::header::write_dc_quant(frame_kind, &mut sections[0]);
     sections[0].write(1, 1); // has_tree = 1
     write_tree_lz77(
         &cand.tree_tokens,
@@ -610,57 +634,27 @@ fn write_learned_grouped_variant<T: lz77::LzTokenSource>(
     write_wp_header(wp_params, &mut sections[ac_global_idx]);
     sections[ac_global_idx].zero_pad_to_byte();
 
-    // Every AC group section is independent given the code (scoped
-    // threads: the code borrows the worker scratch the pool would need).
-    let code_ref = &code;
-    let group_streams = &streams[1..];
-    let group_tails = &tails[1..];
-    let threads = pool.num_threads().clamp(1, num_ac_groups.max(1));
-    let chunk = num_ac_groups.div_ceil(threads).max(1);
-    let group_sections: Vec<BitWriter> = std::thread::scope(|scope| {
-        let handles: Vec<_> = group_streams
-            .chunks(chunk)
-            .enumerate()
-            .map(|(part_index, part)| {
-                let first = part_index * chunk;
-                scope.spawn(move || {
-                    part.iter()
-                        .enumerate()
-                        .map(|(offset, stream)| {
-                            let mut section = BitWriter::new();
-                            section.write(1, 1);
-                            write_wp_header(wp_params, &mut section);
-                            // A palettised group declares its own Palette
-                            // transform here; every other group has none.
-                            match source.group_override(first + offset) {
-                                Some(over) => {
-                                    write_palette_transform(
-                                        over.num_c,
-                                        over.nb_colors,
-                                        &mut section,
-                                    );
-                                }
-                                None => section.write(2, 0),
-                            }
-                            write_lz_section_tail(
-                                stream,
-                                group_tails[first + offset],
-                                distance_ctx,
-                                code_ref,
-                                min_symbol,
-                                &mut section,
-                            );
-                            section.zero_pad_to_byte();
-                            section
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().expect("group section writer"))
-            .collect()
+    // The code borrows caller scratch; scratch-free maps let the same pool
+    // write the independent group sections without aliasing that storage.
+    let group_sections = pool.map(num_ac_groups, |group| {
+        let mut section = BitWriter::new();
+        section.write(1, 1);
+        write_wp_header(wp_params, &mut section);
+        // A palettised group declares its own Palette transform here.
+        match source.group_override(group) {
+            Some(over) => write_palette_transform(over.num_c, over.nb_colors, &mut section),
+            None => section.write(2, 0),
+        }
+        write_lz_section_tail(
+            &streams[1 + group],
+            tails[1 + group],
+            distance_ctx,
+            &code,
+            min_symbol,
+            &mut section,
+        );
+        section.zero_pad_to_byte();
+        section
     });
     for (group_index, section) in group_sections.into_iter().enumerate() {
         sections[2 + num_dc_groups + group_index] = section;

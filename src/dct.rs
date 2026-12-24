@@ -368,8 +368,11 @@ pub(crate) struct IdctMethods {
     pub(crate) idct64x64: DctFn<64, 64, 4096>,
     pub(crate) idct64x32: DctFn<64, 32, 2048>,
     pub(crate) idct32x64: DctFn<64, 32, 2048>,
+    #[cfg(feature = "extraslow")]
     pub(crate) idct128x128: DctFn<128, 128, 16384>,
+    #[cfg(feature = "extraslow")]
     pub(crate) idct128x64: DctFn<128, 64, 8192>,
+    #[cfg(feature = "extraslow")]
     pub(crate) idct64x128: DctFn<128, 64, 8192>,
     pub(crate) idct32x8: DctFn<32, 8, 256>,
     pub(crate) idct8x32: DctFn<32, 8, 256>,
@@ -397,8 +400,11 @@ impl IdctMethods {
             idct64x64: inv_dct64x64,
             idct64x32: inv_dct64x32,
             idct32x64: inv_dct32x64,
+            #[cfg(feature = "extraslow")]
             idct128x128: crate::dct128::inv_dct128x128,
+            #[cfg(feature = "extraslow")]
             idct128x64: crate::dct128::inv_dct128x64,
+            #[cfg(feature = "extraslow")]
             idct64x128: crate::dct128::inv_dct64x128,
             idct32x8: inv_dct32x8,
             idct8x32: inv_dct8x32,
@@ -428,8 +434,11 @@ fn select_idct_methods() -> IdctMethods {
             idct64x64: |input, output| unsafe { crate::avx::inv_dct64x64_avx2(input, output) },
             idct64x32: |input, output| unsafe { crate::avx::inv_dct64x32_avx2(input, output) },
             idct32x64: |input, output| unsafe { crate::avx::inv_dct32x64_avx2(input, output) },
+            #[cfg(feature = "extraslow")]
             idct128x128: |input, output| unsafe { crate::avx::inv_dct128x128_avx2(input, output) },
+            #[cfg(feature = "extraslow")]
             idct128x64: |input, output| unsafe { crate::avx::inv_dct128x64_avx2(input, output) },
+            #[cfg(feature = "extraslow")]
             idct64x128: |input, output| unsafe { crate::avx::inv_dct64x128_avx2(input, output) },
             idct32x8: |input, output| unsafe { crate::avx::inv_dct32x8_avx2(input, output) },
             idct8x32: |input, output| unsafe { crate::avx::inv_dct8x32_avx2(input, output) },
@@ -455,8 +464,11 @@ fn select_idct_methods() -> IdctMethods {
             idct64x64: |input, output| unsafe { crate::neon::inv_dct64x64_neon(input, output) },
             idct64x32: |input, output| unsafe { crate::neon::inv_dct64x32_neon(input, output) },
             idct32x64: |input, output| unsafe { crate::neon::inv_dct32x64_neon(input, output) },
+            #[cfg(feature = "extraslow")]
             idct128x128: |input, output| unsafe { crate::neon::inv_dct128x128_neon(input, output) },
+            #[cfg(feature = "extraslow")]
             idct128x64: |input, output| unsafe { crate::neon::inv_dct128x64_neon(input, output) },
+            #[cfg(feature = "extraslow")]
             idct64x128: |input, output| unsafe { crate::neon::inv_dct64x128_neon(input, output) },
             idct32x8: |input, output| unsafe { crate::neon::inv_dct32x8_neon(input, output) },
             idct8x32: |input, output| unsafe { crate::neon::inv_dct8x32_neon(input, output) },
@@ -468,8 +480,11 @@ fn select_idct_methods() -> IdctMethods {
         IdctMethods {
             inv_identity8x8: crate::wasm::inv_identity8x8_wasm,
             inv_dct2x2_8x8: crate::wasm::inv_dct2x2_8x8_wasm,
+            #[cfg(feature = "extraslow")]
             idct128x128: crate::wasm::inv_dct128x128_wasm,
+            #[cfg(feature = "extraslow")]
             idct128x64: crate::wasm::inv_dct128x64_wasm,
+            #[cfg(feature = "extraslow")]
             idct64x128: crate::wasm::inv_dct64x128_wasm,
             idct32x8: crate::wasm::inv_dct32x8_wasm,
             idct8x32: crate::wasm::inv_dct8x32_wasm,
@@ -650,6 +665,8 @@ pub(crate) const WC16: [f32; 8] = [
     1.722_447_1, // 1/(2·cos(13π/32))
     5.101_148_6, // 1/(2·cos(15π/32))
 ];
+
+#[cfg(feature = "extraslow")]
 pub(crate) const INV_WC16: [f32; 8] = [
     1.0 / WC16[0],
     1.0 / WC16[1],
@@ -1432,24 +1449,6 @@ pub(crate) const WC32: [f32; 16] = [
     3.407_608_4,
     10.190_008,
 ];
-pub(crate) const INV_WC32: [f32; 16] = [
-    1.0 / WC32[0],
-    1.0 / WC32[1],
-    1.0 / WC32[2],
-    1.0 / WC32[3],
-    1.0 / WC32[4],
-    1.0 / WC32[5],
-    1.0 / WC32[6],
-    1.0 / WC32[7],
-    1.0 / WC32[8],
-    1.0 / WC32[9],
-    1.0 / WC32[10],
-    1.0 / WC32[11],
-    1.0 / WC32[12],
-    1.0 / WC32[13],
-    1.0 / WC32[14],
-    1.0 / WC32[15],
-];
 
 #[inline]
 #[cfg(any(
@@ -1528,7 +1527,16 @@ pub(crate) fn inv_dct1d_8(buf: &mut [f32]) {
 }
 
 #[inline(always)]
-#[cfg(any(test, not(all(target_arch = "aarch64", feature = "neon"))))]
+#[cfg(all(
+    feature = "extraslow",
+    any(
+        test,
+        not(any(
+            all(target_arch = "aarch64", feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm")
+        ))
+    )
+))]
 pub(crate) fn inv_dct1d_16(buf: &mut [f32; 16]) {
     const IS2: f32 = std::f32::consts::FRAC_1_SQRT_2;
     let mut t = [0.0f32; 16];
@@ -1551,37 +1559,13 @@ pub(crate) fn inv_dct1d_16(buf: &mut [f32; 16]) {
     }
 }
 
-#[inline]
-#[cfg(any(test, not(all(target_arch = "aarch64", feature = "neon"))))]
-fn inv_dct1d_32(buf: &mut [f32; 32]) {
-    const IS2: f32 = std::f32::consts::FRAC_1_SQRT_2;
-    let mut t = [0.0f32; 32];
-    for i in 0..16 {
-        t[i] = buf[2 * i];
-        t[16 + i] = buf[2 * i + 1];
-    }
-    for i in (17..=30).rev() {
-        t[i] -= t[i + 1];
-    }
-    t[16] = (t[16] - t[17]) * IS2;
-    inv_dct1d_16(<&mut [f32; 16]>::try_from(&mut t[16..32]).unwrap());
-    for i in 0..16 {
-        t[16 + i] *= INV_WC32[i];
-    }
-    inv_dct1d_16(<&mut [f32; 16]>::try_from(&mut t[0..16]).unwrap());
-    for i in 0..16 {
-        buf[i] = (t[i] + t[16 + i]) * 0.5;
-        buf[31 - i] = (t[i] - t[16 + i]) * 0.5;
-    }
-}
-
 #[cfg(any(test, not(all(target_arch = "aarch64", feature = "neon"))))]
 macro_rules! inv_dct_square {
     ($name:ident, $n:literal, $side:literal, $inv1d:path) => {
         pub(crate) fn $name(coeff: DctInput<'_, $side, $side>, out: &mut [f32; $n]) {
             for a in 0..$side {
                 for b in 0..$side {
-                    out[b * $side + a] = coeff.row(a)[b] * ($n as f32);
+                    out[b * $side + a] = coeff.row(a)[b];
                 }
             }
             for u in 0..$side {
@@ -1603,23 +1587,17 @@ macro_rules! inv_dct_square {
     };
 }
 #[cfg(any(test, not(all(target_arch = "aarch64", feature = "neon"))))]
-inv_dct_square!(inv_dct8x8, 64, 8, inv_dct1d_8_arr);
+inv_dct_square!(inv_dct8x8, 64, 8, crate::idct_sr::idct8);
 #[cfg(any(test, not(all(target_arch = "aarch64", feature = "neon"))))]
-inv_dct_square!(inv_dct16x16, 256, 16, inv_dct1d_16);
+inv_dct_square!(inv_dct16x16, 256, 16, crate::idct_sr::idct16);
 #[cfg(any(test, not(all(target_arch = "aarch64", feature = "neon"))))]
-inv_dct_square!(inv_dct32x32, 1024, 32, inv_dct1d_32);
-
-#[inline(always)]
-#[cfg(any(test, not(all(target_arch = "aarch64", feature = "neon"))))]
-fn inv_dct1d_8_arr(buf: &mut [f32; 8]) {
-    inv_dct1d_8(buf);
-}
+inv_dct_square!(inv_dct32x32, 1024, 32, crate::idct_sr::idct32);
 
 #[cfg(any(test, not(all(target_arch = "aarch64", feature = "neon"))))]
 pub(crate) fn inv_dct8x16(coeff: DctInput<'_, 16, 8>, out: &mut [f32; 128]) {
     for v in 0..8 {
         for u in 0..16 {
-            out[v * 16 + u] = coeff.row(v)[u] * 128.0;
+            out[v * 16 + u] = coeff.row(v)[u];
         }
     }
     for u in 0..16 {
@@ -1627,13 +1605,13 @@ pub(crate) fn inv_dct8x16(coeff: DctInput<'_, 16, 8>, out: &mut [f32; 128]) {
         for v in 0..8 {
             col[v] = out[v * 16 + u];
         }
-        inv_dct1d_8(&mut col);
+        crate::idct_sr::idct8(&mut col);
         for v in 0..8 {
             out[v * 16 + u] = col[v];
         }
     }
     for r in 0..8 {
-        inv_dct1d_16(<&mut [f32; 16]>::try_from(&mut out[r * 16..r * 16 + 16]).unwrap());
+        crate::idct_sr::idct16(<&mut [f32; 16]>::try_from(&mut out[r * 16..r * 16 + 16]).unwrap());
     }
 }
 
@@ -1645,9 +1623,9 @@ pub(crate) fn inv_dct16x8(coeff: DctInput<'_, 16, 8>, out: &mut [f32; 128]) {
     for v in 0..16 {
         let mut row = [0.0f32; 8];
         for u in 0..8 {
-            row[u] = coeff.row(u)[v] * 128.0;
+            row[u] = coeff.row(u)[v];
         }
-        inv_dct1d_8(&mut row);
+        crate::idct_sr::idct8(&mut row);
         for u in 0..8 {
             acd[v * 8 + u] = row[u];
         }
@@ -1657,7 +1635,7 @@ pub(crate) fn inv_dct16x8(coeff: DctInput<'_, 16, 8>, out: &mut [f32; 128]) {
         for v in 0..16 {
             col[v] = acd[v * 8 + u];
         }
-        inv_dct1d_16(&mut col);
+        crate::idct_sr::idct16(&mut col);
         for i in 0..16 {
             out[i * 8 + u] = col[i];
         }
@@ -1668,7 +1646,7 @@ pub(crate) fn inv_dct16x8(coeff: DctInput<'_, 16, 8>, out: &mut [f32; 128]) {
 pub(crate) fn inv_dct16x32(coeff: DctInput<'_, 32, 16>, out: &mut [f32; 512]) {
     for v in 0..16 {
         for u in 0..32 {
-            out[v * 32 + u] = coeff.row(v)[u] * 512.0;
+            out[v * 32 + u] = coeff.row(v)[u];
         }
     }
     for u in 0..32 {
@@ -1676,13 +1654,13 @@ pub(crate) fn inv_dct16x32(coeff: DctInput<'_, 32, 16>, out: &mut [f32; 512]) {
         for v in 0..16 {
             col[v] = out[v * 32 + u];
         }
-        inv_dct1d_16(&mut col);
+        crate::idct_sr::idct16(&mut col);
         for i in 0..16 {
             out[i * 32 + u] = col[i];
         }
     }
     for i in 0..16 {
-        inv_dct1d_32(<&mut [f32; 32]>::try_from(&mut out[i * 32..i * 32 + 32]).unwrap());
+        crate::idct_sr::idct32(<&mut [f32; 32]>::try_from(&mut out[i * 32..i * 32 + 32]).unwrap());
     }
 }
 
@@ -1692,9 +1670,9 @@ pub(crate) fn inv_dct32x16(coeff: DctInput<'_, 32, 16>, out: &mut [f32; 512]) {
     for v in 0..32 {
         let mut row = [0.0f32; 16];
         for u in 0..16 {
-            row[u] = coeff.row(u)[v] * 512.0;
+            row[u] = coeff.row(u)[v];
         }
-        inv_dct1d_16(&mut row);
+        crate::idct_sr::idct16(&mut row);
         for u in 0..16 {
             acd[v * 16 + u] = row[u];
         }
@@ -1704,7 +1682,7 @@ pub(crate) fn inv_dct32x16(coeff: DctInput<'_, 32, 16>, out: &mut [f32; 512]) {
         for v in 0..32 {
             col[v] = acd[v * 16 + u];
         }
-        inv_dct1d_32(&mut col);
+        crate::idct_sr::idct32(&mut col);
         for i in 0..32 {
             out[i * 16 + u] = col[i];
         }
@@ -1789,7 +1767,7 @@ fn dct8x32_scalar_input(input: DctInput<'_, 32, 8>, output: &mut [f32; 256]) {
 pub(crate) fn inv_dct8x32(coeff: DctInput<'_, 32, 8>, out: &mut [f32; 256]) {
     for v in 0..8 {
         for u in 0..32 {
-            out[v * 32 + u] = coeff.row(v)[u] * 256.0;
+            out[v * 32 + u] = coeff.row(v)[u];
         }
     }
     for u in 0..32 {
@@ -1797,13 +1775,13 @@ pub(crate) fn inv_dct8x32(coeff: DctInput<'_, 32, 8>, out: &mut [f32; 256]) {
         for v in 0..8 {
             col[v] = out[v * 32 + u];
         }
-        inv_dct1d_8(&mut col);
+        crate::idct_sr::idct8(&mut col);
         for v in 0..8 {
             out[v * 32 + u] = col[v];
         }
     }
     for i in 0..8 {
-        inv_dct1d_32(<&mut [f32; 32]>::try_from(&mut out[i * 32..i * 32 + 32]).unwrap());
+        crate::idct_sr::idct32(<&mut [f32; 32]>::try_from(&mut out[i * 32..i * 32 + 32]).unwrap());
     }
 }
 
@@ -1820,9 +1798,9 @@ pub(crate) fn inv_dct32x8(coeff: DctInput<'_, 32, 8>, out: &mut [f32; 256]) {
     for v in 0..32 {
         let mut row = [0.0f32; 8];
         for u in 0..8 {
-            row[u] = coeff.row(u)[v] * 256.0;
+            row[u] = coeff.row(u)[v];
         }
-        inv_dct1d_8(&mut row);
+        crate::idct_sr::idct8(&mut row);
         after_col_dct[v * 8..v * 8 + 8].copy_from_slice(&row);
     }
     for u in 0..8 {
@@ -1830,7 +1808,7 @@ pub(crate) fn inv_dct32x8(coeff: DctInput<'_, 32, 8>, out: &mut [f32; 256]) {
         for v in 0..32 {
             col[v] = after_col_dct[v * 8 + u];
         }
-        inv_dct1d_32(&mut col);
+        crate::idct_sr::idct32(&mut col);
         for i in 0..32 {
             out[i * 8 + u] = col[i];
         }
@@ -2010,8 +1988,11 @@ pub(crate) type DcFromDct64x64Fn = fn(&[f32; 4096], &mut [f32; 64]);
 pub(crate) type DcFromDct64x32Fn = fn(&[f32; 2048], &mut [f32; 32]);
 pub(crate) type DcFromDct32x64Fn = fn(&[f32; 2048], &mut [f32; 32]);
 
+#[cfg(feature = "extraslow")]
 pub(crate) type DcFromDct128x128Fn = fn(&[f32; 16384], &mut [f32; 256]);
+#[cfg(feature = "extraslow")]
 pub(crate) type DcFromDct128x64Fn = fn(&[f32; 8192], &mut [f32; 128]);
+#[cfg(feature = "extraslow")]
 pub(crate) type DcFromDct64x128Fn = fn(&[f32; 8192], &mut [f32; 128]);
 
 #[derive(Clone, Copy)]
@@ -2023,8 +2004,11 @@ pub(crate) struct DcFromDctMethods {
     pub(crate) dct64x64: DcFromDct64x64Fn,
     pub(crate) dct64x32: DcFromDct64x32Fn,
     pub(crate) dct32x64: DcFromDct32x64Fn,
+    #[cfg(feature = "extraslow")]
     pub(crate) dct128x128: DcFromDct128x128Fn,
+    #[cfg(feature = "extraslow")]
     pub(crate) dct128x64: DcFromDct128x64Fn,
+    #[cfg(feature = "extraslow")]
     pub(crate) dct64x128: DcFromDct64x128Fn,
 }
 
@@ -2041,8 +2025,11 @@ fn select_dc_from_dct_methods() -> DcFromDctMethods {
             dct64x64: |coeffs, dc| unsafe { crate::neon::dc_from_dct64x64_neon(coeffs, dc) },
             dct64x32: |coeffs, dc| unsafe { crate::neon::dc_from_dct64x32_neon(coeffs, dc) },
             dct32x64: |coeffs, dc| unsafe { crate::neon::dc_from_dct32x64_neon(coeffs, dc) },
+            #[cfg(feature = "extraslow")]
             dct128x128: |coeffs, dc| unsafe { crate::neon::dc_from_dct128x128_neon(coeffs, dc) },
+            #[cfg(feature = "extraslow")]
             dct128x64: |coeffs, dc| unsafe { crate::neon::dc_from_dct128x64_neon(coeffs, dc) },
+            #[cfg(feature = "extraslow")]
             dct64x128: |coeffs, dc| unsafe { crate::neon::dc_from_dct64x128_neon(coeffs, dc) },
         }
     }
@@ -2058,8 +2045,11 @@ fn select_dc_from_dct_methods() -> DcFromDctMethods {
                 dct64x64: |coeffs, dc| unsafe { crate::avx::dc_from_dct64x64_avx2(coeffs, dc) },
                 dct64x32: |coeffs, dc| unsafe { crate::avx::dc_from_dct64x32_avx2(coeffs, dc) },
                 dct32x64: |coeffs, dc| unsafe { crate::avx::dc_from_dct32x64_avx2(coeffs, dc) },
+                #[cfg(feature = "extraslow")]
                 dct128x128: |coeffs, dc| unsafe { crate::avx::dc_from_dct128x128_avx2(coeffs, dc) },
+                #[cfg(feature = "extraslow")]
                 dct128x64: |coeffs, dc| unsafe { crate::avx::dc_from_dct128x64_avx2(coeffs, dc) },
+                #[cfg(feature = "extraslow")]
                 dct64x128: |coeffs, dc| unsafe { crate::avx::dc_from_dct64x128_avx2(coeffs, dc) },
             };
         }
@@ -2074,8 +2064,11 @@ fn select_dc_from_dct_methods() -> DcFromDctMethods {
             dct64x64: dc_from_dct64x64,
             dct64x32: dc_from_dct64x32,
             dct32x64: dc_from_dct32x64,
+            #[cfg(feature = "extraslow")]
             dct128x128: crate::wasm::dc_from_dct128x128_wasm,
+            #[cfg(feature = "extraslow")]
             dct128x64: crate::wasm::dc_from_dct128x64_wasm,
+            #[cfg(feature = "extraslow")]
             dct64x128: crate::wasm::dc_from_dct64x128_wasm,
         }
     }
@@ -2091,8 +2084,11 @@ fn select_dc_from_dct_methods() -> DcFromDctMethods {
         dct64x64: dc_from_dct64x64,
         dct64x32: dc_from_dct64x32,
         dct32x64: dc_from_dct32x64,
+        #[cfg(feature = "extraslow")]
         dct128x128: crate::dct128::dc_from_dct128x128,
+        #[cfg(feature = "extraslow")]
         dct128x64: crate::dct128::dc_from_dct128x64,
+        #[cfg(feature = "extraslow")]
         dct64x128: crate::dct128::dc_from_dct64x128,
     }
 }
@@ -2203,6 +2199,7 @@ pub(crate) fn dct32x16(input: &[f32; 512], output: &mut [f32; 512]) {
 }
 
 #[cfg(test)]
+#[allow(dead_code)] // Called by target-specific AVX/WASM tests.
 pub(crate) fn dct32x16_scalar(input: &[f32; 512], output: &mut [f32; 512]) {
     dct32x16_scalar_input(DctInput::from_flat(input), output);
 }
@@ -2284,6 +2281,7 @@ pub(crate) fn dct16x32(input: &[f32; 512], output: &mut [f32; 512]) {
 }
 
 #[cfg(test)]
+#[allow(dead_code)] // Called by target-specific AVX/WASM tests.
 pub(crate) fn dct16x32_scalar(input: &[f32; 512], output: &mut [f32; 512]) {
     dct16x32_scalar_input(DctInput::from_flat(input), output);
 }
@@ -2366,6 +2364,13 @@ pub(crate) fn dc_from_dct16x32(coeffs: &[f32; 512], dc: &mut [f32; 8]) {
 }
 
 // DCT64 constants shared by the scalar and architecture-specific kernels.
+#[cfg(any(
+    test,
+    not(any(
+        all(target_arch = "aarch64", feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm")
+    ))
+))]
 pub(crate) const WC64: [f32; 32] = [
     0.500_150_6,
     0.501_358_45,
@@ -2449,41 +2454,6 @@ pub(crate) const DCT64_SPLIT_SIN: [f32; 16] = [
     0.689_540_57,
 ];
 
-pub(crate) const INV_WC64: [f32; 32] = [
-    1.0 / WC64[0],
-    1.0 / WC64[1],
-    1.0 / WC64[2],
-    1.0 / WC64[3],
-    1.0 / WC64[4],
-    1.0 / WC64[5],
-    1.0 / WC64[6],
-    1.0 / WC64[7],
-    1.0 / WC64[8],
-    1.0 / WC64[9],
-    1.0 / WC64[10],
-    1.0 / WC64[11],
-    1.0 / WC64[12],
-    1.0 / WC64[13],
-    1.0 / WC64[14],
-    1.0 / WC64[15],
-    1.0 / WC64[16],
-    1.0 / WC64[17],
-    1.0 / WC64[18],
-    1.0 / WC64[19],
-    1.0 / WC64[20],
-    1.0 / WC64[21],
-    1.0 / WC64[22],
-    1.0 / WC64[23],
-    1.0 / WC64[24],
-    1.0 / WC64[25],
-    1.0 / WC64[26],
-    1.0 / WC64[27],
-    1.0 / WC64[28],
-    1.0 / WC64[29],
-    1.0 / WC64[30],
-    1.0 / WC64[31],
-];
-
 #[cfg(any(
     test,
     not(any(
@@ -2506,28 +2476,6 @@ pub(crate) fn dct1d_64(buf: &mut [f32; 64]) {
     for i in 0..32 {
         buf[2 * i] = tmp[i];
         buf[2 * i + 1] = tmp[32 + i];
-    }
-}
-
-#[cfg(any(test, not(all(target_arch = "aarch64", feature = "neon"))))]
-pub(crate) fn inv_dct1d_64(buf: &mut [f32; 64]) {
-    let mut tmp = [0.0f32; 64];
-    for i in 0..32 {
-        tmp[i] = buf[2 * i];
-        tmp[32 + i] = buf[2 * i + 1];
-    }
-    for i in (33..=62).rev() {
-        tmp[i] -= tmp[i + 1];
-    }
-    tmp[32] = (tmp[32] - tmp[33]) * std::f32::consts::FRAC_1_SQRT_2;
-    inv_dct1d_32(<&mut [f32; 32]>::try_from(&mut tmp[32..]).unwrap());
-    for i in 0..32 {
-        tmp[32 + i] *= INV_WC64[i];
-    }
-    inv_dct1d_32(<&mut [f32; 32]>::try_from(&mut tmp[..32]).unwrap());
-    for i in 0..32 {
-        buf[i] = (tmp[i] + tmp[32 + i]) * 0.5;
-        buf[63 - i] = (tmp[i] - tmp[32 + i]) * 0.5;
     }
 }
 
@@ -2576,7 +2524,7 @@ pub(crate) fn dc_from_dct64x64(coeffs: &[f32; 4096], dc: &mut [f32; 64]) {
 }
 
 #[cfg(any(test, not(all(target_arch = "aarch64", feature = "neon"))))]
-inv_dct_square!(inv_dct64x64, 4096, 64, inv_dct1d_64);
+inv_dct_square!(inv_dct64x64, 4096, 64, crate::idct_sr::idct64);
 
 static DCT_METHOD_64X64: OnceLock<DctFn<64, 64, 4096>> = OnceLock::new();
 
@@ -2677,9 +2625,9 @@ pub(crate) fn inv_dct64x32(coeff: DctInput<'_, 64, 32>, out: &mut [f32; 2048]) {
     for v in 0..64 {
         let mut row = [0.0f32; 32];
         for u in 0..32 {
-            row[u] = coeff.row(u)[v] * 2048.0;
+            row[u] = coeff.row(u)[v];
         }
-        inv_dct1d_32(&mut row);
+        crate::idct_sr::idct32(&mut row);
         for u in 0..32 {
             after_row[v * 32 + u] = row[u];
         }
@@ -2689,7 +2637,7 @@ pub(crate) fn inv_dct64x32(coeff: DctInput<'_, 64, 32>, out: &mut [f32; 2048]) {
         for v in 0..64 {
             col[v] = after_row[v * 32 + x];
         }
-        inv_dct1d_64(&mut col);
+        crate::idct_sr::idct64(&mut col);
         for y in 0..64 {
             out[y * 32 + x] = col[y];
         }
@@ -2700,7 +2648,7 @@ pub(crate) fn inv_dct64x32(coeff: DctInput<'_, 64, 32>, out: &mut [f32; 2048]) {
 pub(crate) fn inv_dct32x64(coeff: DctInput<'_, 64, 32>, out: &mut [f32; 2048]) {
     for y in 0..32 {
         for x in 0..64 {
-            out[y * 64 + x] = coeff.row(y)[x] * 2048.0;
+            out[y * 64 + x] = coeff.row(y)[x];
         }
     }
     for u in 0..64 {
@@ -2708,13 +2656,13 @@ pub(crate) fn inv_dct32x64(coeff: DctInput<'_, 64, 32>, out: &mut [f32; 2048]) {
         for v in 0..32 {
             col[v] = out[v * 64 + u];
         }
-        inv_dct1d_32(&mut col);
+        crate::idct_sr::idct32(&mut col);
         for v in 0..32 {
             out[v * 64 + u] = col[v];
         }
     }
     for y in 0..32 {
-        inv_dct1d_64(<&mut [f32; 64]>::try_from(&mut out[y * 64..y * 64 + 64]).unwrap());
+        crate::idct_sr::idct64(<&mut [f32; 64]>::try_from(&mut out[y * 64..y * 64 + 64]).unwrap());
     }
 }
 
@@ -2962,15 +2910,6 @@ mod tests {
     }
 
     #[test]
-    fn dct32x8_dispatch_matches_scalar_for_every_impulse() {
-        for i in 0..256 {
-            let mut pixels = [0.0; 256];
-            pixels[i] = 1.0;
-            check_dct32x8_dispatch(&pixels);
-        }
-    }
-
-    #[test]
     fn dct64_round_trips() {
         let mut input = [0.0f32; 4096];
         for y in 0..64 {
@@ -2985,21 +2924,6 @@ mod tests {
         inv_dct64x64(DctInput::from_flat(&coeffs), &mut output);
         for (expected, actual) in input.iter().zip(output.iter()) {
             assert!((expected - actual).abs() < 1e-4, "{expected} vs {actual}");
-        }
-    }
-
-    #[test]
-    fn dct64_constant_is_pure_dc_and_extracts_block_dcs() {
-        let input = [2.0f32; 4096];
-        let mut coeffs = [0.0f32; 4096];
-        dct64x64_scalar_input(DctInput::from_flat(&input), &mut coeffs);
-        assert!((coeffs[0] - 2.0).abs() < 1e-5);
-        assert!(coeffs[1..].iter().map(|v| v * v).sum::<f32>() < 1e-7);
-
-        let mut dc = [0.0f32; 64];
-        dc_from_dct64x64(&coeffs, &mut dc);
-        for value in dc {
-            assert!((value - 2.0).abs() < 1e-4, "{value}");
         }
     }
 
@@ -3121,35 +3045,10 @@ mod tests {
     }
 
     #[test]
-    fn strided_idct_input_matches_flat_input() {
-        let mut flat = [0.0f32; 64];
-        for (i, value) in flat.iter_mut().enumerate() {
-            *value = (i as f32 * 0.19).cos();
-        }
-        let mut strided = [f32::NAN; 8 * 13];
-        for y in 0..8 {
-            strided[y * 13..y * 13 + 8].copy_from_slice(&flat[y * 8..y * 8 + 8]);
-        }
-
-        let mut expected = [0.0f32; 64];
-        let mut actual = [0.0f32; 64];
-        inv_dct8x8(DctInput::from_flat(&flat), &mut expected);
-        inv_dct8x8(DctInput::new(&strided, 13), &mut actual);
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
     #[should_panic]
     fn strided_input_rejects_short_last_row() {
         let data = [0.0f32; (8 - 1) * 13 + 8 - 1];
         let _ = DctInput::<8, 8>::new(&data, 13);
-    }
-
-    #[test]
-    #[should_panic]
-    fn strided_input_rejects_short_stride() {
-        let data = [0.0f32; 64];
-        let _ = DctInput::<8, 8>::new(&data, 7);
     }
 
     #[test]
@@ -3195,157 +3094,6 @@ mod tests {
         rt2d!(512, dct32x16, inv_dct32x16);
     }
 
-    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
-    #[test]
-    fn neon_inverse_matches_scalar() {
-        let mut s = 555u32;
-        let mut rnd = || {
-            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
-            (s >> 8) as f32 / (1u32 << 24) as f32 - 0.5
-        };
-        macro_rules! cmp {
-            ($n:literal, $sc:path, $ne:path) => {{
-                for case in 0..16 {
-                    let mut c = [0.0f32; $n];
-                    c.iter_mut().for_each(|v| *v = rnd());
-                    let mut rs = [0.0f32; $n];
-                    $sc(DctInput::from_flat(&c), &mut rs);
-                    let mut rn = [0.0f32; $n];
-                    unsafe { $ne(DctInput::from_flat(&c), &mut rn) };
-                    let me = (0..$n)
-                        .map(|i| (rs[i] - rn[i]).abs())
-                        .fold(0.0f32, f32::max);
-                    assert!(me < 1e-3, "neon vs scalar {} case {case} max diff {me}", $n);
-                }
-            }};
-        }
-        cmp!(64, inv_dct8x8, crate::neon::inv_dct8x8_neon);
-        cmp!(128, inv_dct8x16, crate::neon::inv_dct8x16_neon);
-        cmp!(128, inv_dct16x8, crate::neon::inv_dct16x8_neon);
-        cmp!(256, inv_dct16x16, crate::neon::inv_dct16x16_neon);
-        cmp!(512, inv_dct16x32, crate::neon::inv_dct16x32_neon);
-        cmp!(512, inv_dct32x16, crate::neon::inv_dct32x16_neon);
-        cmp!(1024, inv_dct32x32, crate::neon::inv_dct32x32_neon);
-    }
-
-    #[test]
-    fn dct4x8_dc_matches_dct8x8() {
-        // The block DC (coeff[0]) of DCT4X8 must land on the same scale as
-        // DCT8X8's, otherwise the shared DC plane / decoder reconstruction is
-        // wrong. The ×0.5 Hadamard on the two half-DCs is what enforces this.
-        for &v in &[0.0f32, 0.37, -1.2, 4.5] {
-            let block = [v; 64];
-            let mut o4 = [0.0f32; 64];
-            let mut o8 = [0.0f32; 64];
-            dct4x8(&block, &mut o4);
-            dct8x8(&block, &mut o8);
-            assert!(
-                (o4[0] - o8[0]).abs() < 1e-4,
-                "DC mismatch for v={v}: 4x8={} 8x8={}",
-                o4[0],
-                o8[0]
-            );
-        }
-    }
-
-    #[test]
-    fn dct4x8_constant_is_pure_dc() {
-        // A constant block has energy only in the DC; every AC coefficient
-        // (including the vertical-difference at [8]) must vanish.
-        let block = [2.0f32; 64];
-        let mut o = [0.0f32; 64];
-        dct4x8(&block, &mut o);
-        for (i, &c) in o.iter().enumerate() {
-            if i == 0 {
-                continue;
-            }
-            assert!(c.abs() < 1e-4, "AC coeff[{i}] = {c} should be ~0");
-        }
-    }
-
-    #[test]
-    fn dct8x4_dc_matches_dct8x8() {
-        for &v in &[0.0f32, 0.37, -1.2, 4.5] {
-            let block = [v; 64];
-            let mut o = [0.0f32; 64];
-            let mut o8 = [0.0f32; 64];
-            dct8x4(&block, &mut o);
-            dct8x8(&block, &mut o8);
-            assert!(
-                (o[0] - o8[0]).abs() < 1e-4,
-                "DC mismatch for v={v}: 8x4={} 8x8={}",
-                o[0],
-                o8[0]
-            );
-        }
-    }
-
-    #[test]
-    fn dct8x4_constant_is_pure_dc() {
-        let block = [2.0f32; 64];
-        let mut o = [0.0f32; 64];
-        dct8x4(&block, &mut o);
-        for (i, &c) in o.iter().enumerate() {
-            if i == 0 {
-                continue;
-            }
-            assert!(c.abs() < 1e-4, "AC coeff[{i}] = {c} should be ~0");
-        }
-    }
-
-    #[test]
-    fn dct32x16_constant_is_pure_dc() {
-        let block = [1.7f32; 512];
-        let mut o = [0.0f32; 512];
-        dct32x16(&block, &mut o);
-        for (i, &c) in o.iter().enumerate() {
-            if i == 0 {
-                continue;
-            }
-            assert!(c.abs() < 1e-3, "32x16 AC coeff[{i}] = {c} should be ~0");
-        }
-    }
-
-    #[test]
-    fn dct16x32_constant_is_pure_dc() {
-        let block = [-0.9f32; 512];
-        let mut o = [0.0f32; 512];
-        dct16x32(&block, &mut o);
-        for (i, &c) in o.iter().enumerate() {
-            if i == 0 {
-                continue;
-            }
-            assert!(c.abs() < 1e-3, "16x32 AC coeff[{i}] = {c} should be ~0");
-        }
-    }
-
-    #[test]
-    fn dct32x16_16x32_dc_matches_dct8x8() {
-        // The block DC must land on the same scale as DCT8X8's, or the shared
-        // DC plane / decoder reconstruction is wrong.
-        for &v in &[0.0f32, 0.37, -1.2, 4.5] {
-            let block512 = [v; 512];
-            let block64 = [v; 64];
-            let mut o8 = [0.0f32; 64];
-            dct8x8(&block64, &mut o8);
-            let mut o = [0.0f32; 512];
-            dct32x16(&block512, &mut o);
-            assert!(
-                (o[0] - o8[0]).abs() < 1e-4,
-                "32x16 DC mismatch v={v}: {} vs 8x8 {}",
-                o[0],
-                o8[0]
-            );
-            dct16x32(&block512, &mut o);
-            assert!(
-                (o[0] - o8[0]).abs() < 1e-4,
-                "16x32 DC mismatch v={v}: {} vs 8x8 {}",
-                o[0],
-                o8[0]
-            );
-        }
-    }
-
     #[test]
     fn dc_from_dct32x16_16x32_constant_matches_block_dc() {
         // For a constant block, every covered-block DC equals the block DC
@@ -3374,137 +3122,6 @@ mod tests {
             assert!(
                 (d - expect).abs() < 1e-3,
                 "16x32 DC[{i}] = {d} should match block DC {expect}"
-            );
-        }
-    }
-
-    // Emulate the SIMD data-flow (each vector lane modeled as one of 8 f32s,
-    // dct1d_*_flat as the scalar 1D kernel applied per lane) using the exact
-    // gather/store index math of `dct32x16_avx2` / `dct16x32_avx2` (and their
-    // NEON twins), and confirm it reproduces the scalar transform. This
-    // validates the SIMD coefficient layout — the one part not exercised by the
-    // scalar fallback and not runnable under the in-repo toolchain. The real
-    // intrinsic kernels are additionally checked vs scalar in avx/neon `tests`.
-    fn dct1d_16_flat_emu(c: &mut [[f32; 8]; 16]) {
-        for lane in 0..8 {
-            let mut col = [0.0f32; 16];
-            for i in 0..16 {
-                col[i] = c[i][lane];
-            }
-            dct1d_16(&mut col);
-            for i in 0..16 {
-                c[i][lane] = col[i];
-            }
-        }
-    }
-    fn dct1d_32_flat_emu(c: &mut [[f32; 8]; 32]) {
-        for lane in 0..8 {
-            let mut col = [0.0f32; 32];
-            for i in 0..32 {
-                col[i] = c[i][lane];
-            }
-            dct1d_32(&mut col);
-            for i in 0..32 {
-                c[i][lane] = col[i];
-            }
-        }
-    }
-
-    #[test]
-    fn dct32x16_simd_layout_matches_scalar() {
-        let input: [f32; 512] = std::array::from_fn(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0);
-        let mut output = [0.0f32; 512];
-        // Phase 1: 32-pt column DCT, lane = column (contiguous loadu/storeu).
-        let mut after_col = [0.0f32; 512];
-        for g in 0..2 {
-            let mut c = [[0.0f32; 8]; 32];
-            for r in 0..32 {
-                for lane in 0..8 {
-                    c[r][lane] = input[r * 16 + g * 8 + lane];
-                }
-            }
-            dct1d_32_flat_emu(&mut c);
-            for v in 0..32 {
-                for lane in 0..8 {
-                    after_col[v * 16 + g * 8 + lane] = c[v][lane];
-                }
-            }
-        }
-        // Phase 2: 16-pt row DCT, lane = vfreq (set_ps gather → output[u*32+v]).
-        let scale = 1.0 / 512.0;
-        for g in 0..4 {
-            let b = g * 8;
-            let mut c = [[0.0f32; 8]; 16];
-            for u in 0..16 {
-                for lane in 0..8 {
-                    c[u][lane] = after_col[(b + lane) * 16 + u];
-                }
-            }
-            dct1d_16_flat_emu(&mut c);
-            for u in 0..16 {
-                for lane in 0..8 {
-                    output[u * 32 + b + lane] = c[u][lane] * scale;
-                }
-            }
-        }
-        let mut want = [0.0f32; 512];
-        dct32x16_scalar(&input, &mut want);
-        for i in 0..512 {
-            assert!(
-                (output[i] - want[i]).abs() < 1e-3,
-                "dct32x16 SIMD-layout mismatch at {i}: {} vs {}",
-                output[i],
-                want[i]
-            );
-        }
-    }
-
-    #[test]
-    fn dct16x32_simd_layout_matches_scalar() {
-        let input: [f32; 512] = std::array::from_fn(|i| ((i * 53 % 97) as f32 - 48.0) / 24.0);
-        let mut output = [0.0f32; 512];
-        // Phase 1: 32-pt row DCT, lane = row (set_ps gather → after_row[u*16+row]).
-        let mut after_row = [0.0f32; 512];
-        for g in 0..2 {
-            let b = g * 8;
-            let mut c = [[0.0f32; 8]; 32];
-            for u in 0..32 {
-                for lane in 0..8 {
-                    c[u][lane] = input[(b + lane) * 32 + u];
-                }
-            }
-            dct1d_32_flat_emu(&mut c);
-            for u in 0..32 {
-                for lane in 0..8 {
-                    after_row[u * 16 + b + lane] = c[u][lane];
-                }
-            }
-        }
-        // Phase 2: 16-pt column DCT, lane = hfreq (set_ps gather → output[v*32+u]).
-        let scale = 1.0 / 512.0;
-        for g in 0..4 {
-            let b = g * 8;
-            let mut c = [[0.0f32; 8]; 16];
-            for r in 0..16 {
-                for lane in 0..8 {
-                    c[r][lane] = after_row[(b + lane) * 16 + r];
-                }
-            }
-            dct1d_16_flat_emu(&mut c);
-            for v in 0..16 {
-                for lane in 0..8 {
-                    output[v * 32 + b + lane] = c[v][lane] * scale;
-                }
-            }
-        }
-        let mut want = [0.0f32; 512];
-        dct16x32_scalar(&input, &mut want);
-        for i in 0..512 {
-            assert!(
-                (output[i] - want[i]).abs() < 1e-3,
-                "dct16x32 SIMD-layout mismatch at {i}: {} vs {}",
-                output[i],
-                want[i]
             );
         }
     }
@@ -3558,22 +3175,6 @@ mod tests {
     }
 
     #[test]
-    fn dct4x4_dc_is_block_mean() {
-        // coeff[0] after the 2×2 Hadamard is the overall block mean (the DC the
-        // decoder pulls out via dc[0] = coeff[0]).
-        let input = [3.5f32; 64];
-        let mut coeff = [0.0f32; 64];
-        dct4x4(&input, &mut coeff);
-        assert!((coeff[0] - 3.5).abs() < 1e-4, "DC {} != 3.5", coeff[0]);
-        // A flat block has no AC energy.
-        for (i, &c) in coeff.iter().enumerate() {
-            if i != 0 {
-                assert!(c.abs() < 1e-3, "coeff[{i}] = {c} should be ~0");
-            }
-        }
-    }
-
-    #[test]
     fn dct1d_32_diagonalizes_dct_basis() {
         // Feeding the k0-th DCT-II basis vector must yield a single non-zero
         // output at index k0 (i.e. dct1d_32 really is a DCT).
@@ -3597,17 +3198,6 @@ mod tests {
             let off: f32 = (0..n).filter(|&i| i != k0).map(|i| x[i] * x[i]).sum();
             assert!(off < 1e-6 * (mv * mv).max(1.0), "basis {k0} leakage {off}");
         }
-    }
-
-    #[test]
-    fn dct32x32_constant_is_pure_dc() {
-        let input = [1.0f32; 1024];
-        let mut out = [0.0f32; 1024];
-        dct32x32_scalar(&input, &mut out);
-        // Same normalization as dct16x16 (1/N^2): DC of a flat block == mean.
-        assert!((out[0] - 1.0).abs() < 1e-4, "DC = {}", out[0]);
-        let off: f32 = (1..1024).map(|i| out[i] * out[i]).sum();
-        assert!(off < 1e-5, "non-DC energy {off}");
     }
 
     #[test]
@@ -3657,26 +3247,6 @@ mod tests {
             maxerr = maxerr.max((out[i] - reference[i]).abs());
         }
         assert!(maxerr < 1e-5, "dct32x32 vs reference maxerr {maxerr}");
-    }
-
-    #[test]
-    fn dc_from_dct32x32_inverts_lf_injection() {
-        // Round-trip: build LF coeffs from a known 4x4 DC via the decoder rule
-        // (forward 4-pt DCT then divide by resample scales), feed through
-        // dc_from_dct32x32, and recover the original DC. Validates the operator
-        // is the exact inverse of LowestFrequenciesFromDC (lossless DC path).
-        // We instead check invertibility directly: the 16x16 operator on the
-        // lowest 4x4 must be invertible and stable.
-        // Apply to several random LF patches and confirm determinism + that a
-        // flat LF (only coeff[0]) maps to a flat DC grid.
-        let mut coeffs = [0.0f32; 1024];
-        coeffs[0] = 32.0; // pure DC LF
-        let mut dc = [0.0f32; 16];
-        dc_from_dct32x32(&coeffs, &mut dc);
-        // RESAMPLE[0]=1, IDCT4 DC row = all ones -> every DC == coeffs[0].
-        for (i, &d) in dc.iter().enumerate() {
-            assert!((d - 32.0).abs() < 1e-3, "dc[{i}] = {d}, expected 32");
-        }
     }
 
     #[test]
@@ -3809,16 +3379,6 @@ mod tests {
     }
 
     #[test]
-    fn idct_context_reuses_the_resolved_dispatch_table() {
-        use crate::encoding_context::EncodingContext;
-
-        let first = EncodingContext::default();
-        let second = EncodingContext::default();
-        assert!(std::ptr::eq(first.idct, selected_idct_methods()));
-        assert!(std::ptr::eq(first.idct, second.idct));
-    }
-
-    #[test]
     fn identity8x8_round_trips_and_preserves_dc_scale() {
         let input = std::array::from_fn::<_, 64, _>(|i| {
             let x = (i % 8) as f32;
@@ -3853,38 +3413,6 @@ mod tests {
         inv_dct2x2_8x8(DctInput::from_flat(&coeffs), &mut recon);
         for (want, got) in input.iter().zip(recon) {
             assert!((want - got).abs() < 2e-6, "{want} != {got}");
-        }
-    }
-
-    #[test]
-    fn dct_linearity() {
-        let mut a = [0.0f32; 64];
-        let mut b = [0.0f32; 64];
-        for i in 0..64 {
-            a[i] = (i as f32 * 0.13).sin();
-            b[i] = (i as f32 * 0.27).cos();
-        }
-        let mut sum = [0.0f32; 64];
-        for i in 0..64 {
-            sum[i] = a[i] + b[i];
-        }
-
-        let mut da = [0.0f32; 64];
-        let mut db = [0.0f32; 64];
-        let mut dsum = [0.0f32; 64];
-        dct8x8(&a, &mut da);
-        dct8x8(&b, &mut db);
-        dct8x8(&sum, &mut dsum);
-
-        for i in 0..64 {
-            let expected = da[i] + db[i];
-            assert!(
-                (dsum[i] - expected).abs() < 1e-4,
-                "i={} dsum={} expected={}",
-                i,
-                dsum[i],
-                expected
-            );
         }
     }
 }

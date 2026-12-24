@@ -30,13 +30,20 @@ mod ac_strategy;
 mod adaptive_quant;
 mod afv;
 mod cfl;
+#[cfg(feature = "extraslow")]
+mod coef_polish;
 mod color;
 mod dc_ops;
 mod dct;
+mod divide;
 mod entropy;
+#[cfg(target_arch = "x86_64")]
+mod gray_scan;
 mod haar;
 mod inflated_cost;
+mod ink_layer;
 mod lossless_grad;
+mod lossless_search;
 #[cfg(target_arch = "x86_64")]
 mod lz_match;
 mod modular;
@@ -47,22 +54,27 @@ mod quantize_xyb;
 mod splines;
 mod xyb;
 
-pub(crate) use ac_strategy::{
-    gradient_region_stats_sse41, gradient_region_stats_with_chroma_sse41, sse_and_rate_sse,
-    sse_and_rate_sse_impl,
-};
+pub(crate) use ac_strategy::{sse_and_rate_sse, sse_and_rate_sse_impl};
 pub(crate) use adaptive_quant::fill_quant_field;
 pub(crate) use afv::{afv0_sse41, afv1_sse41, afv2_sse41, afv3_sse41};
-pub(crate) use cfl::{cfl_rd_cost_sse41, cfl_rdo_refill_sse41};
+pub(crate) use cfl::{cfl_rd_cost_sse41, cfl_rd_costs_sse41, cfl_rdo_refill_sse41};
 pub(crate) use color::color_matrix_shaper_sse41;
-pub(crate) use dc_ops::{adjust_b_dc_sse41, compensate_b_dc_sse41, reconstruct_dc_sse41};
+pub(crate) use dc_ops::{
+    adjust_b_dc_sse41, compensate_b_dc_sse41, dc_distortion_row_sse41, dc_error_row_sse41,
+    reconstruct_dc_sse41,
+};
+
+pub(crate) use divide::rounded_quotients_sse41;
 pub(crate) use entropy::counts_bit_cost_sse41;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use gray_scan::{gray_rgb8_sse2, gray_rgb16_sse2, gray_rgba8_sse2, gray_rgba16_sse2};
 pub(crate) use haar::haar_rows_sse41;
 pub(crate) use inflated_cost::{
-    combine_error_sse41, error_gradient_energy_sse41, error_gradient_peak_energy_sse41,
-    rgb_hue_chroma_edge_loss_sse41,
+    combine_error_sse41, recon_quantize_error_sse41, rgb_hue_chroma_edge_loss_sse41,
 };
+pub(crate) use ink_layer::{luma_row_sse41, ridge_row_sse41};
 pub(crate) use lossless_grad::grad_pack_interior;
+pub(crate) use lossless_search::{palette_row_sse41, rct_row_sse41};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use lz_match::{match_len_compact_sse2, match_len_sse2};
 pub(crate) use modular::{
@@ -79,7 +91,12 @@ pub(crate) use quant::{
 pub(crate) use quantize_xyb::{
     quantize_xyb_channels_sse41, quantize_xyb_tile_colors_sse41, round_lattice_pow2_sse2,
 };
+#[cfg(not(target_feature = "fma"))]
+pub(crate) use xyb::xyb_lattice_sse41;
 pub(crate) use xyb::{to_linear_rows_sse41, to_xyb_sse41_band};
 
 #[cfg(feature = "splines")]
-pub(crate) use splines::{continuous_idct_sse2, continuous_idct_sse41};
+pub(crate) use splines::{continuous_idct_sse2, continuous_idct_sse41, spline_render_tile_sse2};
+
+#[cfg(feature = "extraslow")]
+pub(crate) use coef_polish::polish_count_nonzero_sse41;

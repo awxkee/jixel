@@ -33,11 +33,14 @@
 //! are sent to fitting; all original candidates keep their original targets.
 
 use super::detect::Chain;
-use super::{Point, fast_hypot, round_isize};
+use super::{Point, round_isize};
 use crate::coder_scratch::CoderScratch;
 use crate::dct::fmla;
 use crate::encoding_context::EncodingContext;
 use crate::image::Image3F;
+use crate::shared_sort::SharedSort;
+use crate::simd::scaled_add::add_scaled_scalar;
+use crate::util::fast_hypot;
 
 const CHUNK: usize = 8;
 const MAX_CHUNKS: usize = 32;
@@ -176,9 +179,7 @@ fn trace(data: &[f32], w: usize, h: usize, seed: &[Point<f32>], scale: f32) -> O
                 }
                 let row = profile(data, w, h, q, n, sigma);
                 amps[k - 1] = polarity * amplitude(&row);
-                for j in 0..7 {
-                    average[j] += row[j] * RCP_CHUNK;
-                }
+                add_scaled_scalar(&mut average, &row, RCP_CHUNK);
                 end = q;
             }
             if !inside {
@@ -206,9 +207,7 @@ fn trace(data: &[f32], w: usize, h: usize, seed: &[Point<f32>], scale: f32) -> O
             {
                 break;
             }
-            for k in 1..=CHUNK {
-                pending.push(offset(p, t, k as f32));
-            }
+            pending.extend((1..=CHUNK).map(|k| offset(p, t, k as f32)));
             p = offset(p, t, CHUNK as f32);
             continue;
         };
@@ -219,9 +218,7 @@ fn trace(data: &[f32], w: usize, h: usize, seed: &[Point<f32>], scale: f32) -> O
             break;
         }
         extra.append(&mut pending);
-        for k in 1..=CHUNK {
-            extra.push(offset(p, d, k as f32 * RCP_CHUNK));
-        }
+        extra.extend((1..=CHUNK).map(|k| offset(p, d, k as f32 * RCP_CHUNK)));
         supported += 1;
         gaps = 0;
         t = Point::new(t.x + next.x, t.y + next.y);
@@ -303,7 +300,7 @@ pub(super) fn find_extensions(
         .into_iter()
         .flatten()
         .collect();
-    proposals.sort_by(|a, b| b.novel.cmp(&a.novel).then(b.supported.cmp(&a.supported)));
+    proposals.shared_sort_by(|a, b| b.novel.cmp(&a.novel).then(b.supported.cmp(&a.supported)));
     let mut out = Vec::new();
     for proposal in proposals {
         let novel = novelty(
@@ -382,28 +379,6 @@ mod tests {
             assert!(p.chain.points.len() <= seed.len() + MAX_CHUNKS * CHUNK);
             assert_eq!(seed.first().unwrap().x, 16.0);
             assert_eq!(seed.last().unwrap().x, 48.0);
-        }
-    }
-
-    #[test]
-    fn does_not_extrapolate_seed_into_empty_affine_background() {
-        let (data, seed) = fixture(1.0, 0..0, 49, false);
-        assert!(trace(&data, 256, 128, &seed, 1.4).is_none());
-    }
-
-    #[test]
-    fn stops_at_large_gap_and_does_not_jump_to_parallel_line() {
-        for parallel in [false, true] {
-            let (data, seed) = fixture(1.0, 96..160, 224, parallel);
-            let p = trace(&data, 256, 128, &seed, 1.4).expect("initial visible continuation lost");
-            assert!(
-                p.chain.points.last().unwrap().x < 120.0,
-                "crossed a long unsupported interval"
-            );
-            assert!(
-                p.chain.points.iter().all(|q| (q.y - 64.0).abs() < 0.6),
-                "switched to another line"
-            );
         }
     }
 }

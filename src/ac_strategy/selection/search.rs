@@ -27,7 +27,7 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-//! Bounded candidate search for Medium and Slow.
+//! Bounded candidate search for the rectangle-search tiers.
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct CandidateSearch {
@@ -47,7 +47,7 @@ impl CandidateSearch {
             medium_upgrades: substitute,
             // This search improves CVVDP, with a small SSIMULACRA2 tradeoff.
             merge32_upgrades: effort.full_rerank
-                && !effort.layout_loop
+                && !effort.layout_loop()
                 && arbiter == crate::Arbiter::Cvvdp,
         }
     }

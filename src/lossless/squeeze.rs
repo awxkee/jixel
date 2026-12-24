@@ -27,71 +27,82 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-//! Progressive lossless modular Squeeze frames and transforms.
+//! Progressive lossless modular Squeeze frames, and the Squeeze transform
+//! entries and group crops the lossy modular coder shares.
 
-mod extra;
-#[cfg(test)]
-mod extra_squeeze_tests;
-mod forest;
-mod frame;
-#[cfg(test)]
-mod lm_plain_tests;
 mod plane;
-mod quantize;
 
-pub(crate) use extra::ExtraSqueeze;
-pub(crate) use frame::{
-    dc_frame_supported, encode_dc_frame, encode_frame_lossy_modular_plain,
-    encode_frame_lossy_modular_squeeze,
-};
-pub(crate) use plane::{StreamCrop, learn_global_plane_tree};
-pub(crate) use quantize::{LmPlainInput, lm_calibrated_distance, lm_plain_distance};
+pub(crate) use plane::{GlobalPlaneTree, PlaneTreeBudget, StreamCrop, learn_global_plane_tree};
 
 use super::groups::{DeepLzScratchPool, group_lz_threads, write_lz_groups};
-use super::header::{write_frame_header_modular, write_toc_entry};
+use super::header::{write_frame_header_modular_kind, write_toc_entry};
 use super::lz77::{
     LzToken, build_lz_pixel_code, lz77_compress_for_speed, lz77_compress_for_speed_with_depth,
     write_local_tree_lz77, write_lz_section,
 };
 use super::predictor::{
-    GradPackInteriorFn, SqueezePredictorCost, channel_to_context, choose_predictor_for_plane,
+    GradPackInteriorFn, SqueezePredictorCost, channel_to_context, choose_predictor_for_rows,
     fixed_predictor, tokenize_plane_rows,
 };
 use super::rct::write_rct_transform;
 use super::{GROUP_DIM, GroupLayout, LF_GROUP_DIM};
 use crate::bit_writer::BitWriter;
-use crate::coder_scratch::{CoderScratch, LZ77_MAX_CONTEXTS};
+use crate::coder_scratch::CoderScratch;
 use crate::encode_image::AlphaPlane;
 use crate::entropy::Token;
 use crate::image::Image3Si;
+use crate::patches::ModularFrameKind;
 use crate::thread_pool::ThreadPool;
 use crate::weighted_predictor::WpParams;
 
-/// Lossy-modular context budget: the pre-4096 scratch bound, kept so the
-/// lossless leaf cap can grow without perturbing this path's trees.
-const LM_MAX_CONTEXTS: usize = 1024;
-
-const _: () = assert!(LM_MAX_CONTEXTS <= LZ77_MAX_CONTEXTS);
-
 /// Transform list for RCT + a Squeeze with the given step sequence.
 /// Byte-exact to libjxl Transform/SqueezeParams field encoding.
-fn write_modular_transforms_rct_squeeze(steps: &[crate::squeeze::SqueezeStep], w: &mut BitWriter) {
+pub(crate) fn write_modular_transforms_rct_squeeze(
+    steps: &[crate::squeeze::SqueezeStep],
+    w: &mut BitWriter,
+) {
     // transforms count = 2 -> selector 2 + Bits(4)=0.
     w.write(2, 0b10);
     w.write(4, 0);
-    write_rct_transform(6, w);
+    write_rct_transform(0, 6, w);
     write_squeeze_transform_entry(steps, w);
 }
 
 /// Transform list holding a single Squeeze (XYB channels are already
 /// decorrelated, so no RCT precedes it).
-fn write_modular_transforms_squeeze_only(steps: &[crate::squeeze::SqueezeStep], w: &mut BitWriter) {
+pub(crate) fn write_modular_transforms_squeeze_only(
+    steps: &[crate::squeeze::SqueezeStep],
+    w: &mut BitWriter,
+) {
     w.write(2, 0b01); // transforms count = 1 (Val(1))
     write_squeeze_transform_entry(steps, w);
 }
 
+/// Transform list of a squeezed frame whose extra channel at `begin_c` of
+/// the squeezed channel list is then coded through a Palette transform of
+/// `nb_colors` entries: [RCT (YCoCg) when `rct`], Squeeze, Palette.
+pub(crate) fn write_modular_transforms_squeeze_palette(
+    rct: bool,
+    steps: &[crate::squeeze::SqueezeStep],
+    begin_c: u32,
+    nb_colors: u32,
+    w: &mut BitWriter,
+) {
+    // transforms count U32(Val0, Val1, BitsOffset(4,2), ...): 2 or 3.
+    w.write(2, 0b10);
+    w.write(4, u64::from(rct));
+    if rct {
+        write_rct_transform(0, 6, w);
+    }
+    write_squeeze_transform_entry(steps, w);
+    super::palette::write_palette_transform_entry(begin_c, 1, nb_colors, w);
+}
+
 /// One Squeeze transform entry with an explicit step sequence.
-fn write_squeeze_transform_entry(steps: &[crate::squeeze::SqueezeStep], w: &mut BitWriter) {
+pub(crate) fn write_squeeze_transform_entry(
+    steps: &[crate::squeeze::SqueezeStep],
+    w: &mut BitWriter,
+) {
     w.write(2, 0b10); // id = kSqueeze
     // num_squeezes: U32(Val0, BitsOffset(4,1), BitsOffset(6,9), BitsOffset(8,41)).
     let n = steps.len() as u32;
@@ -131,7 +142,7 @@ fn write_squeeze_transform_entry(steps: &[crate::squeeze::SqueezeStep], w: &mut 
 /// pyramid to the RCT'd channels, then tokenizes the resulting channels with
 /// fixed Weighted prediction in Fast mode or adaptive prediction in Slow mode.
 /// The decoder reconstructs the input exactly through inverse-Squeeze + inverse-RCT.
-pub(super) fn encode_squeeze_single_group(
+pub(crate) fn encode_squeeze_single_group(
     linear: &Image3Si,
     alpha: Option<&AlphaPlane>,
     xsize: usize,
@@ -140,6 +151,8 @@ pub(super) fn encode_squeeze_single_group(
     grad_pack_fn: GradPackInteriorFn,
     speed: crate::Speed,
     use_wp: bool,
+    frame_kind: ModularFrameKind<'_>,
+    layout: GroupLayout,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
     writer: &mut BitWriter,
@@ -207,8 +220,7 @@ pub(super) fn encode_squeeze_single_group(
             let ch = &channels[c];
             let data = &ch.data;
             let w = ch.w;
-            let get = move |gx: usize, gy: usize| data[gy * w + gx];
-            choose_predictor_for_plane(get, ch.w, ch.h, use_wp)
+            choose_predictor_for_rows(|y| &data[y * w..][..w], ch.w, ch.h, use_wp)
         })
     } else {
         vec![fixed_predictor(use_wp); nb]
@@ -233,9 +245,9 @@ pub(super) fn encode_squeeze_single_group(
         tokens.extend(channel);
     }
 
-    write_frame_header_modular(alpha.is_some(), GroupLayout::DEFAULT, writer);
+    write_frame_header_modular_kind(alpha.is_some(), frame_kind, layout, writer);
     let mut section = BitWriter::new();
-    section.write(1, 1); // dc_quant all_default = 1
+    super::header::write_dc_quant(frame_kind, &mut section);
     section.write(1, 0); // has_tree = 0 (local tree in GroupHeader)
     section.write(1, 0); // use_global_tree = 0
     section.write(1, 1); // wp_default = 1
@@ -244,7 +256,7 @@ pub(super) fn encode_squeeze_single_group(
     let distance_ctx = nb as u32;
     let lz_tokens = lz77_compress_for_speed(&tokens, distance_ctx, speed, scratch);
     let code = build_lz_pixel_code(
-        speed.effort().lz_exhaustive_entropy,
+        speed.effort().lz_exhaustive_entropy(),
         std::iter::once(lz_tokens.as_slice()),
         nb,
         min_symbol,
@@ -271,7 +283,7 @@ pub(super) fn encode_squeeze_single_group(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn for_each_squeeze_group_crop(
+pub(crate) fn for_each_squeeze_group_crop(
     channels: &[crate::squeeze::Channel],
     split: usize,
     gdim: usize,
@@ -328,6 +340,8 @@ pub(super) fn encode_squeeze_multigroup(
     grad_pack_fn: GradPackInteriorFn,
     speed: crate::Speed,
     use_wp: bool,
+    frame_kind: ModularFrameKind<'_>,
+    layout: GroupLayout,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
     writer: &mut BitWriter,
@@ -344,11 +358,13 @@ pub(super) fn encode_squeeze_multigroup(
         channels.push(ch);
     }
     if let Some(a) = alpha {
-        let mut ch = Channel::new(xsize, ysize);
-        for (i, value) in ch.data.iter_mut().enumerate() {
-            *value = a.get_i32(i);
-        }
-        channels.push(ch);
+        channels.push(Channel {
+            data: a.to_i32_vec(xsize * ysize),
+            w: xsize,
+            h: ysize,
+            hshift: 0,
+            vshift: 0,
+        });
     }
     let steps = default_squeeze_steps(xsize, ysize, num_c);
     for s in &steps {
@@ -370,7 +386,7 @@ pub(super) fn encode_squeeze_multigroup(
         let mut costs: Vec<SqueezePredictorCost> =
             (0..nb).map(|_| SqueezePredictorCost::default()).collect();
         for (cost, ch) in costs[..split].iter_mut().zip(&channels[..split]) {
-            cost.add_crop(|x, y| ch.data[y * ch.w + x], ch.w, ch.h, use_wp);
+            cost.add_rows(|y| &ch.data[y * ch.w..][..ch.w], ch.w, ch.h, use_wp);
         }
         for gy in 0..ysize_dc_groups {
             for gx in 0..xsize_dc_groups {
@@ -384,8 +400,8 @@ pub(super) fn encode_squeeze_multigroup(
                     1000,
                     |within, c, x0, y0, w, h| {
                         let ch = &channels[c];
-                        costs[within].add_crop(
-                            |x, y| ch.data[(y0 + y) * ch.w + x0 + x],
+                        costs[within].add_rows(
+                            |y| &ch.data[(y0 + y) * ch.w + x0..][..w],
                             w,
                             h,
                             use_wp,
@@ -406,8 +422,8 @@ pub(super) fn encode_squeeze_multigroup(
                     2,
                     |within, c, x0, y0, w, h| {
                         let ch = &channels[c];
-                        costs[within].add_crop(
-                            |x, y| ch.data[(y0 + y) * ch.w + x0 + x],
+                        costs[within].add_rows(
+                            |y| &ch.data[(y0 + y) * ch.w + x0..][..w],
                             w,
                             h,
                             use_wp,
@@ -534,7 +550,7 @@ pub(super) fn encode_squeeze_multigroup(
     };
 
     let code = build_lz_pixel_code(
-        speed.effort().lz_exhaustive_entropy,
+        speed.effort().lz_exhaustive_entropy(),
         std::iter::once(global_lz.as_slice())
             .chain(dc_group_lz.iter().map(Vec::as_slice))
             .chain(ac_group_lz.iter().map(Vec::as_slice)),
@@ -545,13 +561,13 @@ pub(super) fn encode_squeeze_multigroup(
         &mut scratch.huffman_pool,
     );
 
-    write_frame_header_modular(alpha.is_some(), GroupLayout::DEFAULT, writer);
+    write_frame_header_modular_kind(alpha.is_some(), frame_kind, layout, writer);
 
     let num_sections = 1 + num_dc_groups + 1 + num_ac_groups;
     let mut sections: Vec<BitWriter> = (0..num_sections).map(|_| BitWriter::new()).collect();
 
     // ----- Section 0: LfGlobal = global tree + global modular image -----
-    sections[0].write(1, 1); // dc_quant all_default = 1
+    super::header::write_dc_quant(frame_kind, &mut sections[0]);
     sections[0].write(1, 1); // has_tree = 1
     write_local_tree_lz77(
         &predictors,

@@ -27,7 +27,7 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use anyhow::{Context, Result, bail};
-use jixel::{CodingTransform, Speed};
+use jixel::{CodingTransform, Grain, Speed};
 use plotters::coord::combinators::{LogCoord, WithKeyPoints};
 use plotters::coord::ranged1d::{AsRangedCoord, ValueFormatter};
 use plotters::prelude::*;
@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread::available_parallelism;
 
-const FONT: &[u8] = include_bytes!("../../assets/DejaVuSans.ttf");
+static FONT: &[u8] = include_bytes!("../../assets/DejaVuSans.ttf");
 
 // --- butteraugli: libjxl's `butteraugli_main` (on PATH), run with --pnorm 3. ---
 const BUTTERAUGLI_BIN: &str = "butteraugli_main";
@@ -336,6 +336,8 @@ struct AvifTools {
     mt_cli: String,
     avm_dec: String,
     av2_speed: String, // maroontree -s (slow|medium|fast)
+    // maroontree HEVC (hpvca)
+    hevc_speed: String, // maroontree -s (slow|fast)
     // avm avifenc AV2 (libavif built against libaom2/avm)
     avm_enc: String,
     avm_enc_speed: String, // avifenc -s (default "9")
@@ -420,6 +422,79 @@ fn bench_maroontree_vvc(
     })
 }
 
+/// maroontree HEVC (hpvca): encode with `maroontree-cli -e hevc -q <quality>`
+/// (quality mapped from `d`) to .heic, decode back to PNG with the same CLI.
+#[allow(clippy::too_many_arguments)]
+fn bench_maroontree_hevc(
+    img: &Path,
+    d: f32,
+    sc: &Scorer,
+    w: usize,
+    h: usize,
+    tmp: &Path,
+    stem: &str,
+    npx: f64,
+    t: &AvifTools,
+    nthreads: usize,
+) -> Result<Point> {
+    let q = distance_to_quality(d);
+    let out = tmp.join(format!("{stem}_hevc_q{q}.heic"));
+    let dec_png = tmp.join(format!("{stem}_hevc_q{q}_dec.png"));
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&dec_png);
+
+    let output = Command::new(&t.mt_cli)
+        .arg("-e")
+        .arg("hevc")
+        .arg("-q")
+        .arg(q.to_string())
+        .arg("-c")
+        .arg(&t.yuv)
+        .arg("-s")
+        .arg(&t.hevc_speed)
+        .arg("-t")
+        .arg(nthreads.to_string())
+        .arg(img)
+        .arg(&out)
+        .output()
+        .context("running maroontree (hevc encode)")?;
+    if !output.status.success() || !out.exists() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        bail!(
+            "maroontree hevc encode failed for {} d={d} q={q}\nstdout: {stdout}\nstderr: {stderr}",
+            img.display()
+        );
+    }
+
+    let output = Command::new(&t.mt_cli)
+        .arg(&out)
+        .arg(&dec_png)
+        .output()
+        .context("running maroontree (hevc decode)")?;
+    if !output.status.success() || !dec_png.exists() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        bail!(
+            "maroontree hevc decode failed for {}\nstdout: {stdout}\nstderr: {stderr}",
+            out.display()
+        );
+    }
+
+    let bytes = std::fs::metadata(&out)?.len();
+    let (dec_rgb, dw, dh) = load_rgb(&dec_png)?;
+    if dw != w || dh != h {
+        bail!("hevc decoded size {dw}x{dh} != {w}x{h}");
+    }
+    let scores = sc.score(&dec_rgb)?;
+    Ok(Point {
+        bpp: bytes as f64 * 8.0 / npx,
+        bytes,
+        scores,
+        note: format!("q{q}"),
+    })
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut images: Vec<PathBuf> = Vec::new();
@@ -433,6 +508,7 @@ fn main() -> Result<()> {
         mt_cli: MAROONTREE_CLI.to_string(),
         avm_dec: AVM_AVIFDEC.to_string(),
         av2_speed: "slow".to_string(),
+        hevc_speed: "slow".to_string(),
         avm_enc: AVM_AVIFENC.to_string(),
         avm_enc_speed: "6".to_string(),
         image_avif_speed: 6,
@@ -441,6 +517,7 @@ fn main() -> Result<()> {
     let mut with_aom = true;
     let mut with_av2 = true;
     let mut with_vvc = true;
+    let mut with_hevc = false;
     let mut with_avm_enc = true;
     let mut with_image_avif = true;
     let mut butteraugli_bin = BUTTERAUGLI_BIN.to_string();
@@ -453,6 +530,8 @@ fn main() -> Result<()> {
     let mut with_jpeg = false;
     let mut cjpegli = "cjpegli".to_string();
     let mut log = false;
+    let mut with_lossy_modular = false;
+    let mut with_cjxl_modular = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -502,6 +581,10 @@ fn main() -> Result<()> {
             }
             "--av2-speed" => {
                 tools.av2_speed = value!().clone();
+                i += 2;
+            }
+            "--hevc-speed" => {
+                tools.hevc_speed = value!().clone();
                 i += 2;
             }
             "--avm-enc-speed" => {
@@ -571,6 +654,14 @@ fn main() -> Result<()> {
                 with_vvc = false;
                 i += 1;
             }
+            "--hevc" => {
+                with_hevc = true;
+                i += 1;
+            }
+            "--no-hevc" => {
+                with_hevc = false;
+                i += 1;
+            }
             "--no-avm-enc" => {
                 with_avm_enc = false;
                 i += 1;
@@ -598,6 +689,14 @@ fn main() -> Result<()> {
                 cjpegli = value!().to_string();
                 i += 2;
             }
+            "--lossy-modular" => {
+                with_lossy_modular = true;
+                i += 1;
+            }
+            "--cjxl-modular" => {
+                with_cjxl_modular = true;
+                i += 1;
+            }
             other if other.starts_with("--") => bail!("unknown option {other}"),
             other => {
                 images.push(PathBuf::from(other));
@@ -612,11 +711,13 @@ fn main() -> Result<()> {
              [--avifenc PATH] [--avifdec PATH] [--aom-speed 6] [--no-aom]\n  \
              AVIF (maroontree AV2): [--maroontree PATH] [--avm-avifdec PATH] \
              [--av2-speed slow|medium|fast] [--no-av2]\n  \
+             HEIC (maroontree HEVC/hpvca, opt-in): [--hevc] [--hevc-speed slow|fast] [--maroontree PATH]\n  \
              AVIF (avm avifenc AV2): [--avm-avifenc PATH] [--avm-avifdec PATH] \
              [--avm-enc-speed 9] [--no-avm-enc]\n  \
              AVIF (image crate, ravif/rav1e): [--image-avif-speed 6] [--no-image-avif]\n  \
              shared: [--avif-yuv 444|420] [--no-avif]\n  \
              JPEG reference: [--jpeg] [--cjpegli PATH]\n  \
+             lossy modular: [--lossy-modular] (jixel forced) [--cjxl-modular] (cjxl -m)\n  \
              metrics: SSIMULACRA2 always; butteraugli (libjxl) too when available: \
              [--butteraugli] [--butteraugli-bin PATH] [--no-butteraugli]; \
              ColorVideoVDP (opt-in): [--cvvdp] [--cvvdp-bin PATH] \
@@ -653,6 +754,14 @@ fn main() -> Result<()> {
          Override with --maroontree or pass --no-vvc.",
             tools.mt_cli
         );
+    }
+    if with_hevc && !available(&tools.mt_cli) {
+        eprintln!(
+            "warning: maroontree CLI not found ({}); skipping the HEVC series. \
+             Override with --maroontree or drop --hevc.",
+            tools.mt_cli
+        );
+        with_hevc = false;
     }
     if with_image_avif && !available(&tools.aom_dec) {
         eprintln!(
@@ -750,12 +859,28 @@ fn main() -> Result<()> {
 
         // jixel series.
         let mut jixel = Series {
-            label: format!("jixel ({arbiter:?})"),
+            label: if with_lossy_modular {
+                format!("jixel VarDCT ({arbiter:?})")
+            } else {
+                format!("jixel ({arbiter:?})")
+            },
             color: RGBColor(0xE5, 0x3E, 0x3E),
             points: vec![],
         };
         for &d in &distances {
-            let p = bench_jixel(&orig_rgb, w, h, d, &sc, &tmp, stem, npx, nthreads, arbiter)?;
+            let p = bench_jixel(
+                &orig_rgb,
+                w,
+                h,
+                d,
+                &sc,
+                &tmp,
+                stem,
+                npx,
+                nthreads,
+                arbiter,
+                jixel::LossyModular::Off,
+            )?;
             println!(
                 "  jixel            d={d:<4} {:>9} B  {:.3} bpp  {}",
                 p.bytes,
@@ -763,6 +888,56 @@ fn main() -> Result<()> {
                 p.score_str()
             );
             jixel.points.push(p);
+        }
+        let mut modular_series: Vec<Series> = Vec::new();
+        if with_lossy_modular {
+            let mut s = Series {
+                label: "jixel lossy modular".to_string(),
+                color: RGBColor(0xF0, 0x9A, 0x1A),
+                points: vec![],
+            };
+            for &d in &distances {
+                let p = bench_jixel(
+                    &orig_rgb,
+                    w,
+                    h,
+                    d,
+                    &sc,
+                    &tmp,
+                    stem,
+                    npx,
+                    nthreads,
+                    arbiter,
+                    jixel::LossyModular::Force,
+                )?;
+                println!(
+                    "  jixel modular    d={d:<4} {:>9} B  {:.3} bpp  {}",
+                    p.bytes,
+                    p.bpp,
+                    p.score_str()
+                );
+                s.points.push(p);
+            }
+            modular_series.push(s);
+        }
+        if with_cjxl_modular {
+            let e = efforts.last().copied().unwrap_or(7);
+            let mut s = Series {
+                label: format!("cjxl -m -e{e}"),
+                color: RGBColor(0x2E, 0x9E, 0x5B),
+                points: vec![],
+            };
+            for &d in &distances {
+                let p = bench_cjxl_modular(img, e, d, &sc, w, h, &tmp, stem, npx)?;
+                println!(
+                    "  cjxl -m -e{e}      d={d:<4} {:>9} B  {:.3} bpp  {}",
+                    p.bytes,
+                    p.bpp,
+                    p.score_str()
+                );
+                s.points.push(p);
+            }
+            modular_series.push(s);
         }
 
         // cjxl series, one per effort.
@@ -799,6 +974,7 @@ fn main() -> Result<()> {
         }
 
         let mut all = vec![jixel];
+        all.extend(modular_series);
         all.extend(cjxl_series);
 
         // AV1 reference (system libavif + aom): encode `avifenc`, decode `avifdec`.
@@ -834,6 +1010,28 @@ fn main() -> Result<()> {
                 let p = bench_maroontree(img, d, &sc, w, h, &tmp, stem, npx, &tools, nthreads)?;
                 println!(
                     "  maroontree av1   d={d:<4}->q{q:<3} {:>9} B  {:.3} bpp  {}",
+                    p.bytes,
+                    p.bpp,
+                    p.score_str()
+                );
+                s.points.push(p);
+            }
+            all.push(s);
+        }
+
+        // maroontree HEVC (hpvca): encode + decode with maroontree-cli.
+        if with_hevc {
+            let mut s = Series {
+                label: "maroontree (HEVC)".into(),
+                color: RGBColor(0x1B, 0x9E, 0x77),
+                points: vec![],
+            };
+            for &d in &distances {
+                let q = distance_to_quality(d);
+                let p =
+                    bench_maroontree_hevc(img, d, &sc, w, h, &tmp, stem, npx, &tools, nthreads)?;
+                println!(
+                    "  maroontree hevc  d={d:<4}->q{q:<3} {:>9} B  {:.3} bpp  {}",
                     p.bytes,
                     p.bpp,
                     p.score_str()
@@ -1004,20 +1202,27 @@ fn bench_jixel(
     npx: f64,
     nthreads: usize,
     arbiter: jixel::Arbiter,
+    lossy_modular: jixel::LossyModular,
 ) -> Result<Point> {
+    // A forced lossy-modular frame drops the vector and ink layers, whose
+    // stack would otherwise win the frame and hide the arm.
+    let layers = lossy_modular == jixel::LossyModular::Off;
     let cfg = jixel::EncodeConfig::default()
         .with_distance(d)
         .with_num_threads(nthreads)
         .with_arbiter(arbiter)
         .with_speed(Speed::ExtraSlow)
-        .with_splines(true)
-        .with_dots(true)
-        .with_vector_layers(true)
-        .with_ink_layer(true)
-        .with_coding_transform(CodingTransform::Xyb);
+        .with_splines(layers)
+        .with_dots(layers)
+        .with_vector_layers(layers)
+        .with_ink_layer(layers)
+        .with_edge_splines(layers)
+        .with_lossy_modular(lossy_modular)
+        .with_coding_transform(CodingTransform::Xyb)
+        .with_grain(Grain::Off);
     let data = jixel::encode_image(rgb, w, h, &cfg)
         .map_err(|e| anyhow::anyhow!("jixel encode failed: {e:?}"))?;
-    let jxl = tmp.join(format!("{stem}_jixel_{d}.jxl"));
+    let jxl = tmp.join(format!("{stem}_jixel_{lossy_modular:?}_{d}.jxl"));
     std::fs::write(&jxl, &data)?;
     let bytes = data.len() as u64;
     let dec = decode_to_rgb(&jxl, tmp, w, h)?;
@@ -1043,7 +1248,40 @@ fn bench_cjxl(
     stem: &str,
     npx: f64,
 ) -> Result<Point> {
-    let jxl = tmp.join(format!("{stem}_cjxl_e{effort}_{d}.jxl"));
+    bench_cjxl_with(img, effort, d, false, sc, w, h, tmp, stem, npx)
+}
+
+/// [`bench_cjxl`] in cjxl's lossy modular mode (`-m 1`).
+#[allow(clippy::too_many_arguments)]
+fn bench_cjxl_modular(
+    img: &Path,
+    effort: u32,
+    d: f32,
+    sc: &Scorer,
+    w: usize,
+    h: usize,
+    tmp: &Path,
+    stem: &str,
+    npx: f64,
+) -> Result<Point> {
+    bench_cjxl_with(img, effort, d, true, sc, w, h, tmp, stem, npx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_cjxl_with(
+    img: &Path,
+    effort: u32,
+    d: f32,
+    modular: bool,
+    sc: &Scorer,
+    w: usize,
+    h: usize,
+    tmp: &Path,
+    stem: &str,
+    npx: f64,
+) -> Result<Point> {
+    let mode = if modular { "m" } else { "v" };
+    let jxl = tmp.join(format!("{stem}_cjxl_{mode}_e{effort}_{d}.jxl"));
     let ext = img.extension().and_then(|e| e.to_str()).unwrap_or("png");
     let _ = std::fs::remove_file(&jxl);
     let mut cmd = Command::new("cjxl");
@@ -1054,6 +1292,9 @@ fn bench_cjxl(
         .arg("-e")
         .arg(effort.to_string())
         .arg("--quiet");
+    if modular {
+        cmd.arg("-m").arg("1");
+    }
 
     if ext != "png" {
         cmd.arg("--lossless_jpeg=0");
@@ -1282,8 +1523,6 @@ fn bench_maroontree(
         .arg(&t.av2_speed)
         .arg("-t")
         .arg(nthreads.to_string())
-        .arg("-s")
-        .arg("slow")
         .arg(img)
         .arg(&out)
         .output()

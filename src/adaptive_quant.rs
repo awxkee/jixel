@@ -804,10 +804,8 @@ pub(crate) fn dirty_log2p1f(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        AQ_STRENGTH, AqMapScratch, Image3F, ImageB, apply_chroma_hf_protection,
-        apply_chroma_hf_protection_with_stats, aq_dampen, chroma_hf_stats_scalar, dirty_log2f,
-        dirty_log2p1f, fill_quant_field_scalar, hf_modulation_strength,
-        selected_chroma_hf_stats_fn, selected_fill_quant_field_fn,
+        AqMapScratch, Image3F, ImageB, chroma_hf_stats_scalar, dirty_log2f, dirty_log2p1f,
+        fill_quant_field_scalar, selected_chroma_hf_stats_fn, selected_fill_quant_field_fn,
     };
 
     #[test]
@@ -847,91 +845,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn selected_chroma_hf_stats_preserve_integer_field() {
-        let mut opsin = Image3F::new(19, 17);
-        for c in 0..3 {
-            for y in 0..opsin.ysize() {
-                for x in 0..opsin.xsize() {
-                    let t = (x * 17 + y * 43 + c * 71 + x * y * 5) as f32;
-                    opsin.plane_row_mut(c, y)[x] = (t * 0.031).sin() * 0.45;
-                }
-            }
-        }
-        let mut scalar = ImageB::new(3, 3);
-        for y in 0..scalar.ysize() {
-            for x in 0..scalar.xsize() {
-                scalar.row_mut(y)[x] = 72 + (x + 3 * y) as u8 * 11;
-            }
-        }
-        let mut selected = scalar.clone();
-        apply_chroma_hf_protection_with_stats(
-            &opsin,
-            &mut scalar,
-            0,
-            0,
-            1.0,
-            chroma_hf_stats_scalar,
-        );
-        apply_chroma_hf_protection_with_stats(
-            &opsin,
-            &mut selected,
-            0,
-            0,
-            1.0,
-            selected_chroma_hf_stats_fn(),
-        );
-        for y in 0..scalar.ysize() {
-            assert_eq!(selected.row(y), scalar.row(y), "field mismatch on row {y}");
-        }
-    }
-
-    #[test]
-    fn chroma_hf_protection_targets_hue_edges_and_releases_by_d2() {
-        let mut chroma_edge = Image3F::new(8, 8);
-        for y in 0..8 {
-            chroma_edge.plane_row_mut(1, y).fill(0.5);
-            for x in 0..8 {
-                chroma_edge.plane_row_mut(0, y)[x] = if x < 4 { -0.20 } else { 0.20 };
-                chroma_edge.plane_row_mut(2, y)[x] = if x < 4 { 0.30 } else { 0.70 };
-            }
-        }
-        let mut field = ImageB::new(1, 1);
-        field.row_mut(0)[0] = 100;
-        apply_chroma_hf_protection(&chroma_edge, &mut field, 0, 0, 1.0);
-        assert!(field.row(0)[0] > 100);
-
-        let mut coarse = ImageB::new(1, 1);
-        coarse.row_mut(0)[0] = 100;
-        apply_chroma_hf_protection(&chroma_edge, &mut coarse, 0, 0, 2.0);
-        assert_eq!(coarse.row(0)[0], 100);
-
-        let mut neutral_edge = Image3F::new(8, 8);
-        for y in 0..8 {
-            for x in 0..8 {
-                let luma = if x < 4 { 0.2 } else { 0.8 };
-                neutral_edge.plane_row_mut(1, y)[x] = luma;
-                neutral_edge.plane_row_mut(2, y)[x] = luma;
-            }
-        }
-        let mut neutral_field = ImageB::new(1, 1);
-        neutral_field.row_mut(0)[0] = 100;
-        apply_chroma_hf_protection(&neutral_edge, &mut neutral_field, 0, 0, 1.0);
-        assert_eq!(neutral_field.row(0)[0], 100);
-    }
-
-    #[test]
-    fn aq_dampen_holds_then_fades_to_a_flat_field() {
-        assert_eq!(aq_dampen(0.5), AQ_STRENGTH[0]);
-        assert_eq!(aq_dampen(1.0), AQ_STRENGTH[1]);
-        assert!((aq_dampen(1.4) - AQ_STRENGTH[2]).abs() < 1e-6);
-        for d in [1.75, 2.0, 5.0, 12.0] {
-            assert_eq!(aq_dampen(d), 0.0, "AQ should be off at d={d}");
-        }
-        let mid = 0.5 * (1.4 + 1.75);
-        assert!((aq_dampen(mid) - 0.5 * AQ_STRENGTH[2]).abs() < 1e-6);
     }
 
     /// The SIMD backends take a wide vector path only for groups of blocks that
@@ -1023,17 +936,199 @@ mod tests {
             "max absolute error {max_abs} at x={worst_x}"
         );
     }
+}
+
+/// Coarsest quant-field multiplier of a partially transparent block.
+const ALPHA_AQ_FLOOR: f32 = 0.1;
+
+/// The weight of a fully transparent pixel in the closed-loop judge: a
+/// little of the plain judge keeps the loop steering on soft, image-wide
+/// alpha. 18 RGBA images at `ExtraSlow`, BD SS2 vs the plain judge: no floor
+/// −2.76 (glow +2.9), 0.1 −2.97 with no loss, 0.25 −2.54.
+#[cfg(feature = "extraslow")]
+const JUDGE_ALPHA_FLOOR: f32 = 0.1;
+
+/// Per-pixel weight of `alpha` for the closed-loop judge (see
+/// [`crate::ssimulacra2::JudgeAlpha`]): opacity scaled so the most opaque
+/// pixel weighs 1, over [`JUDGE_ALPHA_FLOOR`]. Unscaled, an image that is
+/// nowhere opaque leaves the loop a deficit too small to steer by (a plane
+/// peaking at alpha 8 spent +30 % bytes for nothing).
+#[cfg(feature = "extraslow")]
+pub(crate) fn judge_alpha(
+    alpha: &crate::encode_image::AlphaPlane,
+    xsize: usize,
+    ysize: usize,
+) -> crate::ssimulacra2::JudgeAlpha {
+    use crate::encode_image::AlphaPlane;
+    let mut weights: Vec<f32> = match alpha {
+        AlphaPlane::U8(data) => data.iter().map(|&a| f32::from(a)).collect(),
+        AlphaPlane::U16 { data, .. } => data.iter().map(|&a| f32::from(a)).collect(),
+        AlphaPlane::F32(data) => data
+            .iter()
+            .map(|&bits| f32::from_bits(bits as u32).clamp(0.0, 1.0))
+            .map(|a| if a.is_nan() { 0.0 } else { a })
+            .collect(),
+    };
+    let peak = weights.iter().copied().fold(0.0f32, f32::max);
+    let scale = if peak > 0.0 { peak.recip() } else { 0.0 };
+    weights
+        .iter_mut()
+        .for_each(|w| *w = JUDGE_ALPHA_FLOOR + (1.0 - JUDGE_ALPHA_FLOOR) * *w * scale);
+    crate::ssimulacra2::JudgeAlpha::new(xsize, ysize, weights)
+}
+
+/// Quant-field multiplier of each 8x8 block from the alpha its color is
+/// composited with: the block's largest alpha, at least [`ALPHA_AQ_FLOOR`].
+/// A pixel's color error reaches the viewer scaled by its alpha, so the
+/// block's most visible pixel sets its precision; glows, shadows and fades
+/// code coarser, edges with any opaque pixel keep theirs. Fully transparent
+/// blocks keep their quant field: their color is already the invisible
+/// fill, and the frame-wide entropy prices that every block's quantization
+/// reads would shift with them (visible pixels 40 px away changed, for
+/// nothing saved).
+pub(crate) fn alpha_block_factors(
+    alpha: &crate::encode_image::AlphaPlane,
+    xsize: usize,
+    ysize: usize,
+) -> (usize, Vec<f32>) {
+    use crate::encode_image::AlphaPlane;
+
+    match alpha {
+        AlphaPlane::U8(data) => alpha_block_factors_with(
+            data,
+            xsize,
+            ysize,
+            |block| f32::from(block.iter().copied().max().unwrap()),
+            |peak| peak / 255.0,
+        ),
+        AlphaPlane::U16 { data, bits } => {
+            let max = ((1u64 << (*bits).min(16)) - 1) as f32;
+            alpha_block_factors_with(
+                data,
+                xsize,
+                ysize,
+                |block| f32::from(block.iter().copied().max().unwrap()),
+                |peak| peak / max,
+            )
+        }
+        AlphaPlane::F32(data) => alpha_block_factors_with(
+            data,
+            xsize,
+            ysize,
+            |block| {
+                // Starting at zero ignores NaNs and negative alpha. Clamp
+                // only the final maximum, as in the per-pixel version.
+                block
+                    .iter()
+                    .map(|&bits| f32::from_bits(bits as u32))
+                    .fold(0.0, f32::max)
+            },
+            |peak| peak.min(1.0),
+        ),
+    }
+}
+
+/// Reduce in sample space before normalizing: integer maxima are exact in
+/// f32, so only one division per block is needed. The row reductions can
+/// vectorize, and each eight-row band stays in cache. Write factors directly
+/// into their final allocation instead of retaining a second peak map.
+fn alpha_block_factors_with<T>(
+    data: &[T],
+    xsize: usize,
+    ysize: usize,
+    row_peak: impl Fn(&[T]) -> f32,
+    normalize: impl Fn(f32) -> f32,
+) -> (usize, Vec<f32>) {
+    let (bw, bh) = (xsize.div_ceil(8), ysize.div_ceil(8));
+    let mut factors = vec![0.0; bw * bh];
+    if factors.is_empty() {
+        return (bw, factors);
+    }
+    for (band, factor_row) in data[..xsize * ysize]
+        .chunks(xsize * 8)
+        .zip(factors.chunks_exact_mut(bw))
+    {
+        for (bx, factor) in factor_row.iter_mut().enumerate() {
+            let x = bx * 8;
+            let end = (x + 8).min(xsize);
+            let peak = band
+                .chunks_exact(xsize)
+                .map(|row| row_peak(&row[x..end]))
+                .fold(0.0, f32::max);
+            let a = normalize(peak);
+            *factor = if a == 0.0 || a >= 1.0 {
+                1.0
+            } else {
+                a.max(ALPHA_AQ_FLOOR)
+            };
+        }
+    }
+    (bw, factors)
+}
+
+/// Scale a DC group's quant field (block origin `bx0, by0`) by
+/// [`alpha_block_factors`]; a multi-block transform takes the largest factor
+/// of the blocks it covers, so its one quant value stays shared.
+pub(crate) fn apply_alpha_factors(
+    raw_quant_field: &mut ImageB,
+    ac_strategy: &crate::dc_group_data::AcStrategyImage,
+    factors: &(usize, Vec<f32>),
+    bx0: usize,
+    by0: usize,
+) {
+    let (bw, f) = factors;
+    for (bx, by, raw) in ac_strategy.iter_first_blocks() {
+        let cx = crate::dc_group_data::AcStrategyImage::covered_blocks_x_of(raw);
+        let cy = crate::dc_group_data::AcStrategyImage::covered_blocks_y_of(raw);
+        let x = bx0 + bx;
+        let y = by0 + by;
+        // Missing edge blocks have factor 1, which is also the largest
+        // possible factor. Check the whole footprint once, then reduce rows.
+        let k = if x + cx > *bw || (y + cy) * bw > f.len() {
+            1.0
+        } else if cx == 1 && cy == 1 {
+            f[y * bw + x]
+        } else {
+            let mut peak = 0.0f32;
+            for row in f[y * bw..(y + cy) * bw].chunks_exact(*bw) {
+                peak = row[x..x + cx].iter().copied().fold(peak, f32::max);
+                if peak == 1.0 {
+                    break;
+                }
+            }
+            peak
+        };
+        let q = ((f32::from(raw_quant_field.row(by)[bx]) * k).round() as i32).clamp(1, 255) as u8;
+        for iy in 0..cy {
+            raw_quant_field.row_mut(by + iy)[bx..bx + cx].fill(q);
+        }
+    }
+}
+
+#[cfg(test)]
+mod alpha_aq_tests {
+    use super::*;
+    use crate::encode_image::AlphaPlane;
 
     #[test]
-    fn hf_modulation_strength_protects_high_quality_detail() {
-        // Floor 0.1, linear ramp, capped: monotone and bounded.
-        assert_eq!(hf_modulation_strength(0.05), 0.1);
-        let mut prev = hf_modulation_strength(0.05);
-        for i in 1..60 {
-            let s = hf_modulation_strength(0.1 * i as f32);
-            assert!(s >= prev && s <= hf_modulation_strength(100.0));
-            prev = s;
+    fn alpha_factors_follow_each_blocks_largest_alpha() {
+        // 24x8: a transparent block, a block with one opaque pixel among
+        // faint ones, and a faint block.
+        let (w, h) = (24, 8);
+        let mut a = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 8..24 {
+                a[y * w + x] = 10;
+            }
         }
-        assert_eq!(hf_modulation_strength(6.0), hf_modulation_strength(100.0));
+        a[3 * w + 12] = 255;
+        let (bw, f) = alpha_block_factors(&AlphaPlane::U8(a.clone()), w, h);
+        assert_eq!(bw, 3);
+        assert_eq!(f[0], 1.0, "transparent blocks keep their field");
+        assert_eq!(f[1], 1.0, "an opaque pixel keeps the block exact");
+        assert!((f[2] - ALPHA_AQ_FLOOR).abs() < 1e-6, "{}", f[2]);
+        a[3 * w + 12] = 128;
+        let (_, f) = alpha_block_factors(&AlphaPlane::U8(a), w, h);
+        assert!((f[1] - 128.0 / 255.0).abs() < 1e-6);
     }
 }

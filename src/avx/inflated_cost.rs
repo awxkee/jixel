@@ -27,7 +27,9 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-use crate::avx::ac_strategy::{avx2_log2p1_f32, hmax_u32, hsum256};
+use crate::avx::ac_strategy::{
+    SmallLevelIndex, SmallLevelTables, avx2_log2p1_f32, hmax_u32, hsum256,
+};
 use crate::image::{Image3F, Plane};
 use crate::inflated_cost::{
     LumaPhase, RateLog2Lut, ReconCost, ReconDistInput, ReconErrorKernels, ReconKernels,
@@ -258,181 +260,6 @@ pub(crate) fn rgb_hue_chroma_edge_loss_avx2(
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn accumulate_gradient_vectors_x8(left: __m256, right: __m256, sum: __m256) -> __m256 {
-    let difference = _mm256_sub_ps(right, left);
-    _mm256_fmadd_ps(difference, difference, sum)
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn accumulate_gradient_x8(left: &[f32; 8], right: &[f32; 8], sum: __m256) -> __m256 {
-    let left = unsafe { _mm256_loadu_ps(left.as_ptr()) };
-    let right = unsafe { _mm256_loadu_ps(right.as_ptr()) };
-    accumulate_gradient_vectors_x8(left, right, sum)
-}
-
-/// # Safety
-/// The caller must ensure AVX2 and FMA are available.
-#[target_feature(enable = "avx2,fma")]
-pub(crate) fn error_gradient_energy_avx2(error: &[f32], width: usize, height: usize) -> f32 {
-    let n = width
-        .checked_mul(height)
-        .expect("gradient plane size overflow");
-    assert!(error.len() >= n);
-    if width == 0 || height == 0 {
-        return 0.0;
-    }
-    let rows = error[..n].chunks_exact(width);
-    let mut sum = _mm256_setzero_ps();
-
-    for row in rows.clone() {
-        let (row8, row_tail) = row.as_chunks::<8>();
-        if row_tail.is_empty() {
-            let (right8, _) = row[1..].as_chunks::<8>();
-            for (left, right) in row8.iter().zip(right8) {
-                sum = accumulate_gradient_x8(left, right, sum);
-            }
-            let left = unsafe { _mm256_loadu_ps(row8.last().unwrap().as_ptr()) };
-            let right = _mm256_permutevar8x32_ps(left, _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 7));
-            sum = accumulate_gradient_vectors_x8(left, right, sum);
-            continue;
-        }
-        let (left8, tail) = row[..width - 1].as_chunks::<8>();
-        let (right8, right_tail) = row[1..].as_chunks::<8>();
-        for (left, right) in left8.iter().zip(right8) {
-            sum = accumulate_gradient_x8(left, right, sum);
-        }
-        if !tail.is_empty() {
-            let mut left = [0.0; 8];
-            let mut right = [0.0; 8];
-            left[..tail.len()].copy_from_slice(tail);
-            right[..right_tail.len()].copy_from_slice(right_tail);
-            sum = accumulate_gradient_x8(&left, &right, sum);
-        }
-    }
-
-    for (top, bottom) in rows.clone().zip(rows.skip(1)) {
-        let (top8, top_tail) = top.as_chunks::<8>();
-        let (bottom8, bottom_tail) = bottom.as_chunks::<8>();
-        for (top, bottom) in top8.iter().zip(bottom8) {
-            sum = accumulate_gradient_x8(top, bottom, sum);
-        }
-        if !top_tail.is_empty() {
-            let mut top = [0.0; 8];
-            let mut bottom = [0.0; 8];
-            top[..top_tail.len()].copy_from_slice(top_tail);
-            bottom[..bottom_tail.len()].copy_from_slice(bottom_tail);
-            sum = accumulate_gradient_x8(&top, &bottom, sum);
-        }
-    }
-    hsum256(sum)
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn peak_excess_x8(
-    a: __m256,
-    b: __m256,
-    source_a: __m256,
-    source_b: __m256,
-    floor: __m256,
-) -> __m256 {
-    let sign = _mm256_set1_ps(-0.0);
-    let error_gradient = _mm256_andnot_ps(sign, _mm256_sub_ps(b, a));
-    let source_gradient = _mm256_andnot_ps(sign, _mm256_sub_ps(source_b, source_a));
-    let excess = _mm256_max_ps(
-        _mm256_setzero_ps(),
-        _mm256_sub_ps(
-            _mm256_sub_ps(
-                error_gradient,
-                _mm256_mul_ps(source_gradient, _mm256_set1_ps(0.5)),
-            ),
-            floor,
-        ),
-    );
-    _mm256_mul_ps(excess, excess)
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn pooled_max_x8(value: __m256) -> f32 {
-    // Each 128-bit half is one 4x4 pooling cell. Reduce the halves independently
-    // in registers, then add their two maxima.
-    let pair_max = _mm256_max_ps(value, _mm256_permute_ps::<0x4e>(value));
-    let cell_max = _mm256_max_ps(pair_max, _mm256_permute_ps::<0xb1>(pair_max));
-    let low = _mm256_castps256_ps128(cell_max);
-    let high = _mm256_extractf128_ps::<1>(cell_max);
-    _mm_cvtss_f32(_mm_add_ss(low, high))
-}
-
-/// # Safety
-/// The caller must ensure AVX2 and FMA are available.
-#[target_feature(enable = "avx2,fma")]
-pub(crate) fn error_gradient_peak_energy_avx2(
-    error: &[f32],
-    original: &[f32],
-    width: usize,
-    height: usize,
-    floor: f32,
-) -> f32 {
-    let n = width
-        .checked_mul(height)
-        .expect("gradient plane size overflow");
-    assert!(error.len() >= n && original.len() >= n);
-    assert!(floor.is_finite() && floor >= 0.0);
-    if width == 0 || height == 0 {
-        return 0.0;
-    }
-    if !width.is_multiple_of(8) {
-        return crate::inflated_cost::error_gradient_peak_energy_scalar(
-            error, original, width, height, floor,
-        );
-    }
-
-    let floor = _mm256_set1_ps(floor);
-    let zero = _mm256_setzero_ps();
-    let mut total = 0.0f32;
-    for cell_y in (0..height).step_by(4) {
-        for cell_x in (0..width).step_by(8) {
-            let mut max_x = zero;
-            let mut max_y = zero;
-            for y in cell_y..(cell_y + 4).min(height) {
-                let p = y * width + cell_x;
-                let current = unsafe { _mm256_loadu_ps(error.as_ptr().add(p)) };
-                let source = unsafe { _mm256_loadu_ps(original.as_ptr().add(p)) };
-                let (right, source_right) = if cell_x + 8 < width {
-                    (
-                        unsafe { _mm256_loadu_ps(error.as_ptr().add(p + 1)) },
-                        unsafe { _mm256_loadu_ps(original.as_ptr().add(p + 1)) },
-                    )
-                } else {
-                    let shift = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 7);
-                    (
-                        _mm256_permutevar8x32_ps(current, shift),
-                        _mm256_permutevar8x32_ps(source, shift),
-                    )
-                };
-                max_x = _mm256_max_ps(
-                    max_x,
-                    peak_excess_x8(current, right, source, source_right, floor),
-                );
-                if y + 1 < height {
-                    let below = unsafe { _mm256_loadu_ps(error.as_ptr().add(p + width)) };
-                    let source_below = unsafe { _mm256_loadu_ps(original.as_ptr().add(p + width)) };
-                    max_y = _mm256_max_ps(
-                        max_y,
-                        peak_excess_x8(current, below, source, source_below, floor),
-                    );
-                }
-            }
-            total += pooled_max_x8(max_x) + pooled_max_x8(max_y);
-        }
-    }
-    total
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
 fn combine_error_x8(spatial: &[f32; 8], luma: &[f32; 8], factor: __m256, combined: &mut [f32; 8]) {
     let spatial = unsafe { _mm256_loadu_ps(spatial.as_ptr()) };
     let luma = unsafe { _mm256_loadu_ps(luma.as_ptr()) };
@@ -571,11 +398,32 @@ fn avx_dequantized_level_f32(q: __m256, bias: crate::group::DequantBias) -> __m2
     _mm256_and_ps(dq, nz)
 }
 
+/// `f32::round` (ties away from zero) on every lane, signed zeros included.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) fn round_ties_away(x: __m256) -> __m256 {
+    let sign = _mm256_and_ps(x, _mm256_set1_ps(-0.0));
+    let truncated = _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(x);
+    let fraction = _mm256_andnot_ps(_mm256_set1_ps(-0.0), _mm256_sub_ps(x, truncated));
+    let adjust = _mm256_cmp_ps::<_CMP_GE_OQ>(fraction, _mm256_set1_ps(0.5));
+    let signed_one = _mm256_or_ps(_mm256_set1_ps(1.0), sign);
+    _mm256_or_ps(
+        _mm256_add_ps(truncated, _mm256_and_ps(signed_one, adjust)),
+        sign,
+    )
+}
+
+/// The biased, rate-free coefficient error of `recon_quantize_scalar`, bit
+/// for bit (the coefficient model's luma error before rebasing CfL).
+pub(crate) const RECON_QUANTIZE_ERROR_AVX2: crate::inflated_cost::ReconQuantizeFn =
+    recon_quantize_avx2::<true, false>;
+
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma")]
 fn recon_quantize_avx2<const BIASED: bool, const COMPUTE_RATE: bool>(
     coeff: &[f32],
     inv: &[f32],
+    matrix: &[f32],
     quant_scale: f32,
     bias: crate::group::DequantBias,
     thresholds: &[f32; 4],
@@ -592,30 +440,32 @@ fn recon_quantize_avx2<const BIASED: bool, const COMPUTE_RATE: bool>(
         .checked_mul(height)
         .expect("coefficient size overflow");
     assert!(width.is_multiple_of(8));
-    assert!(coeff.len() >= n && inv.len() >= n && coeff_error.len() >= n);
+    assert!(coeff.len() >= n && inv.len() >= n && matrix.len() >= n && coeff_error.len() >= n);
     assert!(!COMPUTE_RATE || scan_pos.len() >= n);
     let scale = _mm256_set1_ps(quant_scale);
+    let inv_scale = _mm256_set1_ps(1.0 / quant_scale);
     let sign = _mm256_set1_ps(-0.0);
     let lane_ids = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     let all = _mm256_set1_epi32(-1);
-    const ROUND: i32 = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
     let mut nonzero_acc = _mm256_setzero_si256();
     let mut magnitude_bits = _mm256_setzero_ps();
     let mut scan_acc = _mm256_setzero_si256();
 
-    for (y, ((coeff_row, inv_row), error_row)) in coeff
+    for (y, (((coeff_row, inv_row), matrix_row), error_row)) in coeff
         .chunks_exact(width)
         .zip(inv.chunks_exact(width))
+        .zip(matrix.chunks_exact(width))
         .zip(coeff_error.chunks_exact_mut(width))
         .take(height)
         .enumerate()
     {
         let yfix = if y >= height / 2 { 2 } else { 0 };
-        for (chunk_x, ((coeff8, inv8), error8)) in coeff_row
+        for (chunk_x, (((coeff8, inv8), matrix8), error8)) in coeff_row
             .as_chunks::<8>()
             .0
             .iter()
             .zip(inv_row.as_chunks::<8>().0.iter())
+            .zip(matrix_row.as_chunks::<8>().0.iter())
             .zip(error_row.as_chunks_mut::<8>().0.iter_mut())
             .enumerate()
         {
@@ -639,14 +489,7 @@ fn recon_quantize_avx2<const BIASED: bool, const COMPUTE_RATE: bool>(
             let scaled = _mm256_mul_ps(denominator, coeff_v);
             let absolute = _mm256_andnot_ps(sign, scaled);
             let keep = _mm256_cmp_ps::<_CMP_GE_OQ>(absolute, threshold);
-            let quantized = _mm256_and_ps(_mm256_round_ps::<ROUND>(scaled), keep);
-            let dequantized = if BIASED {
-                avx_dequantized_level_f32(quantized, bias)
-            } else {
-                quantized
-            };
-            let error = _mm256_div_ps(_mm256_sub_ps(scaled, dequantized), denominator);
-
+            let quantized = _mm256_and_ps(round_ties_away(scaled), keep);
             let active_i = if y < cy && x < cx {
                 let lane_x = _mm256_add_epi32(_mm256_set1_epi32(x as i32), lane_ids);
                 _mm256_cmpgt_epi32(lane_x, _mm256_set1_epi32(cx as i32 - 1))
@@ -654,26 +497,71 @@ fn recon_quantize_avx2<const BIASED: bool, const COMPUTE_RATE: bool>(
                 all
             };
             let active = _mm256_castsi256_ps(active_i);
-            unsafe {
-                _mm256_storeu_ps(error8.as_mut_ptr(), _mm256_and_ps(error, active));
-            }
-            if COMPUTE_RATE {
-                let active_quantized = _mm256_and_ps(quantized, active);
-                let absolute_q = _mm256_andnot_ps(sign, active_quantized);
-                let nonzero_mask = _mm256_cmp_ps::<_CMP_GT_OQ>(absolute_q, _mm256_setzero_ps());
+            let matrix_v = unsafe { _mm256_loadu_ps(matrix8.as_ptr()) };
+            let difference = if COMPUTE_RATE {
+                let absolute_q = _mm256_andnot_ps(sign, quantized);
+                let nonzero_mask = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(absolute_q, _mm256_setzero_ps()),
+                    active,
+                );
+                // Most vectors are all zeros: skip the dequantization and
+                // the rate for those (masked LLF lanes contribute nothing
+                // either way). A nonzero vector gathers the biased level and
+                // its magnitude rate from the 16-entry tables by the integer
+                // level, with the division and the polynomial only for a
+                // level of 16 or more.
                 if _mm256_movemask_ps(nonzero_mask) != 0 {
+                    let tables = SmallLevelTables::new(&bias);
+                    let index = SmallLevelIndex::new(absolute_q);
+                    let mut dequantized = if BIASED {
+                        // The table carries the sign of a -0 level, which
+                        // `scaled - dq` would fold -0 - -0 to +0; the
+                        // reference dequantizes zero levels to +0.
+                        _mm256_and_ps(tables.dequantized(index, quantized), nonzero_mask)
+                    } else {
+                        quantized
+                    };
+                    let mut magnitude = tables.log2p1(index);
+                    if _mm256_movemask_ps(_mm256_castsi256_ps(index.big)) != 0 {
+                        let big = _mm256_castsi256_ps(index.big);
+                        if BIASED {
+                            dequantized = _mm256_blendv_ps(
+                                dequantized,
+                                avx_dequantized_level_f32(quantized, bias),
+                                big,
+                            );
+                        }
+                        magnitude = _mm256_blendv_ps(magnitude, avx2_log2p1_f32(absolute_q), big);
+                    }
                     nonzero_acc = _mm256_sub_epi32(nonzero_acc, _mm256_castps_si256(nonzero_mask));
-                    magnitude_bits = _mm256_add_ps(
-                        magnitude_bits,
-                        _mm256_and_ps(avx2_log2p1_f32(absolute_q), nonzero_mask),
-                    );
+                    magnitude_bits =
+                        _mm256_add_ps(magnitude_bits, _mm256_and_ps(magnitude, nonzero_mask));
                     let sv =
                         unsafe { _mm256_loadu_si256(scan_pos.as_ptr().add(y * width + x).cast()) };
                     scan_acc = _mm256_max_epu32(
                         scan_acc,
                         _mm256_and_si256(sv, _mm256_castps_si256(nonzero_mask)),
                     );
+                    _mm256_sub_ps(scaled, dequantized)
+                } else if BIASED {
+                    // The biased level of every lane is +0 here.
+                    scaled
+                } else {
+                    // A level may be -0 here, which scaled - q folds to +0.
+                    _mm256_sub_ps(scaled, quantized)
                 }
+            } else {
+                let dequantized = if BIASED {
+                    avx_dequantized_level_f32(quantized, bias)
+                } else {
+                    quantized
+                };
+                _mm256_sub_ps(scaled, dequantized)
+            };
+            // Back to the coefficient domain by the forward matrix (no division).
+            let error = _mm256_mul_ps(difference, _mm256_mul_ps(matrix_v, inv_scale));
+            unsafe {
+                _mm256_storeu_ps(error8.as_mut_ptr(), _mm256_and_ps(error, active));
             }
         }
     }
@@ -695,131 +583,6 @@ fn recon_quantize_avx2<const BIASED: bool, const COMPUTE_RATE: bool>(
     let nonzero = _mm_hadd_epi32(nonzero, nonzero);
     let nonzero = _mm_hadd_epi32(nonzero, nonzero);
     let nonzero = _mm_cvtsi128_si32(nonzero) as usize;
-
-    let header_input = _mm256_setr_ps(nonzero as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    let header = _mm_cvtss_f32(_mm256_castps256_ps128(avx2_log2p1_f32(header_input)));
-    nonzero as f32 * 1.6
-        + hsum256(magnitude_bits)
-        + 0.4 * header
-        + crate::inflated_cost::R_ZERO
-            * crate::inflated_cost::visited_zeros(nonzero, max_scan, cx, cy)
-}
-
-// Original per-vector rate reduction, retained as an exact test oracle.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx2,fma")]
-fn recon_quantize_avx2_reference<const BIASED: bool, const COMPUTE_RATE: bool>(
-    coeff: &[f32],
-    inv: &[f32],
-    quant_scale: f32,
-    bias: crate::group::DequantBias,
-    thresholds: &[f32; 4],
-    width: usize,
-    height: usize,
-    half: usize,
-    cx: usize,
-    cy: usize,
-    coeff_error: &mut [f32],
-    _rate_log2_lut: &RateLog2Lut,
-    scan_pos: &[u32],
-) -> f32 {
-    let n = width
-        .checked_mul(height)
-        .expect("coefficient size overflow");
-    assert!(width.is_multiple_of(8));
-    assert!(coeff.len() >= n && inv.len() >= n && coeff_error.len() >= n);
-    assert!(!COMPUTE_RATE || scan_pos.len() >= n);
-    let scale = _mm256_set1_ps(quant_scale);
-    let sign = _mm256_set1_ps(-0.0);
-    let lane_ids = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-    let all = _mm256_set1_epi32(-1);
-    const ROUND: i32 = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
-    let mut nonzero = 0usize;
-    let mut magnitude_bits = _mm256_setzero_ps();
-    let mut scan_acc = _mm256_setzero_si256();
-
-    for (y, ((coeff_row, inv_row), error_row)) in coeff
-        .chunks_exact(width)
-        .zip(inv.chunks_exact(width))
-        .zip(coeff_error.chunks_exact_mut(width))
-        .take(height)
-        .enumerate()
-    {
-        let yfix = if y >= height / 2 { 2 } else { 0 };
-        for (chunk_x, ((coeff8, inv8), error8)) in coeff_row
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .zip(inv_row.as_chunks::<8>().0.iter())
-            .zip(error_row.as_chunks_mut::<8>().0.iter_mut())
-            .enumerate()
-        {
-            let x = chunk_x * 8;
-            let threshold = if x + 8 <= half {
-                _mm256_set1_ps(thresholds[yfix])
-            } else if x >= half {
-                _mm256_set1_ps(thresholds[yfix + 1])
-            } else {
-                let lane_x = _mm256_add_epi32(_mm256_set1_epi32(x as i32), lane_ids);
-                let high = _mm256_cmpgt_epi32(lane_x, _mm256_set1_epi32(half as i32 - 1));
-                _mm256_blendv_ps(
-                    _mm256_set1_ps(thresholds[yfix]),
-                    _mm256_set1_ps(thresholds[yfix + 1]),
-                    _mm256_castsi256_ps(high),
-                )
-            };
-            let coeff_v = unsafe { _mm256_loadu_ps(coeff8.as_ptr()) };
-            let inv_v = unsafe { _mm256_loadu_ps(inv8.as_ptr()) };
-            let denominator = _mm256_mul_ps(inv_v, scale);
-            let scaled = _mm256_mul_ps(denominator, coeff_v);
-            let absolute = _mm256_andnot_ps(sign, scaled);
-            let keep = _mm256_cmp_ps::<_CMP_GE_OQ>(absolute, threshold);
-            let quantized = _mm256_and_ps(_mm256_round_ps::<ROUND>(scaled), keep);
-            let dequantized = if BIASED {
-                avx_dequantized_level_f32(quantized, bias)
-            } else {
-                quantized
-            };
-            let error = _mm256_div_ps(_mm256_sub_ps(scaled, dequantized), denominator);
-
-            let active_i = if y < cy && x < cx {
-                let lane_x = _mm256_add_epi32(_mm256_set1_epi32(x as i32), lane_ids);
-                _mm256_cmpgt_epi32(lane_x, _mm256_set1_epi32(cx as i32 - 1))
-            } else {
-                all
-            };
-            let active = _mm256_castsi256_ps(active_i);
-            unsafe {
-                _mm256_storeu_ps(error8.as_mut_ptr(), _mm256_and_ps(error, active));
-            }
-            if COMPUTE_RATE {
-                let active_quantized = _mm256_and_ps(quantized, active);
-                let absolute_q = _mm256_andnot_ps(sign, active_quantized);
-                let nonzero_mask = _mm256_cmp_ps::<_CMP_GT_OQ>(absolute_q, _mm256_setzero_ps());
-                nonzero += _mm256_movemask_ps(nonzero_mask).count_ones() as usize;
-                magnitude_bits = _mm256_add_ps(
-                    magnitude_bits,
-                    _mm256_and_ps(avx2_log2p1_f32(absolute_q), nonzero_mask),
-                );
-                let sv = unsafe { _mm256_loadu_si256(scan_pos.as_ptr().add(y * width + x).cast()) };
-                scan_acc = _mm256_max_epu32(
-                    scan_acc,
-                    _mm256_and_si256(sv, _mm256_castps_si256(nonzero_mask)),
-                );
-            }
-        }
-    }
-
-    if !COMPUTE_RATE {
-        return 0.0;
-    }
-
-    let v_max = _mm_max_epu32(
-        _mm256_castsi256_si128(scan_acc),
-        _mm256_extracti128_si256::<1>(scan_acc),
-    );
-    let max_scan = hmax_u32(v_max);
 
     let header_input = _mm256_setr_ps(nonzero as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     let header = _mm_cvtss_f32(_mm256_castps256_ps128(avx2_log2p1_f32(header_input)));
@@ -948,8 +711,8 @@ pub(crate) fn ssim_deficit_avx2(orig: &[f32], recon: &[f32], width: usize, heigh
 #[cfg(test)]
 mod tests {
     use super::{
-        combine_error_avx2, error_gradient_energy_avx2, error_gradient_peak_energy_avx2,
-        recon_dist_and_rate_avx2_impl, rgb_hue_chroma_edge_loss_avx2, ssim_deficit_avx2,
+        combine_error_avx2, recon_dist_and_rate_avx2_impl, rgb_hue_chroma_edge_loss_avx2,
+        ssim_deficit_avx2,
     };
     use crate::dc_group_data::{
         STRATEGY_DCT, STRATEGY_DCT8X16, STRATEGY_DCT16X8, STRATEGY_DCT16X16, STRATEGY_DCT16X32,
@@ -963,98 +726,6 @@ mod tests {
 
     fn available() -> bool {
         std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
-    }
-
-    #[test]
-    fn sparse_reconstruction_rate_preserves_dense_kernel_bits() {
-        if !available() {
-            return;
-        }
-        let special = [
-            0.0,
-            -0.0,
-            0.5,
-            -0.5,
-            1.0,
-            -1.0,
-            1.5,
-            -1.5,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NAN,
-        ];
-        let mut rng = 73u32;
-        for (width, height, cx, cy) in [
-            (8, 8, 1, 1),
-            (16, 8, 2, 1),
-            (8, 16, 1, 2),
-            (16, 16, 2, 2),
-            (32, 16, 4, 2),
-            (32, 32, 4, 4),
-        ] {
-            let n = width * height;
-            let scan: Vec<u32> = (0..n).map(|i| ((i * 17) % n) as u32).collect();
-            for case in 0..64 {
-                let coeff: Vec<f32> = (0..n)
-                    .map(|_| {
-                        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-                        match case % 4 {
-                            0 => 0.0,
-                            1 => ((rng >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.2,
-                            2 => ((rng >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 200.0,
-                            _ => special[rng as usize % special.len()],
-                        }
-                    })
-                    .collect();
-                let inv: Vec<f32> = (0..n).map(|i| 0.01 + (i % 7) as f32 * 0.15).collect();
-                let scale = [0.01, 0.5, 1.0, 7.0, 80.0][case % 5];
-                let thresholds = [0.0, 0.42, 0.57, 0.91];
-                for (original, optimized) in [
-                    (
-                        super::recon_quantize_avx2_reference::<true, true>
-                            as crate::inflated_cost::ReconQuantizeFn,
-                        super::recon_quantize_avx2::<true, true>
-                            as crate::inflated_cost::ReconQuantizeFn,
-                    ),
-                    (
-                        super::recon_quantize_avx2_reference::<false, true>
-                            as crate::inflated_cost::ReconQuantizeFn,
-                        super::recon_quantize_avx2::<false, true>
-                            as crate::inflated_cost::ReconQuantizeFn,
-                    ),
-                ] {
-                    let mut expected_error = vec![-123.0; n];
-                    let mut actual_error = expected_error.clone();
-                    let run = |kernel: crate::inflated_cost::ReconQuantizeFn, error: &mut [f32]| unsafe {
-                        kernel(
-                            &coeff,
-                            &inv,
-                            scale,
-                            crate::group::DequantBias::DEFAULT[case % 3],
-                            &thresholds,
-                            width,
-                            height,
-                            width / 2,
-                            cx,
-                            cy,
-                            error,
-                            rate_log2_lut(),
-                            &scan,
-                        )
-                    };
-                    let expected = run(original, &mut expected_error);
-                    let actual = run(optimized, &mut actual_error);
-                    assert_eq!(
-                        actual.to_bits(),
-                        expected.to_bits(),
-                        "{width}x{height}, case {case}"
-                    );
-                    for (a, e) in actual_error.iter().zip(expected_error) {
-                        assert_eq!(a.to_bits(), e.to_bits());
-                    }
-                }
-            }
-        }
     }
 
     #[test]
@@ -1105,6 +776,9 @@ mod tests {
             }
         }
         let inv_storage = [vec![1.0f32; 4096], vec![0.9f32; 4096], vec![1.1f32; 4096]];
+        let forward_storage = inv_storage
+            .clone()
+            .map(|m| m.iter().map(|v| 1.0 / v).collect::<Vec<f32>>());
         let idct = crate::dct::IdctMethods::scalar();
         for (strategy, cx, cy) in [
             (STRATEGY_DCT, 1, 1),
@@ -1123,6 +797,11 @@ mod tests {
                 &inv_storage[1][..],
                 &inv_storage[2][..],
             ];
+            let forward = [
+                &forward_storage[0][..],
+                &forward_storage[1][..],
+                &forward_storage[2][..],
+            ];
             let input = ReconDistInput {
                 idct: &idct,
                 quantization: ReconQuantization {
@@ -1130,6 +809,7 @@ mod tests {
                     rate_log2_lut: rate_log2_lut(),
                     coeffs: [&coeffs[0], &coeffs[1], &coeffs[2]],
                     inverse_matrices: inv,
+                    matrices: forward,
                     qac: 7.0,
                     qm_mult_x: 1.2,
                     qm_mult_b: 1.6,
@@ -1152,8 +832,6 @@ mod tests {
                     channel_weights: crate::inflated_cost::CHANNEL_WEIGHT,
                     xyb_matrix: crate::xyb::XybMatrix::SPEC,
                     rgb_hue_alpha: 0.0,
-                    gradient_alpha: 0.0,
-                    gradient_peak_alpha: 3.0,
                     keep_spatial_errors: false,
                 },
             };
@@ -1165,12 +843,6 @@ mod tests {
                     recon_dist_and_rate_scalar::<false>(&mut scalar_scratch, &input)
                 };
                 let error_kernels = ReconErrorKernels {
-                    gradient_energy: |error, width, height| unsafe {
-                        error_gradient_energy_avx2(error, width, height)
-                    },
-                    gradient_peak_energy: |error, original, width, height, floor| unsafe {
-                        error_gradient_peak_energy_avx2(error, original, width, height, floor)
-                    },
                     combine: |spatial, luma, factor, combined| unsafe {
                         combine_error_avx2(spatial, luma, factor, combined)
                     },

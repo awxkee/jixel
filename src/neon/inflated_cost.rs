@@ -250,173 +250,6 @@ pub(crate) fn rgb_hue_chroma_edge_loss_neon(
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn accumulate_gradient_vectors_x4(
-    left: float32x4_t,
-    right: float32x4_t,
-    sum: float32x4_t,
-) -> float32x4_t {
-    let difference = vsubq_f32(right, left);
-    vfmaq_f32(sum, difference, difference)
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
-fn accumulate_gradient_x4(left: &[f32; 4], right: &[f32; 4], sum: float32x4_t) -> float32x4_t {
-    let left = unsafe { vld1q_f32(left.as_ptr()) };
-    let right = unsafe { vld1q_f32(right.as_ptr()) };
-    accumulate_gradient_vectors_x4(left, right, sum)
-}
-
-/// # Safety
-/// The caller must ensure NEON is available.
-#[target_feature(enable = "neon")]
-pub(crate) fn error_gradient_energy_neon(error: &[f32], width: usize, height: usize) -> f32 {
-    let n = width
-        .checked_mul(height)
-        .expect("gradient plane size overflow");
-    assert!(error.len() >= n);
-    if width == 0 || height == 0 {
-        return 0.0;
-    }
-    let rows = error[..n].chunks_exact(width);
-    let mut sum = vdupq_n_f32(0.0);
-
-    for row in rows.clone() {
-        let (row4, row_tail) = row.as_chunks::<4>();
-        if row_tail.is_empty() {
-            let (right4, _) = row[1..].as_chunks::<4>();
-            for (left, right) in row4.iter().zip(right4) {
-                sum = accumulate_gradient_x4(left, right, sum);
-            }
-            let left = unsafe { vld1q_f32(row4.last().unwrap().as_ptr()) };
-            let right = vsetq_lane_f32::<3>(vgetq_lane_f32::<3>(left), vextq_f32::<1>(left, left));
-            sum = accumulate_gradient_vectors_x4(left, right, sum);
-            continue;
-        }
-        let (left4, tail) = row[..width - 1].as_chunks::<4>();
-        let (right4, right_tail) = row[1..].as_chunks::<4>();
-        for (left, right) in left4.iter().zip(right4) {
-            sum = accumulate_gradient_x4(left, right, sum);
-        }
-        if !tail.is_empty() {
-            let mut left = [0.0; 4];
-            let mut right = [0.0; 4];
-            left[..tail.len()].copy_from_slice(tail);
-            right[..right_tail.len()].copy_from_slice(right_tail);
-            sum = accumulate_gradient_x4(&left, &right, sum);
-        }
-    }
-
-    for (top, bottom) in rows.clone().zip(rows.skip(1)) {
-        let (top4, top_tail) = top.as_chunks::<4>();
-        let (bottom4, bottom_tail) = bottom.as_chunks::<4>();
-        for (top, bottom) in top4.iter().zip(bottom4) {
-            sum = accumulate_gradient_x4(top, bottom, sum);
-        }
-        if !top_tail.is_empty() {
-            let mut top = [0.0; 4];
-            let mut bottom = [0.0; 4];
-            top[..top_tail.len()].copy_from_slice(top_tail);
-            bottom[..bottom_tail.len()].copy_from_slice(bottom_tail);
-            sum = accumulate_gradient_x4(&top, &bottom, sum);
-        }
-    }
-    vaddvq_f32(sum)
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
-fn peak_excess_x4(
-    a: float32x4_t,
-    b: float32x4_t,
-    source_a: float32x4_t,
-    source_b: float32x4_t,
-    floor: float32x4_t,
-) -> float32x4_t {
-    let error_gradient = vabsq_f32(vsubq_f32(b, a));
-    let source_gradient = vabsq_f32(vsubq_f32(source_b, source_a));
-    let excess = vmaxq_f32(
-        vdupq_n_f32(0.0),
-        vsubq_f32(
-            vsubq_f32(error_gradient, vmulq_n_f32(source_gradient, 0.5)),
-            floor,
-        ),
-    );
-    vmulq_f32(excess, excess)
-}
-
-/// # Safety
-/// The caller must ensure NEON is available.
-#[target_feature(enable = "neon")]
-pub(crate) fn error_gradient_peak_energy_neon(
-    error: &[f32],
-    original: &[f32],
-    width: usize,
-    height: usize,
-    floor: f32,
-) -> f32 {
-    let n = width
-        .checked_mul(height)
-        .expect("gradient plane size overflow");
-    assert!(error.len() >= n && original.len() >= n);
-    assert!(floor.is_finite() && floor >= 0.0);
-    if width == 0 || height == 0 {
-        return 0.0;
-    }
-    if !width.is_multiple_of(4) {
-        return crate::inflated_cost::error_gradient_peak_energy_scalar(
-            error, original, width, height, floor,
-        );
-    }
-
-    let floor = vdupq_n_f32(floor);
-    let zero = vdupq_n_f32(0.0);
-    let mut total = 0.0f32;
-    for cell_y in (0..height).step_by(4) {
-        for cell_x in (0..width).step_by(4) {
-            let mut max_x = zero;
-            let mut max_y = zero;
-            for y in cell_y..(cell_y + 4).min(height) {
-                let p = y * width + cell_x;
-                let current = unsafe { vld1q_f32(error.as_ptr().add(p)) };
-                let source = unsafe { vld1q_f32(original.as_ptr().add(p)) };
-                let (right, source_right) = if cell_x + 4 < width {
-                    (unsafe { vld1q_f32(error.as_ptr().add(p + 1)) }, unsafe {
-                        vld1q_f32(original.as_ptr().add(p + 1))
-                    })
-                } else {
-                    (
-                        vsetq_lane_f32::<3>(
-                            vgetq_lane_f32::<3>(current),
-                            vextq_f32::<1>(current, current),
-                        ),
-                        vsetq_lane_f32::<3>(
-                            vgetq_lane_f32::<3>(source),
-                            vextq_f32::<1>(source, source),
-                        ),
-                    )
-                };
-                max_x = vmaxq_f32(
-                    max_x,
-                    peak_excess_x4(current, right, source, source_right, floor),
-                );
-                if y + 1 < height {
-                    let below = unsafe { vld1q_f32(error.as_ptr().add(p + width)) };
-                    let source_below = unsafe { vld1q_f32(original.as_ptr().add(p + width)) };
-                    max_y = vmaxq_f32(
-                        max_y,
-                        peak_excess_x4(current, below, source, source_below, floor),
-                    );
-                }
-            }
-            total += vmaxvq_f32(max_x) + vmaxvq_f32(max_y);
-        }
-    }
-    total
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
 fn combine_error_x4(spatial: &[f32; 4], luma: &[f32; 4], factor: f32, combined: &mut [f32; 4]) {
     let spatial = unsafe { vld1q_f32(spatial.as_ptr()) };
     let luma = unsafe { vld1q_f32(luma.as_ptr()) };
@@ -537,11 +370,17 @@ fn recon_dist_and_rate_neon_impl<const BIASED: bool>(
     )
 }
 
+/// The biased, rate-free coefficient error of `recon_quantize_scalar`, bit
+/// for bit (the coefficient model's luma error before rebasing CfL).
+pub(crate) const RECON_QUANTIZE_ERROR_NEON: crate::inflated_cost::ReconQuantizeFn =
+    recon_quantize_neon::<true, false>;
+
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "neon")]
 fn recon_quantize_neon<const BIASED: bool, const COMPUTE_RATE: bool>(
     coeff: &[f32],
     inv: &[f32],
+    matrix: &[f32],
     quant_scale: f32,
     bias: crate::group::DequantBias,
     thresholds: &[f32; 4],
@@ -554,84 +393,183 @@ fn recon_quantize_neon<const BIASED: bool, const COMPUTE_RATE: bool>(
     _rate_log2_lut: &RateLog2Lut,
     scan_pos: &[u32],
 ) -> f32 {
+    use super::ac_strategy::{SmallLevelIndex, SmallLevelTables};
     let n = width
         .checked_mul(height)
         .expect("coefficient size overflow");
-    assert!(width.is_multiple_of(4) && half.is_multiple_of(4));
-    assert!(coeff.len() >= n && inv.len() >= n && coeff_error.len() >= n);
+    // Two vectors per step on the rate path; `half` is a vector boundary.
+    assert!(width.is_multiple_of(8) && half.is_multiple_of(4));
+    assert!(coeff.len() >= n && inv.len() >= n && matrix.len() >= n && coeff_error.len() >= n);
     assert!(!COMPUTE_RATE || scan_pos.len() >= n);
     let scale = vdupq_n_f32(quant_scale);
+    let inv_scale = vdupq_n_f32(1.0 / quant_scale);
     let zero = vdupq_n_f32(0.0);
     let all = vdupq_n_u32(u32::MAX);
     let lanes = unsafe { vld1q_u32([0, 1, 2, 3].as_ptr()) };
     let mut nonzero_acc = vdupq_n_u32(0);
     let mut magnitude_bits = vdupq_n_f32(0.0);
     let mut scan_acc = vdupq_n_u32(0);
-    for (y, ((coeff_row, inv_row), error_row)) in coeff
+    if !COMPUTE_RATE {
+        // Without the rate there is nothing to skip: the branch-free
+        // one-vector loop is the fastest shape for this path.
+        for (y, (((coeff_row, inv_row), matrix_row), error_row)) in coeff
+            .chunks_exact(width)
+            .zip(inv.chunks_exact(width))
+            .zip(matrix.chunks_exact(width))
+            .zip(coeff_error.chunks_exact_mut(width))
+            .take(height)
+            .enumerate()
+        {
+            let yfix = if y >= height / 2 { 2 } else { 0 };
+            for (chunk_x, (((coeff4, inv4), matrix4), error4)) in coeff_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(inv_row.as_chunks::<4>().0.iter())
+                .zip(matrix_row.as_chunks::<4>().0.iter())
+                .zip(error_row.as_chunks_mut::<4>().0.iter_mut())
+                .enumerate()
+            {
+                let x = chunk_x * 4;
+                let threshold = vdupq_n_f32(if x >= half {
+                    thresholds[yfix + 1]
+                } else {
+                    thresholds[yfix]
+                });
+                let coeff_v = unsafe { vld1q_f32(coeff4.as_ptr()) };
+                let inv_v = unsafe { vld1q_f32(inv4.as_ptr()) };
+                let denominator = vmulq_f32(inv_v, scale);
+                let scaled = vmulq_f32(denominator, coeff_v);
+                let keep = vcgeq_f32(vabsq_f32(scaled), threshold);
+                // Ties-away rounding, matching the real quantizer (vcvtaq/fast_round).
+                let quantized = vreinterpretq_f32_u32(vandq_u32(
+                    vreinterpretq_u32_f32(vrndaq_f32(scaled)),
+                    keep,
+                ));
+                let dequantized = if BIASED {
+                    super::ac_strategy::neon_dequantized_level_f32(quantized, bias)
+                } else {
+                    quantized
+                };
+                // Back to the coefficient domain by the forward matrix (no division).
+                let matrix_v = unsafe { vld1q_f32(matrix4.as_ptr()) };
+                let error = vmulq_f32(
+                    vsubq_f32(scaled, dequantized),
+                    vmulq_f32(matrix_v, inv_scale),
+                );
+                let active = if y < cy && x < cx {
+                    vcgeq_u32(
+                        vaddq_u32(vdupq_n_u32(x as u32), lanes),
+                        vdupq_n_u32(cx as u32),
+                    )
+                } else {
+                    all
+                };
+                unsafe { vst1q_f32(error4.as_mut_ptr(), vbslq_f32(active, error, zero)) };
+            }
+        }
+        return 0.0;
+    }
+    for (y, (((coeff_row, inv_row), matrix_row), error_row)) in coeff
         .chunks_exact(width)
         .zip(inv.chunks_exact(width))
+        .zip(matrix.chunks_exact(width))
         .zip(coeff_error.chunks_exact_mut(width))
         .take(height)
         .enumerate()
     {
         let yfix = if y >= height / 2 { 2 } else { 0 };
-        for (chunk_x, ((coeff4, inv4), error4)) in coeff_row
-            .as_chunks::<4>()
+        let llf_row = y < cy;
+        for (chunk_x, (((coeff8, inv8), matrix8), error8)) in coeff_row
+            .as_chunks::<8>()
             .0
             .iter()
-            .zip(inv_row.as_chunks::<4>().0.iter())
-            .zip(error_row.as_chunks_mut::<4>().0.iter_mut())
+            .zip(inv_row.as_chunks::<8>().0.iter())
+            .zip(matrix_row.as_chunks::<8>().0.iter())
+            .zip(error_row.as_chunks_mut::<8>().0.iter_mut())
             .enumerate()
         {
-            let x = chunk_x * 4;
-            let threshold = vdupq_n_f32(if x >= half {
-                thresholds[yfix + 1]
-            } else {
-                thresholds[yfix]
-            });
-            let coeff_v = unsafe { vld1q_f32(coeff4.as_ptr()) };
-            let inv_v = unsafe { vld1q_f32(inv4.as_ptr()) };
-            let denominator = vmulq_f32(inv_v, scale);
-            let scaled = vmulq_f32(denominator, coeff_v);
-            let keep = vcgeq_f32(vabsq_f32(scaled), threshold);
+            let x = chunk_x * 8;
+            let thr0 = vdupq_n_f32(thresholds[yfix + usize::from(x >= half)]);
+            let thr1 = vdupq_n_f32(thresholds[yfix + usize::from(x + 4 >= half)]);
+            let c0 = unsafe { vld1q_f32(coeff8.as_ptr()) };
+            let c1 = unsafe { vld1q_f32(coeff8.as_ptr().add(4)) };
+            let i0 = unsafe { vld1q_f32(inv8.as_ptr()) };
+            let i1 = unsafe { vld1q_f32(inv8.as_ptr().add(4)) };
+            let scaled0 = vmulq_f32(vmulq_f32(i0, scale), c0);
+            let scaled1 = vmulq_f32(vmulq_f32(i1, scale), c1);
+            let keep0 = vcgeq_f32(vabsq_f32(scaled0), thr0);
+            let keep1 = vcgeq_f32(vabsq_f32(scaled1), thr1);
             // Ties-away rounding, matching the real quantizer (vcvtaq/fast_round).
-            let quantized =
-                vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vrndaq_f32(scaled)), keep));
-            let dequantized = if BIASED {
-                super::ac_strategy::neon_dequantized_level_f32(quantized, bias)
-            } else {
-                quantized
-            };
-            let error = vdivq_f32(vsubq_f32(scaled, dequantized), denominator);
-            let active = if y < cy && x < cx {
-                vcgeq_u32(
-                    vaddq_u32(vdupq_n_u32(x as u32), lanes),
-                    vdupq_n_u32(cx as u32),
+            let q0 =
+                vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vrndaq_f32(scaled0)), keep0));
+            let q1 =
+                vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vrndaq_f32(scaled1)), keep1));
+            let absq0 = vabsq_f32(q0);
+            let absq1 = vabsq_f32(q1);
+            let (active0, active1) = if llf_row && x < cx {
+                let cxv = vdupq_n_u32(cx as u32);
+                let lane_x = vaddq_u32(vdupq_n_u32(x as u32), lanes);
+                (
+                    vcgeq_u32(lane_x, cxv),
+                    vcgeq_u32(vaddq_u32(lane_x, vdupq_n_u32(4)), cxv),
                 )
             } else {
-                all
+                (all, all)
             };
-            unsafe { vst1q_f32(error4.as_mut_ptr(), vbslq_f32(active, error, zero)) };
-            if COMPUTE_RATE {
-                let active_quantized = vbslq_f32(active, quantized, zero);
-                let absolute_q = vabsq_f32(active_quantized);
-                let nonzero_mask = vcgtq_f32(absolute_q, zero);
-                // Empty vectors add zero to every rate term. Keep counts
-                // lane-local and reduce once, as in the coefficient scorer.
-                if vmaxvq_u32(nonzero_mask) != 0 {
-                    nonzero_acc = vaddq_u32(nonzero_acc, vshrq_n_u32::<31>(nonzero_mask));
-                    magnitude_bits = vaddq_f32(
-                        magnitude_bits,
-                        vbslq_f32(nonzero_mask, neon_log2p1_f32(absolute_q), zero),
-                    );
-                    let sv = unsafe { vld1q_u32(scan_pos.as_ptr().add(y * width + x)) };
-                    scan_acc = vmaxq_u32(scan_acc, vandq_u32(sv, nonzero_mask));
+            let rate0 = vandq_u32(vcgtq_f32(absq0, zero), active0);
+            let rate1 = vandq_u32(vcgtq_f32(absq1, zero), active1);
+            let m0 = unsafe { vld1q_f32(matrix8.as_ptr()) };
+            let m1 = unsafe { vld1q_f32(matrix8.as_ptr().add(4)) };
+            // Most pairs are all zeros: one lane-max per pair skips the
+            // dequantization and the rate for those (masked LLF lanes
+            // contribute nothing either way). The magnitude rate of a
+            // nonzero pair comes from the 16-entry table by the integer
+            // level, with the polynomial only for a level of 16 or more.
+            let (e0, e1) = if vmaxvq_u32(vorrq_u32(rate0, rate1)) != 0 {
+                let tables = SmallLevelTables::new(&bias);
+                let lk0 = SmallLevelIndex::new(absq0);
+                let lk1 = SmallLevelIndex::new(absq1);
+                let mut lg0 = tables.log2p1(lk0);
+                let mut lg1 = tables.log2p1(lk1);
+                if vmaxvq_u32(vorrq_u32(lk0.big, lk1.big)) != 0 {
+                    lg0 = vbslq_f32(lk0.big, neon_log2p1_f32(absq0), lg0);
+                    lg1 = vbslq_f32(lk1.big, neon_log2p1_f32(absq1), lg1);
                 }
-            }
+                // Lane-local sums in the one-vector order, reduced once.
+                nonzero_acc = vaddq_u32(nonzero_acc, vshrq_n_u32::<31>(rate0));
+                nonzero_acc = vaddq_u32(nonzero_acc, vshrq_n_u32::<31>(rate1));
+                magnitude_bits = vaddq_f32(magnitude_bits, vbslq_f32(rate0, lg0, zero));
+                magnitude_bits = vaddq_f32(magnitude_bits, vbslq_f32(rate1, lg1, zero));
+                let sv = unsafe { scan_pos.as_ptr().add(y * width + x) };
+                let sv0 = unsafe { vld1q_u32(sv) };
+                let sv1 = unsafe { vld1q_u32(sv.add(4)) };
+                scan_acc = vmaxq_u32(scan_acc, vandq_u32(sv0, rate0));
+                scan_acc = vmaxq_u32(scan_acc, vandq_u32(sv1, rate1));
+                let dq0 = if BIASED {
+                    super::ac_strategy::neon_dequantized_level_f32(q0, bias)
+                } else {
+                    q0
+                };
+                let dq1 = if BIASED {
+                    super::ac_strategy::neon_dequantized_level_f32(q1, bias)
+                } else {
+                    q1
+                };
+                (vsubq_f32(scaled0, dq0), vsubq_f32(scaled1, dq1))
+            } else if BIASED {
+                // The biased level of every lane is +0 here: scaled - 0 = scaled.
+                (scaled0, scaled1)
+            } else {
+                // A level may be -0 here, which scaled - q folds to +0.
+                (vsubq_f32(scaled0, q0), vsubq_f32(scaled1, q1))
+            };
+            // Back to the coefficient domain by the forward matrix (no division).
+            let error0 = vmulq_f32(e0, vmulq_f32(m0, inv_scale));
+            let error1 = vmulq_f32(e1, vmulq_f32(m1, inv_scale));
+            unsafe { vst1q_f32(error8.as_mut_ptr(), vbslq_f32(active0, error0, zero)) };
+            unsafe { vst1q_f32(error8.as_mut_ptr().add(4), vbslq_f32(active1, error1, zero)) };
         }
-    }
-    if !COMPUTE_RATE {
-        return 0.0;
     }
     let nonzero = vaddvq_u32(nonzero_acc) as usize;
     let header = vgetq_lane_f32::<0>(neon_log2p1_f32(vsetq_lane_f32::<0>(
@@ -770,116 +708,11 @@ pub(crate) fn ssim_deficit_neon(orig: &[f32], recon: &[f32], width: usize, heigh
     deficit
 }
 
-// Original per-vector rate reduction, retained as an exact test oracle.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "neon")]
-fn recon_quantize_neon_reference<const BIASED: bool, const COMPUTE_RATE: bool>(
-    coeff: &[f32],
-    inv: &[f32],
-    quant_scale: f32,
-    bias: crate::group::DequantBias,
-    thresholds: &[f32; 4],
-    width: usize,
-    height: usize,
-    half: usize,
-    cx: usize,
-    cy: usize,
-    coeff_error: &mut [f32],
-    _rate_log2_lut: &RateLog2Lut,
-    scan_pos: &[u32],
-) -> f32 {
-    let n = width
-        .checked_mul(height)
-        .expect("coefficient size overflow");
-    assert!(width.is_multiple_of(4) && half.is_multiple_of(4));
-    assert!(coeff.len() >= n && inv.len() >= n && coeff_error.len() >= n);
-    assert!(!COMPUTE_RATE || scan_pos.len() >= n);
-    let scale = vdupq_n_f32(quant_scale);
-    let zero = vdupq_n_f32(0.0);
-    let all = vdupq_n_u32(u32::MAX);
-    let lanes = unsafe { vld1q_u32([0, 1, 2, 3].as_ptr()) };
-    let mut nonzero = 0usize;
-    let mut magnitude_bits = vdupq_n_f32(0.0);
-    let mut scan_acc = vdupq_n_u32(0);
-    for (y, ((coeff_row, inv_row), error_row)) in coeff
-        .chunks_exact(width)
-        .zip(inv.chunks_exact(width))
-        .zip(coeff_error.chunks_exact_mut(width))
-        .take(height)
-        .enumerate()
-    {
-        let yfix = if y >= height / 2 { 2 } else { 0 };
-        for (chunk_x, ((coeff4, inv4), error4)) in coeff_row
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(inv_row.as_chunks::<4>().0.iter())
-            .zip(error_row.as_chunks_mut::<4>().0.iter_mut())
-            .enumerate()
-        {
-            let x = chunk_x * 4;
-            let threshold = vdupq_n_f32(if x >= half {
-                thresholds[yfix + 1]
-            } else {
-                thresholds[yfix]
-            });
-            let coeff_v = unsafe { vld1q_f32(coeff4.as_ptr()) };
-            let inv_v = unsafe { vld1q_f32(inv4.as_ptr()) };
-            let denominator = vmulq_f32(inv_v, scale);
-            let scaled = vmulq_f32(denominator, coeff_v);
-            let keep = vcgeq_f32(vabsq_f32(scaled), threshold);
-            // Ties-away rounding, matching the real quantizer (vcvtaq/fast_round).
-            let quantized =
-                vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vrndaq_f32(scaled)), keep));
-            let dequantized = if BIASED {
-                super::ac_strategy::neon_dequantized_level_f32(quantized, bias)
-            } else {
-                quantized
-            };
-            let error = vdivq_f32(vsubq_f32(scaled, dequantized), denominator);
-            let active = if y < cy && x < cx {
-                vcgeq_u32(
-                    vaddq_u32(vdupq_n_u32(x as u32), lanes),
-                    vdupq_n_u32(cx as u32),
-                )
-            } else {
-                all
-            };
-            unsafe { vst1q_f32(error4.as_mut_ptr(), vbslq_f32(active, error, zero)) };
-            if COMPUTE_RATE {
-                let active_quantized = vbslq_f32(active, quantized, zero);
-                let absolute_q = vabsq_f32(active_quantized);
-                let nonzero_mask = vcgtq_f32(absolute_q, zero);
-                nonzero += vaddvq_u32(vshrq_n_u32::<31>(nonzero_mask)) as usize;
-                magnitude_bits = vaddq_f32(
-                    magnitude_bits,
-                    vbslq_f32(nonzero_mask, neon_log2p1_f32(absolute_q), zero),
-                );
-                let sv = unsafe { vld1q_u32(scan_pos.as_ptr().add(y * width + x)) };
-                scan_acc = vmaxq_u32(scan_acc, vandq_u32(sv, nonzero_mask));
-            }
-        }
-    }
-    if !COMPUTE_RATE {
-        return 0.0;
-    }
-    let header = vgetq_lane_f32::<0>(neon_log2p1_f32(vsetq_lane_f32::<0>(
-        nonzero as f32,
-        vdupq_n_f32(0.0),
-    )));
-    nonzero as f32 * 1.6
-        + vaddvq_f32(magnitude_bits)
-        + 0.4 * header
-        + crate::inflated_cost::R_ZERO
-            * crate::inflated_cost::visited_zeros(nonzero, vmaxvq_u32(scan_acc), cx, cy)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        combine_error_neon, error_gradient_energy_neon, error_gradient_peak_energy_neon,
-        recon_dist_and_rate_neon_impl, rgb_hue_chroma_edge_loss_neon, ssim_deficit_neon,
+        combine_error_neon, recon_dist_and_rate_neon_impl, rgb_hue_chroma_edge_loss_neon,
+        ssim_deficit_neon,
     };
     use crate::dc_group_data::{
         STRATEGY_DCT, STRATEGY_DCT8X16, STRATEGY_DCT16X8, STRATEGY_DCT16X16, STRATEGY_DCT16X32,
@@ -890,95 +723,6 @@ mod tests {
         ReconDistInput, ReconErrorKernels, ReconQuantization, ReconScoring, ReconSource,
         ReconTransform, rate_log2_lut, recon_dist_and_rate_scalar, ssim_deficit_scalar,
     };
-
-    #[test]
-    fn sparse_reconstruction_rate_preserves_dense_kernel_bits() {
-        let special = [
-            0.0,
-            -0.0,
-            0.5,
-            -0.5,
-            1.0,
-            -1.0,
-            1.5,
-            -1.5,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NAN,
-        ];
-        let mut rng = 73u32;
-        for (width, height, cx, cy) in [
-            (8, 8, 1, 1),
-            (16, 8, 2, 1),
-            (8, 16, 1, 2),
-            (16, 16, 2, 2),
-            (32, 16, 4, 2),
-            (32, 32, 4, 4),
-        ] {
-            let n = width * height;
-            let scan: Vec<u32> = (0..n).map(|i| ((i * 17) % n) as u32).collect();
-            for case in 0..64 {
-                let coeff: Vec<f32> = (0..n)
-                    .map(|_| {
-                        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-                        match case % 4 {
-                            0 => 0.0,
-                            1 => ((rng >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.2,
-                            2 => ((rng >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 200.0,
-                            _ => special[rng as usize % special.len()],
-                        }
-                    })
-                    .collect();
-                let inv: Vec<f32> = (0..n).map(|i| 0.01 + (i % 7) as f32 * 0.15).collect();
-                let scale = [0.01, 0.5, 1.0, 7.0, 80.0][case % 5];
-                let thresholds = [0.0, 0.42, 0.57, 0.91];
-                for (original, optimized) in [
-                    (
-                        super::recon_quantize_neon_reference::<true, true>
-                            as crate::inflated_cost::ReconQuantizeFn,
-                        super::recon_quantize_neon::<true, true>
-                            as crate::inflated_cost::ReconQuantizeFn,
-                    ),
-                    (
-                        super::recon_quantize_neon_reference::<false, true>
-                            as crate::inflated_cost::ReconQuantizeFn,
-                        super::recon_quantize_neon::<false, true>
-                            as crate::inflated_cost::ReconQuantizeFn,
-                    ),
-                ] {
-                    let mut expected_error = vec![-123.0; n];
-                    let mut actual_error = expected_error.clone();
-                    let run = |kernel: crate::inflated_cost::ReconQuantizeFn, error: &mut [f32]| unsafe {
-                        kernel(
-                            &coeff,
-                            &inv,
-                            scale,
-                            crate::group::DequantBias::DEFAULT[case % 3],
-                            &thresholds,
-                            width,
-                            height,
-                            width / 2,
-                            cx,
-                            cy,
-                            error,
-                            rate_log2_lut(),
-                            &scan,
-                        )
-                    };
-                    let expected = run(original, &mut expected_error);
-                    let actual = run(optimized, &mut actual_error);
-                    assert_eq!(
-                        actual.to_bits(),
-                        expected.to_bits(),
-                        "{width}x{height}, case {case}"
-                    );
-                    for (a, e) in actual_error.iter().zip(expected_error) {
-                        assert_eq!(a.to_bits(), e.to_bits());
-                    }
-                }
-            }
-        }
-    }
 
     #[test]
     fn ssim_neon_matches_scalar() {
@@ -1022,6 +766,9 @@ mod tests {
             }
         }
         let inv_storage = [vec![1.0f32; 4096], vec![0.9f32; 4096], vec![1.1f32; 4096]];
+        let forward_storage = inv_storage
+            .clone()
+            .map(|m| m.iter().map(|v| 1.0 / v).collect::<Vec<f32>>());
         let idct = crate::dct::IdctMethods::scalar();
         for (strategy, cx, cy) in [
             (STRATEGY_DCT, 1, 1),
@@ -1040,6 +787,11 @@ mod tests {
                 &inv_storage[1][..],
                 &inv_storage[2][..],
             ];
+            let forward = [
+                &forward_storage[0][..],
+                &forward_storage[1][..],
+                &forward_storage[2][..],
+            ];
             let input = ReconDistInput {
                 idct: &idct,
                 quantization: ReconQuantization {
@@ -1047,6 +799,7 @@ mod tests {
                     rate_log2_lut: rate_log2_lut(),
                     coeffs: [&coeffs[0], &coeffs[1], &coeffs[2]],
                     inverse_matrices: inv,
+                    matrices: forward,
                     qac: 7.0,
                     qm_mult_x: 1.2,
                     qm_mult_b: 1.6,
@@ -1069,8 +822,6 @@ mod tests {
                     channel_weights: crate::inflated_cost::CHANNEL_WEIGHT,
                     xyb_matrix: crate::xyb::XybMatrix::SPEC,
                     rgb_hue_alpha: 0.0,
-                    gradient_alpha: 0.0,
-                    gradient_peak_alpha: 3.0,
                     keep_spatial_errors: false,
                 },
             };
@@ -1082,12 +833,6 @@ mod tests {
                     recon_dist_and_rate_scalar::<false>(&mut scalar_scratch, &input)
                 };
                 let error_kernels = ReconErrorKernels {
-                    gradient_energy: |error, width, height| unsafe {
-                        error_gradient_energy_neon(error, width, height)
-                    },
-                    gradient_peak_energy: |error, original, width, height, floor| unsafe {
-                        error_gradient_peak_energy_neon(error, original, width, height, floor)
-                    },
                     combine: |spatial, luma, factor, combined| unsafe {
                         combine_error_neon(spatial, luma, factor, combined)
                     },

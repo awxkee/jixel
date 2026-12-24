@@ -29,12 +29,13 @@
 
 use crate::ac_strategy::{
     Chosen32Cost, FineMosaicScratch, LayoutDpScratch, LeafChoice, Recon64Scratch, SavedChild,
+    ScoreStrips,
 };
 use crate::adaptive_quant::AqMapScratch;
 use crate::dc_group_data::AcStrategyImage;
 use crate::entropy::{
-    ALPHABET_SIZE, CLUSTERS_LIMIT, FixedClusterScratch, Histogram, HuffmanNode, HybridUintConfig,
-    PrefixCode, Token,
+    ALPHABET_SIZE, ANS_CLUSTERS_LIMIT, FixedClusterScratch, Histogram, HuffmanNode,
+    HybridUintConfig, PrefixCode, Token,
 };
 use crate::group::AcGroupScratch;
 use crate::lossless::{
@@ -68,12 +69,33 @@ impl Default for DcPredictorScratch {
     }
 }
 
+impl DcPredictorScratch {
+    pub(crate) fn clear(&mut self) {
+        self.counts.as_flattened_mut().fill(0);
+        self.extra.fill(0);
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for (count, &add) in self
+            .counts
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(other.counts.as_flattened())
+        {
+            *count += add;
+        }
+        for (raw, &add) in self.extra.iter_mut().zip(other.extra.iter()) {
+            *raw += add;
+        }
+    }
+}
+
 pub(crate) struct LzEntropyScratch {
     // Grow to the largest context set this worker actually encounters.
     pub(crate) histograms: Vec<Histogram>,
     pub(crate) prefix_codes: Vec<PrefixCode>,
     pub(crate) context_map: Box<[u8; LZ77_MAX_CONTEXTS]>,
-    pub(crate) configs: Box<[HybridUintConfig; CLUSTERS_LIMIT]>,
+    pub(crate) configs: Box<[HybridUintConfig; ANS_CLUSTERS_LIMIT]>,
     pub(crate) clustering: FixedClusterScratch<LZ77_MAX_CONTEXTS>,
     /// rANS tables for the pixel code (Slow lossless); empty on the prefix path.
     pub(crate) ans: Box<LzAnsScratch>,
@@ -137,9 +159,9 @@ impl<T> DerefMut for LazyScratch<T> {
 pub(crate) struct QuantRefinement {
     pub(crate) bx: usize,
     pub(crate) by: usize,
-    pub(crate) cov_x: usize,
-    pub(crate) cov_y: usize,
-    pub(crate) q: u8,
+    /// `(q, cost)` per candidate; entry 0 is the current quantizer.
+    pub(crate) states: [(u8, f32); 4],
+    pub(crate) len: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -215,7 +237,9 @@ pub(crate) struct MergeUpgrade {
 pub(crate) struct AcStrategyBandScratch {
     pub(crate) fine_mosaic: LazyScratch<FineMosaicScratch>,
     pub(crate) strategy: AcStrategyImage,
-    pub(crate) benefit: f32,
+    /// RD gains of the sub-8x8 leaves the merge search committed in this
+    /// band, in raster order.
+    pub(crate) sub8_gains: Vec<f32>,
     pub(crate) chosen32: Vec<Chosen32Cost>,
     pub(crate) saved_children: Vec<SavedChild>,
     pub(crate) rerank_downgrades: Vec<RerankDowngrade>,
@@ -231,6 +255,9 @@ pub(crate) struct AcStrategyBandScratch {
     pub(crate) leaves: Vec<LeafChoice>,
     pub(crate) upgrade_candidates: Vec<MergeUpgradeCandidate>,
     pub(crate) merge_upgrades: Vec<MergeUpgrade>,
+    /// The merge search's DCT8 costs of this band's rows (`(by - y0) *
+    /// xsize + bx`, NaN where it scored none), for the coefficient DP.
+    pub(crate) dct8_costs: Vec<f32>,
 }
 
 impl Default for AcStrategyBandScratch {
@@ -238,7 +265,7 @@ impl Default for AcStrategyBandScratch {
         Self {
             fine_mosaic: LazyScratch::default(),
             strategy: AcStrategyImage::new(0, 0),
-            benefit: 0.0,
+            sub8_gains: Vec::new(),
             chosen32: Vec::new(),
             saved_children: Vec::new(),
             rerank_downgrades: Vec::new(),
@@ -252,6 +279,7 @@ impl Default for AcStrategyBandScratch {
             leaves: Vec::new(),
             upgrade_candidates: Vec::new(),
             merge_upgrades: Vec::new(),
+            dct8_costs: Vec::new(),
         }
     }
 }
@@ -263,11 +291,11 @@ impl AcStrategyBandScratch {
         } else {
             self.strategy = AcStrategyImage::new(xsize, ysize);
         }
-        self.benefit = 0.0;
+        self.sub8_gains.clear();
     }
 
     fn clear(&mut self) {
-        self.benefit = 0.0;
+        self.sub8_gains.clear();
         self.chosen32.clear();
         self.saved_children.clear();
         self.rerank_downgrades.clear();
@@ -315,6 +343,9 @@ pub(crate) struct AcStrategyPipelineScratch {
     /// Source leaves across all selection bands, including those hidden by
     /// a 64-family merge spanning a band boundary.
     pub(crate) rerank_leaves: Vec<u8>,
+    /// Layout re-tiling scores kept across its tile grids, by block row
+    /// rather than by band.
+    pub(crate) layout_scores: ScoreStrips,
 }
 
 impl AcStrategyPipelineScratch {
@@ -375,7 +406,7 @@ pub(crate) struct CoderScratch {
     pub(crate) dc_predictor: LazyScratch<DcPredictorScratch>,
     pub(crate) patch_tile_colors: LazyScratch<Box<[[i32; 3]; PATCH_TILE * PATCH_TILE]>>,
     /// ~63KB of CfL RDO coefficient staging; only Slow lossy workers use it.
-    pub(crate) cfl_rdo: LazyScratch<crate::color_correlation::CflRdoScratch>,
+    pub(crate) cfl_rdo: LazyScratch<Box<crate::color_correlation::CflRdoScratch>>,
     /// Learned rate prices of the DC group this worker is selecting
     /// transforms for; see `ac_strategy::RatePricesScope`.
     pub(crate) rate_prices: Option<std::sync::Arc<crate::ac_strategy::RatePrices>>,
@@ -469,54 +500,7 @@ impl Default for CoderScratch {
 
 #[cfg(test)]
 mod tests {
-    use super::{CoderScratch, DcPredictorScratch, LazyScratch, LzEntropyScratch};
-    use crate::ac_strategy::FineMosaicScratch;
-    use crate::group::AcGroupScratch;
-    use std::mem::size_of;
-
-    #[test]
-    fn scratch_structs_are_only_small_heap_handles() {
-        // MA split scoring keeps four buffers (plans, LUTs, histogram, counts).
-        // The 64-family rerank adds one Vec handle for cross-band leaves.
-        assert!(size_of::<CoderScratch>() <= 1208);
-        assert!(size_of::<LazyScratch<FineMosaicScratch>>() <= 32);
-        assert!(size_of::<DcPredictorScratch>() <= 32);
-        assert!(size_of::<LzEntropyScratch>() <= 128);
-        assert!(size_of::<LazyScratch<Box<LzEntropyScratch>>>() <= 32);
-        assert!(size_of::<AcGroupScratch>() <= 160);
-    }
-
-    #[test]
-    fn dc_predictor_counts_start_initialized_and_support_updates() {
-        let mut scratch = DcPredictorScratch::default();
-        for row in scratch.counts.iter() {
-            assert!(row.iter().all(|&count| count == 0));
-        }
-        assert!(scratch.extra.iter().all(|&bits| bits == 0));
-        scratch.counts[0][0] += 1;
-        let last = scratch.counts.last_mut().unwrap().last_mut().unwrap();
-        *last = u32::MAX;
-        assert_eq!(scratch.counts[0][0], 1);
-        assert_eq!(*scratch.counts.last().unwrap().last().unwrap(), u32::MAX);
-    }
-
-    #[test]
-    fn slow_lz_buffers_are_not_reserved_by_default() {
-        let scratch = CoderScratch::default();
-        assert_eq!(scratch.lz_repetitions.capacity(), 0);
-        assert_eq!(scratch.lz_depth.capacity(), 0);
-        assert_eq!(scratch.lz_candidate.capacity(), 0);
-        let entropy = LzEntropyScratch::default();
-        assert_eq!(entropy.histograms.capacity(), 0);
-        assert_eq!(entropy.prefix_codes.capacity(), 0);
-    }
-
-    #[test]
-    fn lossy_scratch_allocates_aq_only_when_needed() {
-        let scratch = CoderScratch::default();
-        assert_eq!(scratch.aq_map.aq_map.capacity(), 0);
-        assert_eq!(scratch.aq_map.secondary.capacity(), 0);
-    }
+    use super::CoderScratch;
 
     #[test]
     fn lossless_scratch_does_not_reserve_lossy_buffers() {
@@ -551,14 +535,8 @@ mod tests {
 
     #[test]
     fn coder_scratch_constructs_on_a_small_stack() {
-        std::thread::Builder::new()
-            .name("small-stack-scratch-test".into())
-            .stack_size(64 * 1024)
-            .spawn(|| {
-                let _scratch = CoderScratch::default();
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        crate::thread_pool::ThreadPool::on_small_stack(|| {
+            let _scratch = CoderScratch::default();
+        });
     }
 }

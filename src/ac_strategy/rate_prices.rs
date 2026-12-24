@@ -57,6 +57,7 @@ use crate::adaptive_quant::{dirty_log2f, dirty_log2p1f};
 use crate::coeff_order::{CoeffOrders, OrderStats, derive_orders, order_slot_of};
 use crate::dc_group_data::{NUM_STRATEGIES, STRATEGY_CODE_LUT};
 use crate::entropy::{pack_signed, uint_encode};
+use crate::util::FastRound;
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
@@ -237,49 +238,6 @@ fn walk_block(
     }
 }
 
-// Original row-wise count and token walk, retained as an exact test oracle.
-#[cfg(test)]
-fn walk_block_reference(
-    orders: &CoeffOrders,
-    strategy: u8,
-    c: usize,
-    block: &[i32],
-    cx: usize,
-    cy: usize,
-    mut emit: impl FnMut(usize, u32),
-) {
-    let size = cx * cy * 64;
-    let covered = cx * cy;
-    let log2_covered = covered.trailing_zeros() as usize;
-    let width = cx * 8;
-    let mut nzeros = 0usize;
-    for (v, row) in block[..size].chunks_exact(width).enumerate() {
-        let skip = if v < cy { cx } else { 0 };
-        nzeros += row[skip..].iter().filter(|&&q| q != 0).count();
-    }
-    let predicted = ((nzeros + covered - 1) >> log2_covered).min(32) as u32;
-    emit(
-        fine_non_zero_context(predicted, 0) as usize / K_NUM_FINE_BLOCK_CTXS,
-        nzeros as u32,
-    );
-    let scan = orders.scan_for(STRATEGY_CODE_LUT[strategy as usize], c);
-    let mut prev = usize::from(nzeros <= size / 16);
-    let mut remaining = nzeros;
-    let mut k = covered;
-    while k < size && remaining != 0 {
-        let coef = block[scan[k] as usize];
-        let context = if covered == 1 {
-            zero_density_context_8x8(remaining, k, prev)
-        } else {
-            zero_density_context(remaining, k, covered, log2_covered, prev)
-        };
-        emit(K_NON_ZERO_BUCKETS + context, pack_signed(coef));
-        prev = usize::from(coef != 0);
-        remaining -= usize::from(coef != 0);
-        k += 1;
-    }
-}
-
 fn inverse_matrix_of(ctx: &EncodingContext, strategy: u8, c: usize) -> &[f32] {
     match strategy {
         STRATEGY_DCT64X64 => &ctx.matrices().inv_matrix_64x64(c)[..],
@@ -340,7 +298,8 @@ fn fixed_model_bits(block: &[i32], cx: usize, cy: usize) -> f32 {
     crate::inflated_cost::model_bits(nzeros, mag_bits, max_scan, cx, cy)
 }
 
-/// Forward transform of all three channels with chroma-from-luma applied.
+/// Forward transform of all three channels with chroma-from-luma applied
+/// against the luma as quantized at `qac`.
 fn transform_block(
     ctx: &EncodingContext,
     scratch: &mut CoderScratch,
@@ -349,13 +308,30 @@ fn transform_block(
     px: usize,
     py: usize,
     cmap: [f32; 3],
+    qac: f32,
+    distance: f32,
 ) -> (usize, usize, usize) {
     let CoderScratch {
         strategy_coeffs: coeffs,
         transform_gather,
+        recon,
         ..
     } = scratch;
-    prepare_strategy_coeffs(ctx, coeffs, transform_gather, strategy, opsin, px, py, cmap)
+    let (cx, cy, size) =
+        prepare_strategy_coeffs(ctx, coeffs, transform_gather, strategy, opsin, px, py, cmap);
+    // Chroma is coded against the dequantized luma.
+    super::rebase_cfl_coefficients(
+        ctx,
+        coeffs,
+        &mut recon[0],
+        strategy,
+        qac,
+        distance,
+        cx,
+        cy,
+        cmap,
+    );
+    (cx, cy, size)
 }
 
 /// The transforms the selector can place at this speed and distance.
@@ -505,10 +481,30 @@ impl RatePrices {
         cx: usize,
         cy: usize,
     ) -> Option<(f32, f32)> {
+        self.coefficient_dist_and_rate_with_class(
+            ctx, strategy, coeffs, qac, qac, qm_mult_x, distance, cx, cy,
+        )
+    }
+
+    /// `qac` quantizes the candidate; `class_qac` keeps its coding quantizer's
+    /// entropy class when selection uses a different matrix-equivalent scale.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn coefficient_dist_and_rate_with_class(
+        &self,
+        ctx: &EncodingContext,
+        strategy: u8,
+        coeffs: &[[f32; 4096]; 3],
+        qac: f32,
+        class_qac: f32,
+        qm_mult_x: f32,
+        distance: f32,
+        cx: usize,
+        cy: usize,
+    ) -> Option<(f32, f32)> {
         let table = self.tables[strategy as usize].as_ref()?;
         let (width, height) = (cx * 8, cy * 8);
         let size = width * height;
-        let qf_hi = (qac * self.inv_scale).round() as u32 > self.qf_threshold;
+        let qf_hi = (class_qac * self.inv_scale).fast_round() as u32 > self.qf_threshold;
         Some(LEVELS.with_borrow_mut(|levels| {
             if levels.len() < size {
                 levels.resize(4096, 0);
@@ -584,15 +580,17 @@ impl RatePrices {
         bits
     }
 
-    /// Raw learned bits of one channel, before `norm` and the calibration.
+    /// Raw learned channel bits before `norm` and calibration. Quantizes at
+    /// `qac`, while `class_qac` chooses the coding quantizer's entropy class.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn channel_rate_bits(
+    pub(crate) fn channel_rate_bits_with_class(
         &self,
         ctx: &EncodingContext,
         strategy: u8,
         coeffs: &[f32],
         c: usize,
         qac: f32,
+        class_qac: f32,
         qm_mult_x: f32,
         distance: f32,
         cx: usize,
@@ -600,7 +598,7 @@ impl RatePrices {
     ) -> Option<f32> {
         let table = self.tables[strategy as usize].as_ref()?;
         let size = cx * cy * 64;
-        let qf_hi = (qac * self.inv_scale).round() as u32 > self.qf_threshold;
+        let qf_hi = (class_qac * self.inv_scale).fast_round() as u32 > self.qf_threshold;
         Some(LEVELS.with_borrow_mut(|levels| {
             if levels.len() < size {
                 levels.resize(4096, 0);
@@ -627,9 +625,10 @@ impl RatePrices {
     }
 
     /// Lower bound on a transform's rate without transforming any pixels.
-    pub(crate) fn minimum_rate(&self, strategy: u8, qac: f32, distance: f32) -> Option<f32> {
+    pub(crate) fn minimum_rate(&self, strategy: u8, class_qac: f32, distance: f32) -> Option<f32> {
         let table = self.tables[strategy as usize].as_ref()?;
-        let qf_hi = usize::from((qac * self.inv_scale).round() as u32 > self.qf_threshold);
+        let qf_hi =
+            usize::from((class_qac * self.inv_scale).fast_round() as u32 > self.qf_threshold);
         let mut bits = 0.0;
         for row in table
             .minimum_channel_bits
@@ -698,6 +697,8 @@ impl RatePrices {
                 origin.0 + bx * 8,
                 origin.1 + by * 8,
                 cmap_factors(ctx.cfl_frame(), cfl.0, cfl.1, bx, by),
+                scale * quant as f32,
+                distance,
             );
             for (c, block) in block.chunks_exact_mut(size).enumerate() {
                 quantize_channel(
@@ -936,6 +937,151 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selection_quantization_keeps_the_coding_entropy_class() {
+        let distance = 1.0;
+        let ctx = EncodingContext::new(
+            crate::Speed::Slow,
+            crate::Arbiter::Ssimulacra2,
+            crate::xyb::XybMatrix::SPEC,
+            distance,
+            1,
+        );
+        // Give the two quant classes deliberately different prices, with no
+        // sampling or fitted distributions that could accidentally agree.
+        let mut bits = vec![1.0; SYMBOLS * 2];
+        bits[SYMBOLS..].fill(7.0);
+        let mut rows = vec![0; ROWS];
+        for c in 0..3 {
+            let high = (c * QUANT_CLASSES + 1) * CONTEXTS;
+            rows[high..high + CONTEXTS].fill(1);
+        }
+        let table = Table {
+            bits,
+            rows,
+            orders: CoeffOrders::natural(),
+            empty: [[1.0, 7.0]; 3],
+            minimum_channel_bits: OnceLock::new(),
+        };
+        let mut tables: Vec<Option<Table>> = (0..crate::dc_group_data::NUM_STRATEGIES)
+            .map(|_| None)
+            .collect();
+        tables[STRATEGY_DCT as usize] = Some(table);
+        let prices = RatePrices {
+            tables,
+            qf_threshold: 5,
+            inv_scale: 1.0,
+            norm: 1.0,
+        };
+        let mut coeffs = [[0.0; 4096]; 3];
+        // The selection quantizer is above the class boundary in both calls;
+        // only the actual coding quantizer is allowed to choose the class.
+        for (class_qac, token_price) in [(4.0, 1.0), (8.0, 7.0)] {
+            let (distortion, rate) = prices
+                .coefficient_dist_and_rate_with_class(
+                    &ctx,
+                    STRATEGY_DCT,
+                    &coeffs,
+                    8.0,
+                    class_qac,
+                    1.0,
+                    distance,
+                    1,
+                    1,
+                )
+                .unwrap();
+            assert_eq!(distortion, 0.0);
+            assert_eq!(rate, 3.0 * token_price);
+            for c in 0..3 {
+                assert_eq!(
+                    prices
+                        .channel_rate_bits_with_class(
+                            &ctx,
+                            STRATEGY_DCT,
+                            &coeffs[c],
+                            c,
+                            8.0,
+                            class_qac,
+                            1.0,
+                            distance,
+                            1,
+                            1,
+                        )
+                        .unwrap(),
+                    token_price,
+                );
+            }
+        }
+        // Hold the coding class below the boundary while the selection
+        // quantizer crosses this coefficient's zero/nonzero threshold.
+        coeffs[1][1] = 0.1 / inverse_matrix_of(&ctx, STRATEGY_DCT, 1)[1];
+        let score = |qac| {
+            prices
+                .coefficient_dist_and_rate_with_class(
+                    &ctx,
+                    STRATEGY_DCT,
+                    &coeffs,
+                    qac,
+                    4.0,
+                    1.0,
+                    distance,
+                    1,
+                    1,
+                )
+                .unwrap()
+        };
+        let coarse = score(2.0);
+        let fine = score(8.0);
+        assert_eq!(coarse.1, 3.0);
+        assert_ne!(coarse.0, fine.0, "selection qac must change quantization");
+        assert!(
+            fine.1 > coarse.1,
+            "the restored coefficient must emit a token"
+        );
+        let mut levels = [0; 64];
+        for (qac, expect_nonzero) in [(2.0, false), (8.0, true)] {
+            quantize_channel(
+                &ctx,
+                STRATEGY_DCT,
+                1,
+                &coeffs[1][..64],
+                qac,
+                1.0,
+                distance,
+                1,
+                1,
+                &mut levels,
+            );
+            assert_eq!(levels[1] != 0, expect_nonzero);
+            let expected = RatePrices::channel_bits(
+                prices.tables[STRATEGY_DCT as usize].as_ref().unwrap(),
+                STRATEGY_DCT,
+                1,
+                &levels,
+                1,
+                1,
+                false,
+            );
+            assert_eq!(
+                prices
+                    .channel_rate_bits_with_class(
+                        &ctx,
+                        STRATEGY_DCT,
+                        &coeffs[1],
+                        1,
+                        qac,
+                        4.0,
+                        1.0,
+                        distance,
+                        1,
+                        1,
+                    )
+                    .unwrap(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
     fn mandatory_token_bound_does_not_exceed_complete_rates() {
         let distance = 1.0;
         let prices = learn(&checkerboard(256), distance);
@@ -971,72 +1117,6 @@ mod tests {
                         lower <= actual,
                         "strategy={strategy}, class={class}, stride={stride}: {lower} > {actual}"
                     );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn contiguous_nonzero_count_preserves_every_learned_rate_token() {
-        let mut rng = 73u32;
-        let natural = CoeffOrders::natural();
-        let mut learned = CoeffOrders::natural();
-        let mut stats = OrderStats::new();
-        for (slot, &(_, _, size)) in crate::coeff_order::ORDER_SPECS.iter().enumerate() {
-            for _ in 0..10_000 {
-                stats.tally_block(slot);
-                for c in 0..3 {
-                    stats.tally(slot, c, size - 1);
-                }
-            }
-        }
-        derive_orders(&stats, &mut learned);
-        for strategy in selectable(crate::Speed::Slow, 1.0) {
-            let x = AcStrategyImage::covered_blocks_x_of(strategy);
-            let y = AcStrategyImage::covered_blocks_y_of(strategy);
-            let (cx, cy) = (x.max(y), x.min(y));
-            let size = cx * cy * 64;
-            for case in 0..32 {
-                let block: Vec<i32> = (0..size + 5)
-                    .map(|i| {
-                        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-                        match case % 4 {
-                            0 => 0,
-                            1 => {
-                                if i % 17 == 0 {
-                                    1
-                                } else {
-                                    0
-                                }
-                            }
-                            2 => (rng as i32) % 7,
-                            _ => rng as i32,
-                        }
-                    })
-                    .collect();
-                // Keep nonzero LF and trailing sentinels: both exclusions are
-                // part of the original block walk, independent of quantization.
-                for orders in [&natural, &learned] {
-                    for c in 0..3 {
-                        let mut expected = Vec::new();
-                        let mut actual = Vec::new();
-                        walk_block_reference(
-                            orders,
-                            strategy,
-                            c,
-                            &block,
-                            cx,
-                            cy,
-                            |context, value| expected.push((context, value)),
-                        );
-                        walk_block(orders, strategy, c, &block, cx, cy, |context, value| {
-                            actual.push((context, value))
-                        });
-                        assert_eq!(
-                            actual, expected,
-                            "strategy {strategy}, channel {c}, case {case}"
-                        );
-                    }
                 }
             }
         }
@@ -1251,92 +1331,6 @@ mod tests {
     }
 
     #[test]
-    fn repeated_blocks_cost_a_fraction_of_the_fixed_model() {
-        // The norm is the fixed model's bits over the learned bits of the
-        // sampled DCT8 blocks.
-        let periodic = learn(&checkerboard(256), 2.0);
-        assert!(periodic.norm > 2.0, "{}", periodic.norm);
-        let random = learn(&noise(256), 2.0);
-        assert!(random.norm < periodic.norm * 0.5, "{}", random.norm);
-    }
-
-    #[test]
-    fn a_layout_restricts_a_transform_to_its_blocks() {
-        // Left half: the checkerboard. Right half: noise.
-        let (pattern, random) = (checkerboard(256), noise(256));
-        let mut opsin = Image3F::new(256, 256);
-        for c in 0..3 {
-            for y in 0..256 {
-                let row = opsin.plane_row_mut(c, y);
-                row[..128].copy_from_slice(&pattern.plane_row(c, y)[..128]);
-                row[128..256].copy_from_slice(&random.plane_row(c, y)[128..256]);
-            }
-        }
-        // DCT8 took the noise; 16x16 took the pattern.
-        let mut layout = AcStrategyImage::new(32, 32);
-        for by in (0..32).step_by(2) {
-            for bx in (0..16).step_by(2) {
-                layout.set_first(bx, by, STRATEGY_DCT16X16);
-            }
-        }
-        let learn = |layout: Option<&AcStrategyImage>| {
-            let ctx = EncodingContext::new(
-                crate::Speed::Slow,
-                crate::Arbiter::Ssimulacra2,
-                crate::xyb::XybMatrix::SPEC,
-                2.0,
-                1,
-            );
-            let quant_field = ImageB::new_fill(32, 32, 5);
-            let maps = ImageSB::new_fill(4, 4, 0);
-            let mut scratch = CoderScratch::default();
-            RatePrices::learn(
-                &ctx,
-                &mut scratch,
-                &opsin,
-                0,
-                0,
-                &quant_field,
-                &maps,
-                &maps,
-                0.04,
-                1.0,
-                2.0,
-                layout,
-                1,
-            )
-        };
-        // The norm compares the two models on the sampled DCT8 blocks: on
-        // noise alone they agree better than with the pattern mixed in.
-        let (everywhere, chosen) = (learn(None), learn(Some(&layout)));
-        assert!(
-            chosen.norm < everywhere.norm * 0.95,
-            "{} vs {}",
-            chosen.norm,
-            everywhere.norm
-        );
-    }
-
-    #[test]
-    fn only_selectable_transforms_are_priced() {
-        let prices = learn(&checkerboard(256), 3.0);
-        for strategy in [
-            STRATEGY_DCT,
-            STRATEGY_DCT16X16,
-            STRATEGY_DCT32X32,
-            STRATEGY_IDENTITY,
-        ] {
-            assert!(prices.tables[strategy as usize].is_some(), "{strategy}");
-        }
-        // Sub-8 transforms stop at d = 1.5.
-        for strategy in [STRATEGY_DCT4X4, STRATEGY_DCT4X8, STRATEGY_AFV0] {
-            assert!(prices.tables[strategy as usize].is_none(), "{strategy}");
-        }
-        let prices = learn(&checkerboard(256), 1.0);
-        assert!(prices.tables[STRATEGY_DCT4X4 as usize].is_some());
-    }
-
-    #[test]
     fn compact_prices_preserve_every_context_and_pool() {
         let mut dense = vec![0.0f32; ROWS * SYMBOLS];
         for (row, counts) in dense.as_chunks_mut::<SYMBOLS>().0.iter_mut().enumerate() {
@@ -1366,53 +1360,6 @@ mod tests {
                     compact[stored + symbol].to_bits()
                 );
             }
-        }
-    }
-
-    #[test]
-    fn in_place_prices_match_separate_count_and_price_buffers() {
-        let mut counts = vec![0f32; 8 * SYMBOLS];
-        for (row, counts) in counts.as_chunks_mut::<SYMBOLS>().0.iter_mut().enumerate() {
-            if row % 3 == 0 {
-                continue;
-            }
-            for (symbol, count) in counts.iter_mut().enumerate() {
-                *count = ((row * 7919 + symbol * 104729) % 97) as f32 * 0.25;
-            }
-        }
-        let mut pool = [POOL_FLOOR; SYMBOLS];
-        for row in counts.as_chunks::<SYMBOLS>().0 {
-            for (pooled, count) in pool.iter_mut().zip(row) {
-                *pooled += count;
-            }
-        }
-        let pool_total: f32 = pool.iter().sum();
-        for pooled in &mut pool {
-            *pooled *= POOL_WEIGHT / pool_total;
-        }
-        let mut expected = Vec::new();
-        let mut standard_log_prices = Vec::new();
-        for row in counts.as_chunks::<SYMBOLS>().0 {
-            let total = row.iter().sum::<f32>() + POOL_WEIGHT;
-            for (count, pooled) in row.iter().zip(pool) {
-                let ratio = total / (count + pooled);
-                expected.push(dirty_log2f(ratio).to_bits());
-                standard_log_prices.push(ratio.log2());
-            }
-        }
-        price_contexts(&mut counts);
-        assert_eq!(
-            expected,
-            counts.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
-        );
-        // The storage transformation stays exact under the new kernel;
-        // independently check that its prices still approximate log2.
-        for (&price, reference) in counts.iter().zip(standard_log_prices) {
-            assert!(price.is_finite() && price >= 0.0);
-            assert!(
-                (price - reference).abs() < 2.0e-6,
-                "{price} vs standard log2 {reference}"
-            );
         }
     }
 

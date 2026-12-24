@@ -38,23 +38,32 @@ mod ac_context;
 mod ac_strategy;
 mod adaptive_quant;
 mod afv;
+mod alpha_fringe;
+mod alpha_patches;
 mod arbiter;
 #[cfg(all(target_arch = "x86_64", feature = "avx"))]
 mod avx;
+mod bilevel_lossy;
 mod bit_writer;
+mod cell_layer;
 mod clip_continuation;
 mod cmyk;
 mod coder_scratch;
 mod coding;
+#[cfg(feature = "extraslow")]
+mod coef_polish;
 mod coeff_order;
 mod color;
 mod color_correlation;
 mod color_encoding;
+mod crop_frames;
+#[cfg(feature = "extraslow")]
 mod cvvdp_arbiter;
 mod dc_group_data;
 mod dc_ops;
 mod dc_tree;
 mod dct;
+#[cfg(feature = "extraslow")]
 mod dct128;
 mod effort;
 mod encode_image;
@@ -62,13 +71,20 @@ mod encoding_context;
 mod entropy;
 mod epf_filter;
 mod epf_proxy;
+mod fast_divide;
 mod fast_loseless;
+mod few_level;
 mod frame;
+mod function_fields;
+mod function_fields_deep;
 mod gaborish;
 mod gain_map;
+mod gray_scan;
 mod group;
 mod haar;
 mod icc_codec;
+mod icc_match;
+mod idct_sr;
 mod image;
 mod inflated_cost;
 mod ink_layer;
@@ -77,26 +93,34 @@ mod iso_gain_map;
 mod jpeg;
 mod lattice_patches;
 mod lossless;
+mod lossy_modular;
 mod lz77_ac;
 mod lz_match;
 mod ma_tree;
+mod mix_palette;
 mod modular;
 mod mosaic_seam;
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
 mod neon;
 mod noise;
 mod orientation;
+mod palette_base;
 mod patches;
+mod path_order;
 mod quant_weights;
 mod region_frames;
+mod shared_sort;
+mod simd;
 #[cfg(feature = "splines")]
 mod splines;
 mod squeeze;
 #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
 mod sse;
+#[cfg(feature = "extraslow")]
 mod ssimulacra2;
 mod static_entropy_codes;
 mod thread_pool;
+mod upsampling;
 mod util;
 mod vector_layers;
 #[cfg(all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128"))]

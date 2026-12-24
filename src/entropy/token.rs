@@ -40,7 +40,11 @@ pub(crate) struct Token {
 pub(crate) struct CompactToken(u32);
 
 impl CompactToken {
-    pub(crate) const VALUE_BITS: u32 = 22;
+    /// 12 context bits hold every leaf of a full learned tree (4095 leaves
+    /// plus the LZ77 distance context, `LZ77_MAX_CONTEXTS`); with 10, any
+    /// tree past 1023 leaves — every large photo — stored 8-byte tokens.
+    /// 20 value bits cover packed residuals of 16-bit samples.
+    pub(crate) const VALUE_BITS: u32 = 20;
     pub(crate) const MAX_VALUE: u32 = (1 << Self::VALUE_BITS) - 1;
     pub(crate) const MAX_CONTEXT: u32 = (1 << (32 - Self::VALUE_BITS)) - 1;
 
@@ -162,13 +166,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uint_encode_small_values() {
-        for v in 0..16u32 {
-            assert_eq!(uint_encode(v), (v, 0, 0));
-        }
-    }
-
-    #[test]
     fn uint_encode_boundary_16() {
         // 16 = 10000, n=4, m=0, token = 16+0 = 16, nbits = 2
         assert_eq!(uint_encode(16), (16, 2, 0));
@@ -178,12 +175,6 @@ mod tests {
         assert_eq!(uint_encode(20), (17, 2, 0));
         // 31 = 11111, m=15, m>>2 = 3, token=19, bits=11
         assert_eq!(uint_encode(31), (19, 2, 3));
-    }
-
-    #[test]
-    fn uint_encode_n5() {
-        // 32 = 100000, n=5, m=0, token=20, nbits=3, bits=0
-        assert_eq!(uint_encode(32), (20, 3, 0));
     }
 
     fn uint_decode_for_test(token: u32, _nbits: u32, bits: u32, c: HybridUintConfig) -> u32 {

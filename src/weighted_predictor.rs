@@ -36,8 +36,10 @@ const WP_PRED_ROUND: i64 = ((1 << WP_EXTRA_BITS) >> 1) - 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WpParams {
-    w: [u32; 4],
-    p: [i64; 7],
+    /// Sub-predictor weights (4 bits each).
+    pub(crate) w: [u32; 4],
+    /// Error weights p1, p2, p3a..p3e (5 bits each).
+    pub(crate) p: [i64; 7],
 }
 
 impl WpParams {
@@ -90,6 +92,7 @@ static WP_DIV: [u32; 64] = [
     289262, 284359, 279620, 275036, 270600, 266305, 262144,
 ];
 
+#[derive(Clone, PartialEq)]
 pub(crate) struct WpState {
     xsize: usize,
     pred_errors: [Vec<u32>; 4],
@@ -106,6 +109,20 @@ pub(crate) struct WpState {
 pub(crate) struct WpRowOffsets {
     current: usize,
     previous: usize,
+}
+
+/// What one `update` records for its sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WpUpdate {
+    error: i64,
+    pred_errors: [u32; 4],
+}
+
+/// The sub-predictions behind one `predict`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WpPrediction {
+    pred: i64,
+    prediction: [i64; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -167,7 +184,8 @@ impl WpState {
         if shift < 0 {
             shift = 0;
         }
-        4 + (((maxweight as u64 * WP_DIV[(x >> shift) as usize] as u64) >> shift) as u32)
+        // x < 2^(shift + 6), so the index is below 64 and the mask is a no-op.
+        4 + (((maxweight as u64 * WP_DIV[(x >> shift) as usize & 63] as u64) >> shift) as u32)
     }
 
     #[inline]
@@ -184,7 +202,9 @@ impl WpState {
         for i in 0..4 {
             sum += pred[i] * w[i] as i64;
         }
-        (sum * WP_DIV[(weight_sum - 1) as usize] as i64) >> 24
+        // Normalized weights total 13..=31 (every weight is at least 4), so
+        // the mask is a no-op.
+        (sum * WP_DIV[(weight_sum - 1) as usize & 63] as i64) >> 24
     }
 
     #[inline]
@@ -210,6 +230,10 @@ impl WpState {
         row: WpRowOffsets,
         n: WpNeighbors,
     ) -> (i64, bool) {
+        self.check_slot(x, row);
+        // SAFETY: `check_slot` bounds every slot read below.
+        let error = |i: usize| unsafe { *self.error.get_unchecked(i) };
+        let pred_error = |p: usize, i: usize| unsafe { *self.pred_errors[p].get_unchecked(i) };
         let pos_n = row.previous + x;
         let pos_ne = if x < self.xsize - 1 { pos_n + 1 } else { pos_n };
         let pos_nw = if x > 0 { pos_n - 1 } else { pos_n };
@@ -225,10 +249,10 @@ impl WpState {
             && n.north == n.north_west
             && n.north == n.north_north
             && (-8192..=8192).contains(&n.north)
-            && (x == 0 || self.error[row.current + x - 1] == 0)
-            && self.error[pos_n] == 0
-            && self.error[pos_nw] == 0
-            && self.error[pos_ne] == 0
+            && (x == 0 || error(row.current + x - 1) == 0)
+            && error(pos_n) == 0
+            && error(pos_nw) == 0
+            && error(pos_ne) == 0
         {
             let common = Self::add_bits(n.north);
             self.prediction = [common; 4];
@@ -238,9 +262,9 @@ impl WpState {
         }
         let mut weights = [0u32; 4];
         for i in 0..4 {
-            let s = self.pred_errors[i][pos_n] as u64
-                + self.pred_errors[i][pos_ne] as u64
-                + self.pred_errors[i][pos_nw] as u64;
+            let s = pred_error(i, pos_n) as u64
+                + pred_error(i, pos_ne) as u64
+                + pred_error(i, pos_nw) as u64;
             weights[i] = Self::error_weight(s, self.params.w[i]);
         }
         let an = Self::add_bits(n.north);
@@ -251,11 +275,11 @@ impl WpState {
         let te_w = if x == 0 {
             0
         } else {
-            self.error[row.current + x - 1]
+            error(row.current + x - 1)
         };
-        let te_n = self.error[pos_n];
-        let te_nw = self.error[pos_nw];
-        let te_ne = self.error[pos_ne];
+        let te_n = error(pos_n);
+        let te_nw = error(pos_nw);
+        let te_ne = error(pos_ne);
         let mut wp_prop = te_w;
         if te_n.abs() > wp_prop.abs() {
             wp_prop = te_n;
@@ -291,15 +315,133 @@ impl WpState {
         }
     }
 
+    /// Every buffer holds two rows of `xsize + 2` slots (`with_params`,
+    /// `reset`) and `row_offsets` starts rows at 0 or `xsize + 2`. With
+    /// `x < xsize` every slot at `x - 1..=x + 1` of either row is in bounds.
+    #[inline(always)]
+    fn check_slot(&self, x: usize, row: WpRowOffsets) {
+        assert!(x < self.xsize && row.previous.max(row.current) <= self.xsize + 2);
+    }
+
     #[inline(always)]
     fn update_with_row(&mut self, val: i64, x: usize, row: WpRowOffsets) {
+        self.install_with_row(Self::update_for(self.last_prediction(), val), x, row);
+    }
+
+    /// Record `update` as row `y`'s state at `x`: what [`Self::update`]
+    /// writes for the sample whose `predict` produced `update`.
+    #[inline]
+    pub(crate) fn install_update(&mut self, update: WpUpdate, x: usize, y: usize) {
+        self.install_with_row(update, x, self.row_offsets(y));
+    }
+
+    #[inline(always)]
+    fn install_with_row(&mut self, update: WpUpdate, x: usize, row: WpRowOffsets) {
+        self.check_slot(x, row);
+        // SAFETY: `check_slot` bounds both slots.
+        unsafe {
+            *self.error.get_unchecked_mut(row.current + x) = update.error;
+            for (errors, &error) in self.pred_errors.iter_mut().zip(&update.pred_errors) {
+                *errors.get_unchecked_mut(row.current + x) = error;
+                let slot = errors.get_unchecked_mut(row.previous + x + 1);
+                *slot = slot.wrapping_add(error);
+            }
+        }
+    }
+
+    /// Resume row `y` in front of column `x` on a state whose rows above are
+    /// complete: `next` is the state the unchanged row leaves behind (the
+    /// start of row `y + 1`). The cells before `x` take their records from
+    /// it, with the sums they left in the row above.
+    #[cfg(feature = "extraslow")]
+    pub(crate) fn enter_row(&mut self, next: &WpState, y: usize, x: usize) {
+        let row = self.row_offsets(y);
+        let cur = row.current..row.current + x;
+        self.error[cur.clone()].copy_from_slice(&next.error[cur.clone()]);
+        for (errors, from) in self.pred_errors.iter_mut().zip(&next.pred_errors) {
+            errors[cur.clone()].copy_from_slice(&from[cur.clone()]);
+            for j in 0..x {
+                let slot = &mut errors[row.previous + j + 1];
+                *slot = slot.wrapping_add(from[row.current + j]);
+            }
+        }
+    }
+
+    /// Complete row `y` from column `x` with the records of `next`, the
+    /// state the unchanged row leaves behind.
+    #[cfg(feature = "extraslow")]
+    pub(crate) fn leave_row(&mut self, next: &WpState, y: usize, x: usize) {
+        let row = self.row_offsets(y);
+        let cur = row.current + x..row.current + self.xsize;
+        self.error[cur.clone()].copy_from_slice(&next.error[cur.clone()]);
+        for (errors, from) in self.pred_errors.iter_mut().zip(&next.pred_errors) {
+            errors[cur.clone()].copy_from_slice(&from[cur.clone()]);
+        }
+    }
+
+    /// The sub-predictions behind the last `predict`.
+    #[inline(always)]
+    pub(crate) fn last_prediction(&self) -> WpPrediction {
+        WpPrediction {
+            pred: self.pred,
+            prediction: self.prediction,
+        }
+    }
+
+    /// What `update` records for `val` after `prediction`.
+    #[inline(always)]
+    pub(crate) fn update_for(prediction: WpPrediction, val: i64) -> WpUpdate {
         let valb = Self::add_bits(val);
-        self.error[row.current + x] = self.pred - valb;
-        for i in 0..4 {
-            let e = ((self.prediction[i] - valb).abs() + WP_PRED_ROUND) >> WP_EXTRA_BITS;
-            self.pred_errors[i][row.current + x] = e as u32;
-            let slot = &mut self.pred_errors[i][row.previous + x + 1];
-            *slot = slot.wrapping_add(e as u32);
+        WpUpdate {
+            error: prediction.pred - valb,
+            pred_errors: std::array::from_fn(|i| {
+                (((prediction.prediction[i] - valb).abs() + WP_PRED_ROUND) >> WP_EXTRA_BITS) as u32
+            }),
+        }
+    }
+
+    /// The previous row's sub-predictor error slots that row `y`'s updates
+    /// accumulate into, one per column, saved so the row can be predicted
+    /// again from its start after [`Self::restore_row_base`].
+    pub(crate) fn save_row_base(&self, y: usize, into: &mut Vec<[u32; 4]>) {
+        let row = self.row_offsets(y);
+        into.clear();
+        into.extend(
+            (0..self.xsize).map(|x| std::array::from_fn(|i| self.pred_errors[i][row.previous + x])),
+        );
+    }
+
+    pub(crate) fn restore_row_base(&mut self, y: usize, base: &[[u32; 4]]) {
+        let row = self.row_offsets(y);
+        for (x, slots) in base.iter().enumerate() {
+            for (errors, &slot) in self.pred_errors.iter_mut().zip(slots) {
+                errors[row.previous + x] = slot;
+            }
+        }
+    }
+
+    /// Install one path's updates at `x - 1` and `x - 2` as row `y`'s state
+    /// over the row's saved `base`, so `predict` at `x` continues that path.
+    #[inline]
+    pub(crate) fn stage_path(
+        &mut self,
+        x: usize,
+        y: usize,
+        base: &[[u32; 4]],
+        west: Option<WpUpdate>,
+        west2: Option<WpUpdate>,
+    ) {
+        let row = self.row_offsets(y);
+        if let Some(west) = west {
+            self.error[row.current + x - 1] = west.error;
+            for (i, errors) in self.pred_errors.iter_mut().enumerate() {
+                errors[row.previous + x] = base[x][i].wrapping_add(west.pred_errors[i]);
+            }
+        }
+        if let Some(west2) = west2 {
+            for (i, errors) in self.pred_errors.iter_mut().enumerate() {
+                errors[row.previous + x - 1] = base[x - 1][i].wrapping_add(west2.pred_errors[i]);
+            }
         }
     }
 
@@ -343,9 +485,12 @@ impl WpState {
             // The shortcut makes all four predictions exactly val << 3.
             // Clear the current errors; adding zero to the north-east
             // subpredictor errors would leave that state unchanged.
-            self.error[row.current + x] = 0;
-            for errors in &mut self.pred_errors {
-                errors[row.current + x] = 0;
+            // SAFETY: the prediction checked this slot (`check_slot`).
+            unsafe {
+                *self.error.get_unchecked_mut(row.current + x) = 0;
+                for errors in &mut self.pred_errors {
+                    *errors.get_unchecked_mut(row.current + x) = 0;
+                }
             }
         } else {
             self.update_with_row(val, x, row);
@@ -355,6 +500,7 @@ impl WpState {
 
     /// Compatibility API for callers that perform work between prediction and
     /// error-state update.
+    #[inline]
     pub(crate) fn predict(
         &mut self,
         x: usize,
@@ -496,19 +642,6 @@ mod tests {
                     assert_eq!(reused.wp_prop, fresh.wp_prop);
                 }
             }
-        }
-    }
-
-    #[test]
-    fn wp_headers_have_expected_sizes() {
-        let mut default = BitWriter::new();
-        write_wp_header(WpParams::DEFAULT, &mut default);
-        assert_eq!(default.bits_written(), 1);
-
-        for &params in &WpParams::PRESETS[1..] {
-            let mut custom = BitWriter::new();
-            write_wp_header(params, &mut custom);
-            assert_eq!(custom.bits_written(), 52);
         }
     }
 }

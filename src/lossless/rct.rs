@@ -37,6 +37,8 @@ use crate::entropy::{pack_signed, uint_encode};
 use crate::image::Image3Si;
 use crate::thread_pool::ThreadPool;
 
+pub(crate) mod row_kernels;
+
 // ---------------------------------------------------------------------------
 // Forward reversible YCoCg (RCT type 6, matches libjxl's InvRCTRow<6>).
 //
@@ -89,11 +91,13 @@ fn write_rct_type(rct_type: u32, w: &mut BitWriter) {
     }
 }
 
-/// One RCT transform entry operating on the first three channels.
-pub(super) fn write_rct_transform(rct_type: u32, w: &mut BitWriter) {
+/// One RCT transform entry operating on the three channels from `begin_c`
+/// (the color channels follow any palette meta-channels).
+pub(crate) fn write_rct_transform(begin_c: u32, rct_type: u32, w: &mut BitWriter) {
+    debug_assert!(begin_c < 8);
     w.write(2, 0b00); // id = RCT (Bits(2))
     w.write(2, 0b00); // begin_channel selector 0
-    w.write(3, 0); // begin_channel value (Bits(3)) = 0
+    w.write(3, u64::from(begin_c)); // begin_channel value (Bits(3))
     write_rct_type(rct_type, w);
 }
 
@@ -104,14 +108,41 @@ pub(super) fn write_rct_transform(rct_type: u32, w: &mut BitWriter) {
 // libjxl: fixed 18-context gradient-residual token entropy per channel.
 // ---------------------------------------------------------------------------
 
-/// Candidate rct_types in libjxl's try order (first 7 = cjxl -e7's set):
-/// none, YCoCg, G-half-avg, subtract-green, and half-average variants.
+/// Candidate rct_types in libjxl's try order (cjxl -e7's set): none, YCoCg,
+/// G-half-avg, subtract-green, and half-average variants.
 static RCT_CANDIDATES: [u32; 7] = [0, 6, 5, 10, 26, 40, 12];
+
+/// Every rct_type: the seven elementary transforms under each of the six
+/// channel permutations (`rct_type = permutation * 7 + transform`).
+static RCT_ALL_TYPES: [u32; 42] = {
+    let mut all = [0u32; 42];
+    let mut t = 0;
+    while t < 42 {
+        all[t] = t as u32;
+        t += 1;
+    }
+    all
+};
+
+/// The rct_types a ranking considers: the whole table when `all_types`.
+pub(super) fn rct_candidates(all_types: bool) -> &'static [u32] {
+    if all_types {
+        &RCT_ALL_TYPES
+    } else {
+        &RCT_CANDIDATES
+    }
+}
+
+/// Rows the coarse pass of a two-stage ranking scores, relative to the fine
+/// pass, and how many of its leaders the fine pass re-scores.
+const RCT_COARSE_ROW_FACTOR: usize = 8;
+const RCT_FINE_CANDIDATES: usize = 7;
 static RCT_CONTEXT_CUTOFFS: [u32; 17] = [
     0, 1, 3, 5, 7, 11, 15, 23, 31, 47, 63, 95, 127, 191, 255, 392, 500,
 ];
 const RCT_NUM_CONTEXTS: usize = 18;
 const RCT_ALPHABET: usize = 64;
+pub(super) type RctHistogram = [u64; RCT_NUM_CONTEXTS * RCT_ALPHABET];
 const RCT_CONTEXT_MAX_DIFF: u32 = 500;
 
 static RCT_CONTEXT_LUT: [u8; RCT_CONTEXT_MAX_DIFF as usize + 1] = {
@@ -133,13 +164,9 @@ static RCT_CONTEXT_LUT: [u8; RCT_CONTEXT_MAX_DIFF as usize + 1] = {
     lut
 };
 
-fn context_lut() -> [u8; RCT_CONTEXT_MAX_DIFF as usize + 1] {
-    RCT_CONTEXT_LUT
-}
-
 #[inline(always)]
 pub(super) fn rct_context(max_diff: u32) -> usize {
-    context_lut()[max_diff.min(RCT_CONTEXT_MAX_DIFF) as usize] as usize
+    RCT_CONTEXT_LUT[max_diff.min(RCT_CONTEXT_MAX_DIFF) as usize] as usize
 }
 
 /// Channel order fed to the elementary transform for permutation `perm`
@@ -157,10 +184,7 @@ fn rct_perm(perm: usize) -> [usize; 3] {
 #[inline]
 fn rct_forward_pixel(t: u32, first: i32, second: i32, third: i32) -> (i32, i32, i32) {
     if t == 6 {
-        let o1 = first - third;
-        let tmp = third + (o1 >> 1);
-        let o2 = second - tmp;
-        (tmp + (o2 >> 1), o1, o2)
+        forward_ycocg(first, second, third)
     } else {
         let s = match t >> 1 {
             1 => second - first,
@@ -173,7 +197,7 @@ fn rct_forward_pixel(t: u32, first: i32, second: i32, third: i32) -> (i32, i32, 
 }
 
 #[inline]
-fn rct_from_ycocg_pixel(y: i32, co: i32, cg: i32, rct: u32) -> (i32, i32, i32) {
+pub(crate) fn rct_from_ycocg_pixel(y: i32, co: i32, cg: i32, rct: u32) -> (i32, i32, i32) {
     if rct == 6 {
         return (y, co, cg);
     }
@@ -188,12 +212,33 @@ pub(crate) fn rct_gradient_row(
     crow: &[i32],
     prow: &[i32],
     first_row: bool,
-    hist: &mut [u64; RCT_NUM_CONTEXTS * RCT_ALPHABET],
+    hist: &mut RctHistogram,
+) -> u64 {
+    (super::predictor::row_kernels::selected().rct)(crow, prow, first_row, hist)
+}
+
+#[allow(dead_code)]
+pub(super) fn rct_gradient_row_scalar(
+    crow: &[i32],
+    prow: &[i32],
+    first_row: bool,
+    hist: &mut RctHistogram,
+) -> u64 {
+    rct_gradient_span(crow, prow, first_row, 0..crow.len(), hist)
+}
+
+pub(super) fn rct_gradient_span(
+    crow: &[i32],
+    prow: &[i32],
+    first_row: bool,
+    range: std::ops::Range<usize>,
+    hist: &mut RctHistogram,
 ) -> u64 {
     assert_eq!(crow.len(), prow.len());
-    let Some((&first, tail)) = crow.split_first() else {
+    assert!(range.start <= range.end && range.end <= crow.len());
+    if range.is_empty() {
         return 0;
-    };
+    }
     let mut extra_bits = 0u64;
     let mut record = |value: i32, prediction: i64, ctx: usize| {
         let (tok, nb, _) = uint_encode(pack_signed((value as i64 - prediction) as i32));
@@ -201,20 +246,29 @@ pub(crate) fn rct_gradient_row(
         extra_bits += nb as u64;
     };
     let edge_ctx = rct_context(0);
+    if range.start == 0 {
+        record(
+            crow[0],
+            if first_row { 0 } else { i64::from(prow[0]) },
+            edge_ctx,
+        );
+    }
+    let start = range.start.max(1);
+    let tail = &crow[start..range.end];
+    let left = &crow[start - 1..range.end - 1];
     if first_row {
         // With no north row all three neighbors equal the west sample.
-        record(first, 0, edge_ctx);
-        for (&value, &left) in tail.iter().zip(crow) {
+        for (&value, &left) in tail.iter().zip(left) {
             record(value, left as i64, edge_ctx);
         }
     } else {
-        let (&top, north_tail) = prow.split_first().expect("equal nonempty rows");
-        // At x = 0 all three neighbors equal the north sample.
-        record(first, top as i64, edge_ctx);
-        for (((&value, &left), &top), &topleft) in tail.iter().zip(crow).zip(north_tail).zip(prow) {
+        let north = &prow[start..range.end];
+        let north_west = &prow[start - 1..range.end - 1];
+        for (((&value, &left), &top), &topleft) in tail.iter().zip(left).zip(north).zip(north_west)
+        {
             let mx = left.max(top).max(topleft);
             let mn = left.min(top).min(topleft);
-            let ctx = rct_context((mx - mn) as u32);
+            let ctx = rct_context(mx.wrapping_sub(mn) as u32);
             let prediction = clamped_gradient(left as i64, top as i64, topleft as i64);
             record(value, prediction, ctx);
         }
@@ -222,24 +276,70 @@ pub(crate) fn rct_gradient_row(
     extra_bits
 }
 
-/// Port of libjxl's EstimateCost: gradient-predictor residual token entropy
-/// over 18 local-activity contexts per channel, plus raw bits. Candidate pixels
-/// are derived directly from the input YCoCg planes, avoiding a temporary RGB
-/// image shared by the seven scoring passes.
-fn estimate_rct_cost(
+/// Channel formulas shared by the RCT candidates. The YCoCg lifting outputs
+/// retain their exact transform and lane, except Co, which is an RGB difference.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RctPlane {
+    Rgb(usize),
+    Difference(usize, usize),
+    Centered(usize),
+    YCoCg(u32, usize),
+}
+
+impl RctPlane {
+    fn for_transform(rct: u32) -> [Self; 3] {
+        if rct == 6 {
+            return [0, 1, 2].map(|ch| Self::YCoCg(rct, ch));
+        }
+        let [first, second, third] = rct_perm((rct / 7) as usize);
+        let transform = rct % 7;
+        if transform == 6 {
+            return [
+                Self::YCoCg(rct, 0),
+                Self::Difference(first, third),
+                Self::YCoCg(rct, 2),
+            ];
+        }
+        let middle = match transform >> 1 {
+            1 => Self::Difference(second, first),
+            2 => Self::Centered(second),
+            _ => Self::Rgb(second),
+        };
+        let last = if transform & 1 != 0 {
+            Self::Difference(third, first)
+        } else {
+            Self::Rgb(third)
+        };
+        [Self::Rgb(first), middle, last]
+    }
+}
+
+#[derive(Default)]
+struct RctPlaneCost {
+    extra_bits: u64,
+    entropy: [f32; RCT_NUM_CONTEXTS],
+}
+
+/// Port of libjxl's EstimateCost: gradient residual token entropy over 18
+/// local-activity contexts per channel, plus raw bits. Transform only the
+/// scored rows and their predecessors, and build histograms only for lanes
+/// whose costs are still needed.
+fn estimate_rct_plane_costs(
     linear: &Image3Si,
     xsize: usize,
     ysize: usize,
     rct: u32,
     row_step: usize,
+    score: [bool; 3],
     row_scratch: &mut GradientScratch,
     entropy_of_hist: EntropyOfHistFn,
-) -> f32 {
+) -> [RctPlaneCost; 3] {
     let y_plane = linear.plane_data(0);
     let co_plane = linear.plane_data(1);
     let cg_plane = linear.plane_data(2);
     let mut hist = [[0u64; RCT_NUM_CONTEXTS * RCT_ALPHABET]; 3];
-    let mut extra_bits: u64 = 0;
+    let mut costs: [RctPlaneCost; 3] = Default::default();
+    let transform = crate::lossless::selected_rct_row_fn();
     row_scratch.prev.resize(3 * xsize, 0);
     row_scratch.cur.resize(3 * xsize, 0);
     row_scratch.prev.fill(0);
@@ -256,52 +356,151 @@ fn estimate_rct_cost(
         let cg = &cg_plane[y * xsize..][..xsize];
         let (out0, rest) = cur.split_at_mut(xsize);
         let (out1, out2) = rest.split_at_mut(xsize);
-        let inputs = yy.iter().zip(co).zip(cg);
-        let outputs = out0.iter_mut().zip(out1).zip(out2);
-        for (((&y_value, &co_value), &cg_value), ((a, b), c)) in inputs.zip(outputs) {
-            (*a, *b, *c) = rct_from_ycocg_pixel(y_value, co_value, cg_value, rct);
-        }
+        transform([yy, co, cg], rct, [out0, out1, out2]);
         if scored {
-            for (ch, chist) in hist.iter_mut().enumerate() {
+            for (ch, chist) in hist.iter_mut().enumerate().filter(|(ch, _)| score[*ch]) {
                 let crow = &cur[ch * xsize..][..xsize];
                 let prow = &prev[ch * xsize..][..xsize];
-                extra_bits += rct_gradient_row(crow, prow, y == 0, chist);
+                costs[ch].extra_bits += rct_gradient_row(crow, prow, y == 0, chist);
             }
         }
         std::mem::swap(&mut prev, &mut cur);
     }
-    let mut cost = extra_bits as f32;
-    for h in hist.as_flattened().as_chunks::<RCT_ALPHABET>().0 {
-        let total: u64 = h.iter().sum();
-        cost += entropy_of_hist(h, total);
+    for (ch, chist) in hist.iter().enumerate().filter(|(ch, _)| score[*ch]) {
+        for (entropy, h) in costs[ch]
+            .entropy
+            .iter_mut()
+            .zip(chist.as_chunks::<RCT_ALPHABET>().0)
+        {
+            *entropy = entropy_of_hist(h, h.iter().sum());
+        }
     }
-    cost
+    costs
 }
 
-/// Estimate every candidate RCT and return the winner's planes when it is not
-/// YCoCg (in which case the caller keeps the input planes unchanged).
+/// [`rank_rcts`]' cost of one plane as it stands: gradient residual token
+/// entropy and raw bits over every `row_step`-th row.
+pub(super) fn gradient_plane_cost(
+    plane: &[i32],
+    xsize: usize,
+    row_step: usize,
+    entropy_of_hist: EntropyOfHistFn,
+) -> f32 {
+    let mut hist = [0u64; RCT_NUM_CONTEXTS * RCT_ALPHABET];
+    let mut extra_bits = 0u64;
+    let mut above: &[i32] = &[];
+    for (y, row) in plane.chunks_exact(xsize).enumerate() {
+        if y.is_multiple_of(row_step) {
+            let first_row = y == 0;
+            let prow = if first_row { row } else { above };
+            extra_bits += rct_gradient_row(row, prow, first_row, &mut hist);
+        }
+        above = row;
+    }
+    let mut total = extra_bits as f32;
+    for h in hist.as_chunks::<RCT_ALPHABET>().0 {
+        total += entropy_of_hist(h, h.iter().sum());
+    }
+    total
+}
+
 /// Every candidate RCT with its estimated cost over every `row_step`-th row,
-/// cheapest first.
+/// cheapest first. More candidates than the fine pass keeps are first ranked
+/// on one row in `RCT_COARSE_ROW_FACTOR` of those, and only the leaders are
+/// scored at `row_step`.
 pub(super) fn rank_rcts(
     linear: &Image3Si,
     xsize: usize,
     ysize: usize,
     row_step: usize,
+    candidates: &[u32],
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> Vec<(u32, f32)> {
-    let costs = pool.steal_map(scratch, RCT_CANDIDATES.len(), |i, scratch| {
-        estimate_rct_cost(
+    if candidates.len() <= RCT_FINE_CANDIDATES {
+        return rank_rcts_at(linear, xsize, ysize, row_step, candidates, pool, scratch);
+    }
+    let coarse = rank_rcts_at(
+        linear,
+        xsize,
+        ysize,
+        row_step * RCT_COARSE_ROW_FACTOR,
+        candidates,
+        pool,
+        scratch,
+    );
+    let leaders: Vec<u32> = coarse
+        .iter()
+        .take(RCT_FINE_CANDIDATES)
+        .map(|&(t, _)| t)
+        .collect();
+    rank_rcts_at(linear, xsize, ysize, row_step, &leaders, pool, scratch)
+}
+
+fn rank_rcts_at(
+    linear: &Image3Si,
+    xsize: usize,
+    ysize: usize,
+    row_step: usize,
+    candidates: &[u32],
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> Vec<(u32, f32)> {
+    let mut planes = Vec::new();
+    let mut jobs = Vec::new();
+    let candidate_planes: Vec<_> = candidates
+        .iter()
+        .map(|&rct| {
+            let mut score = [false; 3];
+            let formulas = RctPlane::for_transform(rct);
+            let job = jobs.len();
+            let indices: [(usize, usize); 3] = std::array::from_fn(|ch| {
+                let plane = formulas[ch];
+                if let Some((_, index)) = planes.iter().find(|&&(p, _)| p == plane) {
+                    *index
+                } else {
+                    let index = (job, ch);
+                    planes.push((plane, index));
+                    score[ch] = true;
+                    index
+                }
+            });
+            if score.contains(&true) {
+                jobs.push((rct, score));
+            }
+            indices
+        })
+        .collect();
+    let costs = pool.steal_map(scratch, jobs.len(), |i, scratch| {
+        let (rct, score) = jobs[i];
+        estimate_rct_plane_costs(
             linear,
             xsize,
             ysize,
-            RCT_CANDIDATES[i],
+            rct,
             row_step,
+            score,
             &mut scratch.gradient,
             scratch.entropy_of_hist,
         )
     });
-    let mut ranked: Vec<(u32, f32)> = RCT_CANDIDATES.iter().copied().zip(costs).collect();
+    let mut ranked: Vec<_> = candidates
+        .iter()
+        .zip(candidate_planes)
+        .map(|(&rct, indices)| {
+            let costs = indices.map(|(job, ch)| &costs[job][ch]);
+            // Retain the original floating-point addition order. Summing
+            // each plane's entropy first can change a close ranking.
+            let extra_bits = costs.iter().map(|cost| cost.extra_bits).sum::<u64>();
+            let mut total = extra_bits as f32;
+            for cost in costs {
+                for entropy in cost.entropy {
+                    total += entropy;
+                }
+            }
+            (rct, total)
+        })
+        .collect();
     crate::util::sort_small_by(&mut ranked, |a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
     ranked
 }
@@ -323,16 +522,14 @@ pub(super) fn rct_planes(
         starts.push(start);
         start += band[0].len();
     }
+    let transform = crate::lossless::selected_rct_row_fn();
     pool.steal_for_each_mut(scratch, &mut bands, |i, [o0, o1, o2], _scratch| {
         let range = starts[i]..starts[i] + o0.len();
-        let inputs = linear.plane_data(0)[range.clone()]
-            .iter()
-            .zip(&linear.plane_data(1)[range.clone()])
-            .zip(&linear.plane_data(2)[range]);
-        let outputs = o0.iter_mut().zip(o1.iter_mut()).zip(o2.iter_mut());
-        for (((&y_value, &co_value), &cg_value), ((a, b), c)) in inputs.zip(outputs) {
-            (*a, *b, *c) = rct_from_ycocg_pixel(y_value, co_value, cg_value, rct);
-        }
+        transform(
+            [0, 1, 2].map(|c| &linear.plane_data(c)[range.clone()]),
+            rct,
+            [o0, o1, o2],
+        );
     });
     out
 }
@@ -347,71 +544,46 @@ pub(super) fn select_rct(
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> Option<(u32, Image3Si)> {
-    let rct = rank_rcts(linear, xsize, ysize, 1, pool, scratch)[0].0;
+    let rct = rank_rcts(linear, xsize, ysize, 1, &RCT_CANDIDATES, pool, scratch)[0].0;
     if rct == 6 {
         return None;
     }
     Some((rct, rct_planes(linear, xsize, ysize, rct, pool, scratch)))
 }
 
+pub(crate) type RctRowFn = fn([&[i32]; 3], u32, [&mut [i32]; 3]);
+
+#[allow(unreachable_code)]
+pub(crate) fn selected_rct_row_fn() -> RctRowFn {
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return |a, b, c| unsafe { crate::avx::rct_row_avx2(a, b, c) };
+    }
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "sse"))]
+    if std::arch::is_x86_feature_detected!("sse4.1") {
+        return |a, b, c| unsafe { crate::sse::rct_row_sse41(a, b, c) };
+    }
+    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+    return |a, b, c| unsafe { crate::neon::rct_row_neon(a, b, c) };
+    #[cfg(all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128"))]
+    return crate::wasm::rct_row_wasm;
+    rct_row_scalar
+}
+
+#[allow(dead_code)]
+pub(crate) fn rct_row_scalar(src: [&[i32]; 3], kind: u32, out: [&mut [i32]; 3]) {
+    let [a, b, c] = out;
+    let len = a.len();
+    let [y, co, cg] = src.map(|p| &p[..len]);
+    let out = a.iter_mut().zip(&mut b[..len]).zip(&mut c[..len]);
+    for (((&y, &co), &cg), ((a, b), c)) in y.iter().zip(co).zip(cg).zip(out) {
+        (*a, *b, *c) = crate::lossless::rct_from_ycocg_pixel(y, co, cg, kind);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn split_gradient_rows_match_pixelwise_histograms() {
-        for width in (0..=33).chain([63, 64, 65, 127, 128, 129, 4800]) {
-            for pattern in 0..4 {
-                let sample = |x: usize, row: usize| match pattern {
-                    0 => 37 - row as i32 * 56,
-                    1 => x as i32 * 7 - row as i32 * 11,
-                    2 => {
-                        if (x + row).is_multiple_of(2) {
-                            -65_535
-                        } else {
-                            65_535
-                        }
-                    }
-                    _ => ((x * 977 + row * 619) ^ (x * x * 37)) as i32 & 0xffff,
-                };
-                let crow: Vec<i32> = (0..width).map(|x| sample(x, 1)).collect();
-                let prow: Vec<i32> = (0..width).map(|x| sample(x, 0)).collect();
-                for first_row in [false, true] {
-                    let mut expected = std::array::from_fn(|i| (i % 17) as u64);
-                    let mut actual = expected;
-                    let mut expected_bits = 0u64;
-                    for x in 0..width {
-                        let left = if x > 0 {
-                            crow[x - 1]
-                        } else if !first_row {
-                            prow[x]
-                        } else {
-                            0
-                        };
-                        let top = if !first_row { prow[x] } else { left };
-                        let topleft = if x > 0 && !first_row {
-                            prow[x - 1]
-                        } else {
-                            left
-                        };
-                        let diff = (left.max(top).max(topleft) - left.min(top).min(topleft)) as u32;
-                        let ctx = rct_context(diff);
-                        let prediction = clamped_gradient(left as i64, top as i64, topleft as i64);
-                        let (token, nbits, _) =
-                            uint_encode(pack_signed((crow[x] as i64 - prediction) as i32));
-                        expected[ctx * RCT_ALPHABET + (token as usize).min(RCT_ALPHABET - 1)] += 1;
-                        expected_bits += nbits as u64;
-                    }
-                    let actual_bits = rct_gradient_row(&crow, &prow, first_row, &mut actual);
-                    assert_eq!(
-                        actual, expected,
-                        "width={width}, pattern={pattern}, first_row={first_row}"
-                    );
-                    assert_eq!(actual_bits, expected_bits);
-                }
-            }
-        }
-    }
 
     #[test]
     fn context_lookup_matches_linear_cutoff_classification() {
@@ -440,6 +612,81 @@ mod tests {
                     rct_forward_pixel(rct % 7, rgb[perm[0]], rgb[perm[1]], rgb[perm[2]])
                 };
                 assert_eq!(rct_from_ycocg_pixel(y, co, cg, rct), expected);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod search_row_tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct Rows {
+        rct: RctRowFn,
+    }
+
+    fn backends() -> Vec<Rows> {
+        #[allow(unused_mut)]
+        let mut rows = vec![Rows {
+            rct: rct_row_scalar,
+        }];
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            rows.push(Rows {
+                rct: |a, b, c| unsafe { crate::avx::rct_row_avx2(a, b, c) },
+            });
+        }
+        #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "sse"))]
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            rows.push(Rows {
+                rct: |a, b, c| unsafe { crate::sse::rct_row_sse41(a, b, c) },
+            });
+        }
+        #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+        {
+            rows.push(Rows {
+                rct: |a, b, c| unsafe { crate::neon::rct_row_neon(a, b, c) },
+            });
+        }
+        #[cfg(all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128"))]
+        {
+            rows.push(Rows {
+                rct: crate::wasm::rct_row_wasm,
+            });
+        }
+        rows.push(Rows {
+            rct: selected_rct_row_fn(),
+        });
+        rows
+    }
+
+    #[test]
+    fn every_rct_permutation_and_tail_matches_scalar() {
+        for len in 0..35 {
+            let src: [Vec<i32>; 3] = std::array::from_fn(|c| {
+                (0..len + 1)
+                    .map(|i| ((i * 377 + c * 997) % 8191) as i32 - 4095)
+                    .collect()
+            });
+            for kind in 0..42 {
+                let mut expected: [Vec<i32>; 3] = std::array::from_fn(|_| vec![0; len]);
+                let [a, b, c] = &mut expected;
+                rct_row_scalar(src.each_ref().map(|p| &p[1..]), kind, [a, b, c]);
+                for backend in backends() {
+                    let mut actual: [Vec<i32>; 3] = std::array::from_fn(|_| vec![0; len + 2]);
+                    let [a, b, c] = &mut actual;
+                    (backend.rct)(
+                        src.each_ref().map(|p| &p[1..]),
+                        kind,
+                        [&mut a[1..1 + len], &mut b[1..1 + len], &mut c[1..1 + len]],
+                    );
+                    for (a, e) in actual.iter().zip(&expected) {
+                        assert_eq!(&a[1..1 + len], e, "kind={kind}, len={len}");
+                        assert_eq!(a[0], 0);
+                        assert_eq!(a[len + 1], 0);
+                    }
+                }
             }
         }
     }

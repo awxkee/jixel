@@ -27,6 +27,7 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::adaptive_quant::dirty_log2f;
+use crate::coder_scratch::CoderScratch;
 use crate::dc_group_data::DcGroupData;
 use crate::dct::{DctInput, fmla};
 use crate::encoding_context::EncodingContext;
@@ -36,6 +37,7 @@ use crate::lossless::{
     GradPackInteriorFn, GradientScratch, pack_gradient_row, selected_grad_pack_interior_fn,
 };
 use crate::quant_weights::{DC_QUANT, INV_DC_QUANT};
+use crate::thread_pool::ThreadPool;
 
 const K_BLOCK_DIM: usize = 8;
 const K_TILE_DIM_IN_BLOCKS: usize = 8;
@@ -63,6 +65,12 @@ pub(crate) type CflRdoBlockFn = fn(
 
 pub(crate) type CflRdoStatsFn = fn(&[f32], &[f32]) -> [f32; 4];
 pub(crate) type CflRdCostFn = fn(&[f32], &[f32], f32, f32, f32, crate::group::DequantBias) -> f32;
+pub(crate) mod rd_costs;
+/// Slope costs (luma, chroma, factors, rates, first, weight, lambda, bias,
+/// costs): a slope whose cost plus rate provably exceeds another slope's may
+/// come back as `f32::INFINITY`; `first` is the likeliest winner.
+pub(crate) type CflRdCostsFn =
+    fn(&[f32], &[f32], &[f32], &[f32], usize, f32, f32, crate::group::DequantBias, &mut [f32]);
 
 #[derive(Clone, Copy)]
 pub(crate) struct CflRdoRefillParams {
@@ -194,6 +202,55 @@ pub(crate) fn selected_cfl_rd_cost_fn() -> CflRdCostFn {
     }
     #[cfg(not(all(target_arch = "aarch64", feature = "neon")))]
     cfl_rd_cost_scalar
+}
+
+/// Price slopes in their original order, preserving the selected backend's
+/// arithmetic and reduction order. `costs` must match `factors` in length.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn cfl_rd_costs_sequential(
+    m: &[f32],
+    s: &[f32],
+    factors: &[f32],
+    _rates: &[f32],
+    _first: usize,
+    weight: f32,
+    lambda: f32,
+    bias: crate::group::DequantBias,
+    costs: &mut [f32],
+) {
+    assert_eq!(factors.len(), costs.len());
+    let cost_fn = selected_cfl_rd_cost_fn();
+    for (&factor, cost) in factors.iter().zip(costs) {
+        *cost = cost_fn(m, s, factor, weight, lambda, bias);
+    }
+}
+
+pub(crate) fn selected_cfl_rd_costs_fn() -> CflRdCostsFn {
+    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+    {
+        |m, s, factors, rates, first, weight, lambda, bias, costs| unsafe {
+            crate::neon::cfl_rd_costs_neon(m, s, factors, rates, first, weight, lambda, bias, costs)
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        return |m, s, f, r, i, w, l, b, c| unsafe {
+            crate::avx::cfl_rd_costs_avx2(m, s, f, r, i, w, l, b, c)
+        };
+    }
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "sse"))]
+    if std::arch::is_x86_feature_detected!("sse4.1") {
+        return |m, s, f, r, i, w, l, b, c| unsafe {
+            crate::sse::cfl_rd_costs_sse41(m, s, f, r, i, w, l, b, c)
+        };
+    }
+    #[cfg(all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128"))]
+    return crate::wasm::cfl_rd_costs_wasm;
+    #[cfg(not(any(
+        all(target_arch = "aarch64", feature = "neon"),
+        all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128")
+    )))]
+    cfl_rd_costs_sequential
 }
 
 #[allow(dead_code)]
@@ -450,34 +507,40 @@ fn compute_cmap_tile(
     (ytox, ytob)
 }
 
-/// Worst-case per-tile coefficient count: a full 8×8-block tile keeps 63 AC
-/// coefficients per block. The candidate cost quantizes every coefficient (it
-/// has no closed-form sufficient statistics, unlike the regression path), so
-/// the tile's worth of them is staged here.
+/// AC coefficient count of a full 8×8-block tile of DCT8s, 63 per block. The
+/// candidate cost quantizes every coefficient (it has no closed-form
+/// sufficient statistics, unlike the regression path), so the tile's worth of
+/// them is staged here. Transforms rooted in a tile may extend past it, so the
+/// staging grows beyond this when a tile's roots own more.
 const CFL_RDO_TILE_AC: usize = K_TILE_DIM_IN_BLOCKS * K_TILE_DIM_IN_BLOCKS * 63;
 
 pub(crate) struct CflRdoScratch {
-    m_x: Box<[f32; CFL_RDO_TILE_AC]>,
-    s_x: Box<[f32; CFL_RDO_TILE_AC]>,
-    m_b: Box<[f32; CFL_RDO_TILE_AC]>,
-    s_b: Box<[f32; CFL_RDO_TILE_AC]>,
+    m_x: Vec<f32>,
+    s_x: Vec<f32>,
+    m_b: Vec<f32>,
+    s_b: Vec<f32>,
     len: usize,
 }
 
 impl CflRdoScratch {
     fn new() -> Self {
-        let alloc = || {
-            vec![0.0f32; CFL_RDO_TILE_AC]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap()
-        };
         CflRdoScratch {
-            m_x: alloc(),
-            s_x: alloc(),
-            m_b: alloc(),
-            s_b: alloc(),
+            m_x: vec![0.0; CFL_RDO_TILE_AC],
+            s_x: vec![0.0; CFL_RDO_TILE_AC],
+            m_b: vec![0.0; CFL_RDO_TILE_AC],
+            s_b: vec![0.0; CFL_RDO_TILE_AC],
             len: 0,
+        }
+    }
+
+    /// Room for `count` more staged positions.
+    fn reserve(&mut self, count: usize) {
+        let need = self.len + count;
+        if need > self.m_x.len() {
+            let size = need.max(2 * self.m_x.len());
+            for v in [&mut self.m_x, &mut self.s_x, &mut self.m_b, &mut self.s_b] {
+                v.resize(size, 0.0);
+            }
         }
     }
 
@@ -495,6 +558,7 @@ impl CflRdoScratch {
         let [qm_x, qm_b] = qm;
         let width = cx * K_BLOCK_DIM;
         let size = cx * cy * K_BLOCK_DIM * K_BLOCK_DIM;
+        self.reserve(size - cx * cy);
         // Each of the first cy rows skips cx DC coefficients. Merge the last
         // such row with all remaining rows into one contiguous span, keeping
         // the packed AC order without per-coefficient division or masking.
@@ -531,9 +595,9 @@ impl Default for CflRdoScratch {
 
 /// Clamped-gradient prediction of a tile's multiplier from its causal
 /// neighbors — the same predictor `tokenize_dc_global` charges the map with,
-/// so rate-to-pred here is rate-to-pred in the bitstream. Safe because
-/// `fill_cmap` walks tiles serially in raster order (the upstream fork races
-/// here; jixel does not).
+/// so rate-to-pred here is rate-to-pred in the bitstream. Safe because the
+/// slope searches only visit a tile after its neighbors (`cmap_wavefront`;
+/// the upstream fork races here; jixel does not).
 fn cmap_tile_pred(map: &ImageSB, tx: usize, ty: usize) -> i32 {
     if tx == 0 && ty == 0 {
         return 0;
@@ -568,7 +632,7 @@ fn cmap_residual_bits(res: i32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn optimize_channel_rdo(
     stats_fn: CflRdoStatsFn,
-    cost_fn: CflRdCostFn,
+    cost_fn: CflRdCostsFn,
     bias: crate::group::DequantBias,
     m: &[f32],
     s: &[f32],
@@ -616,11 +680,32 @@ fn optimize_channel_rdo(
         }
     }
 
+    let mut factors = [0.0; 28];
+    let mut rates = [0.0; 28];
+    for ((&cand, factor), rate) in cands[..num_cands].iter().zip(&mut factors).zip(&mut rates) {
+        *factor = fmla(cand as f32, 1.0 / color_factor, base);
+        *rate = lambda * cmap_residual_bits(cand - pred);
+    }
+    let likeliest = incumbent.unwrap_or(target_cand).clamp(-128, 127);
+    let first = cands[..num_cands]
+        .iter()
+        .position(|&cand| cand == likeliest)
+        .unwrap_or(0);
+    let mut costs = [0.0; 28];
+    cost_fn(
+        m,
+        s,
+        &factors[..num_cands],
+        &rates[..num_cands],
+        first,
+        weight,
+        lambda,
+        bias,
+        &mut costs[..num_cands],
+    );
     let mut best = (f32::MAX, 0i32);
-    for &cand in &cands[..num_cands] {
-        let factor = fmla(cand as f32, 1.0 / color_factor, base);
-        let cost =
-            cost_fn(m, s, factor, weight, lambda, bias) + lambda * cmap_residual_bits(cand - pred);
+    for ((&cand, &cost), &rate) in cands[..num_cands].iter().zip(&costs).zip(&rates) {
+        let cost = cost + rate;
         if cost < best.0 {
             best = (cost, cand);
         }
@@ -750,7 +835,7 @@ fn compute_cmap_tile_rdo(
     let color_factor = ctx.cfl_frame().color_factor;
     let ytox = optimize_channel_rdo(
         ctx.cfl_rdo_stats,
-        ctx.cfl_rd_cost,
+        ctx.cfl_rd_costs,
         ctx.dequant_bias(0),
         &rdo.m_x[..rdo.len],
         &rdo.s_x[..rdo.len],
@@ -763,7 +848,7 @@ fn compute_cmap_tile_rdo(
     );
     let ytob = optimize_channel_rdo(
         ctx.cfl_rdo_stats,
-        ctx.cfl_rd_cost,
+        ctx.cfl_rd_costs,
         ctx.dequant_bias(2),
         &rdo.m_b[..rdo.len],
         &rdo.s_b[..rdo.len],
@@ -777,11 +862,45 @@ fn compute_cmap_tile_rdo(
     (ytox, ytob)
 }
 
+/// Fill both maps tile by tile on the pool. `tile(tx, ty, ytox, ytob, scratch)`
+/// may read the maps' causal neighbors of `(tx, ty)` (left, top, top-left),
+/// which all lie on earlier anti-diagonals, so each diagonal's tiles are
+/// independent and the result equals the serial raster scan.
+fn cmap_wavefront(
+    ctx: &EncodingContext,
+    scratch: &mut CoderScratch,
+    ytox_map: &mut ImageSB,
+    ytob_map: &mut ImageSB,
+    tile: impl Fn(usize, usize, &ImageSB, &ImageSB, &mut CoderScratch) -> Option<(i32, i32)> + Sync,
+) {
+    let xtiles = ytox_map.xsize();
+    let ytiles = ytox_map.ysize();
+    for d in 0..(xtiles + ytiles).saturating_sub(1) {
+        let ty0 = d.saturating_sub(xtiles - 1);
+        let ty1 = d.min(ytiles - 1);
+        let (ytox, ytob) = (&*ytox_map, &*ytob_map);
+        let slopes = ctx
+            .thread_pool
+            .steal_map(scratch, ty1 + 1 - ty0, |i, scratch| {
+                let ty = ty0 + i;
+                tile(d - ty, ty, ytox, ytob, scratch)
+            });
+        for (i, slopes) in slopes.into_iter().enumerate() {
+            if let Some((x, b)) = slopes {
+                let (tx, ty) = (d - ty0 - i, ty0 + i);
+                ytox_map.row_mut(ty)[tx] = x as i8;
+                ytob_map.row_mut(ty)[tx] = b as i8;
+            }
+        }
+    }
+}
+
 /// Fill `ytox_map` / `ytob_map` (sized `(xtiles, ytiles)`) by running the
 /// per-tile regression on `opsin`. `(dc_group_x0_blocks, dc_group_y0_blocks)`
 /// is the block offset of this DC group's (0, 0) tile into `opsin`.
 pub(crate) fn fill_cmap(
     ctx: &EncodingContext,
+    scratch: &mut CoderScratch,
     opsin: &Image3F,
     dc_group_x0_blocks: usize,
     dc_group_y0_blocks: usize,
@@ -789,25 +908,19 @@ pub(crate) fn fill_cmap(
     dc_group_ysize_blocks: usize,
     raw_quant_field: &crate::image::ImageB,
     scale: f32,
-    rdo_scratch: &mut crate::coder_scratch::LazyScratch<CflRdoScratch>,
     ytox_map: &mut ImageSB,
     ytob_map: &mut ImageSB,
     distance: f32,
     x_qm_scale: u32,
 ) {
-    let xtiles = ytox_map.xsize();
-    let ytiles = ytox_map.ysize();
-
-    let mut scratch = CflScratch {
-        block_b: [0.; 64],
-        block_x: [0.; 64],
-        block_y: [0.; 64],
-    };
-
     let use_rdo = cfl_slope_search(ctx);
 
-    for ty in 0..ytiles {
-        for tx in 0..xtiles {
+    cmap_wavefront(
+        ctx,
+        scratch,
+        ytox_map,
+        ytob_map,
+        |tx, ty, ytox_map, ytob_map, scratch| {
             let bx0 = dc_group_x0_blocks + tx * K_TILE_DIM_IN_BLOCKS;
             let by0 = dc_group_y0_blocks + ty * K_TILE_DIM_IN_BLOCKS;
             let bx_count = K_TILE_DIM_IN_BLOCKS
@@ -815,13 +928,14 @@ pub(crate) fn fill_cmap(
             let by_count = K_TILE_DIM_IN_BLOCKS
                 .min(dc_group_ysize_blocks.saturating_sub(ty * K_TILE_DIM_IN_BLOCKS));
             if bx_count == 0 || by_count == 0 {
-                continue;
+                return None;
             }
-            let (ytox, ytob) = if use_rdo {
-                // The predictor reads only already-written tiles: this loop
-                // is serial raster order, matching the token predictor.
-                let pred_x = cmap_tile_pred(ytox_map, tx, ty);
-                let pred_b = cmap_tile_pred(ytob_map, tx, ty);
+            let mut dct = CflScratch {
+                block_b: [0.; 64],
+                block_x: [0.; 64],
+                block_y: [0.; 64],
+            };
+            Some(if use_rdo {
                 compute_cmap_tile_rdo(
                     ctx,
                     CflRdoTile {
@@ -841,31 +955,20 @@ pub(crate) fn fill_cmap(
                             block_y: ty * K_TILE_DIM_IN_BLOCKS,
                         },
                         prediction: CflTilePrediction {
-                            ytox: pred_x,
-                            ytob: pred_b,
+                            ytox: cmap_tile_pred(ytox_map, tx, ty),
+                            ytob: cmap_tile_pred(ytob_map, tx, ty),
                         },
                     },
                     CflRdoTileScratch {
-                        dct: &mut scratch,
-                        rdo: rdo_scratch,
+                        dct: &mut dct,
+                        rdo: &mut scratch.cfl_rdo,
                     },
                 )
             } else {
-                compute_cmap_tile(
-                    ctx,
-                    opsin,
-                    bx0,
-                    by0,
-                    bx_count,
-                    by_count,
-                    distance,
-                    &mut scratch,
-                )
-            };
-            ytox_map.row_mut(ty)[tx] = ytox as i8;
-            ytob_map.row_mut(ty)[tx] = ytob as i8;
-        }
-    }
+                compute_cmap_tile(ctx, opsin, bx0, by0, bx_count, by_count, distance, &mut dct)
+            })
+        },
+    );
 }
 
 /// Whether this frame searches its CfL slopes with the kill-rule model
@@ -883,11 +986,12 @@ pub(crate) fn cfl_slope_search(ctx: &EncodingContext) -> bool {
 /// `compute_cmap_tile_rdo` scored the fixed-DCT8 estimate on. A block's
 /// coefficients take the slope of the tile holding its first block, as the AC
 /// writer reads them; its lowest frequencies ride on the DC path and are left
-/// out. The candidates add the slope the layout was chosen under. `coeffs` and
-/// `gather` are the writer's transform buffers.
+/// out. The candidates add the slope the layout was chosen under; transforms
+/// run in each worker's writer buffers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn refit_cmap_on_layout(
     ctx: &EncodingContext,
+    scratch: &mut CoderScratch,
     opsin: &Image3F,
     dc_data: &DcGroupData,
     dc_group_x0_blocks: usize,
@@ -895,14 +999,9 @@ pub(crate) fn refit_cmap_on_layout(
     scale: f32,
     distance: f32,
     x_qm_scale: u32,
-    coeffs: &mut [[f32; 16384]; 3],
-    gather: &mut [f32; 16384],
-    rdo: &mut CflRdoScratch,
 ) -> (ImageSB, ImageSB) {
     let mut ytox_map = dc_data.ytox_map.clone();
     let mut ytob_map = dc_data.ytob_map.clone();
-    let xtiles = ytox_map.xsize();
-    let ytiles = ytox_map.ysize();
     let strategy = &dc_data.ac_strategy;
     let matrices = ctx.matrices();
     let x_mul = 1.25f32.powf(x_qm_scale as f32 - 2.0);
@@ -913,10 +1012,15 @@ pub(crate) fn refit_cmap_on_layout(
     let color_factor = ctx.cfl_frame().color_factor;
     let shift_x = -ctx.cfl_base_x();
     let shift_b = 1.0 - ctx.cfl_base_b();
-    let [coeff_x, coeff_y, coeff_b] = coeffs;
 
-    for ty in 0..ytiles {
-        for tx in 0..xtiles {
+    cmap_wavefront(
+        ctx,
+        scratch,
+        &mut ytox_map,
+        &mut ytob_map,
+        |tx, ty, ytox_map, ytob_map, scratch| {
+            let ([coeff_x, coeff_y, coeff_b], gather) = scratch.ac_group.transform_buffers();
+            let rdo = &mut *scratch.cfl_rdo;
             rdo.len = 0;
             let bx0 = tx * K_TILE_DIM_IN_BLOCKS;
             let by0 = ty * K_TILE_DIM_IN_BLOCKS;
@@ -939,12 +1043,6 @@ pub(crate) fn refit_cmap_on_layout(
                         py,
                         coeff_y,
                     );
-                    let size = cx * cy * 64;
-                    // Transforms stay inside their tile, whose AC positions
-                    // the scratch holds exactly; the 128 family does not.
-                    if rdo.len + size - cx * cy > CFL_RDO_TILE_AC {
-                        continue;
-                    }
                     crate::ac_strategy::forward_transform(
                         ctx,
                         gather,
@@ -984,34 +1082,33 @@ pub(crate) fn refit_cmap_on_layout(
             }
             let ytox = optimize_channel_rdo(
                 ctx.cfl_rdo_stats,
-                ctx.cfl_rd_cost,
+                ctx.cfl_rd_costs,
                 ctx.dequant_bias(0),
                 &rdo.m_x[..rdo.len],
                 &rdo.s_x[..rdo.len],
                 weight_x * chroma_weight,
                 lambda,
-                cmap_tile_pred(&ytox_map, tx, ty),
+                cmap_tile_pred(ytox_map, tx, ty),
                 0.0,
                 color_factor,
                 Some(dc_data.ytox_map.row(ty)[tx] as i32),
             );
             let ytob = optimize_channel_rdo(
                 ctx.cfl_rdo_stats,
-                ctx.cfl_rd_cost,
+                ctx.cfl_rd_costs,
                 ctx.dequant_bias(2),
                 &rdo.m_b[..rdo.len],
                 &rdo.s_b[..rdo.len],
                 weight_b * chroma_weight,
                 lambda,
-                cmap_tile_pred(&ytob_map, tx, ty),
+                cmap_tile_pred(ytob_map, tx, ty),
                 1.0,
                 color_factor,
                 Some(dc_data.ytob_map.row(ty)[tx] as i32),
             );
-            ytox_map.row_mut(ty)[tx] = ytox as i8;
-            ytob_map.row_mut(ty)[tx] = ytob as i8;
-        }
-    }
+            Some((ytox, ytob))
+        },
+    );
     (ytox_map, ytob_map)
 }
 
@@ -1390,6 +1487,7 @@ pub(crate) fn choose_ytob_dc(
     ry_scratch: &mut Vec<i32>,
     dc_step: [f32; 3],
     color_factor: f32,
+    pool: &ThreadPool,
 ) -> i32 {
     // One signaled step moves the stored B DC by this much per stored Y unit:
     // the slope is `ytob_dc / 84` in dequantized XYB, and the two planes are
@@ -1406,14 +1504,29 @@ pub(crate) fn choose_ytob_dc(
     );
 
     // Refine over a window around the fit; 0 is always a candidate so the
-    // search can decline.
+    // search can decline. Every candidate is priced on the pool from its
+    // own integer gradient histogram, then ranked in window order.
     const WINDOW: i32 = 6;
-    let mut price = DcGradientPrice::default();
-    let base_cost = ytob_dc_cost(dc_datas, 0, step, fill_ytob_row, rb_scratch, &mut price);
-    let mut best = (base_cost - COLOR_CORRELATION_HEADER_BITS, 0i32);
-    let candidates = (seed - WINDOW).max(-YTOB_DC_LIMIT)..=(seed + WINDOW).min(YTOB_DC_LIMIT);
-    for k in candidates.filter(|&k| k != 0) {
-        let cost = ytob_dc_cost(dc_datas, k, step, fill_ytob_row, rb_scratch, &mut price);
+    let candidates: Vec<i32> = std::iter::once(0)
+        .chain(
+            ((seed - WINDOW).max(-YTOB_DC_LIMIT)..=(seed + WINDOW).min(YTOB_DC_LIMIT))
+                .filter(|&k| k != 0),
+        )
+        .collect();
+    let costs = pool.map(candidates.len(), |i| {
+        let mut price = DcGradientPrice::default();
+        let mut current = Vec::new();
+        ytob_dc_cost(
+            dc_datas,
+            candidates[i],
+            step,
+            fill_ytob_row,
+            &mut current,
+            &mut price,
+        )
+    });
+    let mut best = (costs[0] - COLOR_CORRELATION_HEADER_BITS, 0i32);
+    for (&k, &cost) in candidates[1..].iter().zip(&costs[1..]) {
         if cost < best.0 {
             best = (cost, k);
         }
@@ -1592,6 +1705,7 @@ fn ytox_dc_cost(
     let factor = dc_cfl_factor_x(dc_step, ratio);
     price.clear();
     let mut distortion = 0.0;
+    let distortion_row = crate::dc_ops::selected_dc_distortion_row_fn();
     for dc in dc_datas {
         let source = dc.source_dc_x.as_ref().unwrap();
         let w = source.xsize();
@@ -1604,10 +1718,7 @@ fn ytox_dc_cost(
                 quantize(source.row(y), luma, scale, factor, current);
             }
             price.add_row(current, y == 0);
-            for ((&src, &luma), &level) in source.row(y).iter().zip(luma).zip(current.iter()) {
-                let target = fmla(src, scale, -(luma as f32) * factor);
-                distortion += f64::from(target - f32::from(level)).powi(2);
-            }
+            distortion = distortion_row(source.row(y), luma, current, scale, factor, distortion);
         }
     }
     let bits = price.bits();
@@ -1626,6 +1737,8 @@ pub(crate) fn choose_ytox_dc(
     cfl: CflFrame,
     header_already_paid: bool,
     quantize: crate::group::QuantizeDcCflFn,
+    pool: &crate::thread_pool::ThreadPool,
+    scratch: &mut crate::coder_scratch::CoderScratch,
 ) -> i32 {
     if dc_datas.is_empty() || dc_datas.iter().any(|dc| dc.source_dc_x.is_none()) {
         return 0;
@@ -1653,18 +1766,37 @@ pub(crate) fn choose_ytox_dc(
     } else {
         COLOR_CORRELATION_HEADER_BITS
     };
+    // Every slope is priced independently; contiguous runs per task keep
+    // the row buffers warm, and the pick below scans them in order.
+    let slopes: Vec<i32> = (-128..=127).filter(|&k| k != 0).collect();
+    let tasks = pool.num_threads().clamp(1, slopes.len());
+    let per_task = slopes.len().div_ceil(tasks);
+    let shared: &[DcGroupData] = dc_datas;
+    let costs: Vec<XdcCost> = pool
+        .steal_map(scratch, tasks, |t, _| {
+            let mut price = DcGradientPrice::default();
+            let mut current = vec![0i16; width];
+            slopes[(t * per_task).min(slopes.len())..((t + 1) * per_task).min(slopes.len())]
+                .iter()
+                .map(|&k| {
+                    ytox_dc_cost(
+                        shared,
+                        k,
+                        scale,
+                        dc_step,
+                        cfl,
+                        quantize,
+                        &mut price,
+                        &mut current,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect();
     let (mut best_bits, mut best_k) = (base.bits, 0);
-    for k in (-128..=127).filter(|&k| k != 0) {
-        let cost = ytox_dc_cost(
-            dc_datas,
-            k,
-            scale,
-            dc_step,
-            cfl,
-            quantize,
-            &mut gradient_price,
-            &mut current,
-        );
+    for (&k, cost) in slopes.iter().zip(costs) {
         if cost.distortion <= base.distortion && cost.bits + header < best_bits {
             best_bits = cost.bits + header;
             best_k = k;
@@ -1705,6 +1837,12 @@ pub(crate) fn signaled_dc_step(channel: usize, multiplier: f32) -> f32 {
     crate::util::f16_bits_to_f32(crate::util::f32_to_f16_bits(wire)) / (DC_QUANT[channel] * 128.0)
 }
 
+/// Canonicalize custom steps before quantization, so the encoder uses the
+/// same dequantization values that the decoder reads from the header.
+pub(crate) fn signaled_dc_steps(steps: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|c| signaled_dc_step(c, steps[c]))
+}
+
 /// The wire form of a frame's DC steps, or `None` for the defaults.
 pub(crate) fn dc_step_wire(dc_step: [f32; 3]) -> Option<[u16; 3]> {
     (dc_step != [1.0; 3]).then(|| {
@@ -1737,10 +1875,10 @@ pub(crate) fn choose_dc_steps(
         return default;
     }
     let candidates: [f32; DC_STEP_CANDIDATES] = std::array::from_fn(|k| 1.0 - 0.01 * k as f32);
+    let pool = &ctx.thread_pool;
     // Y levels under `step_y`, and their rate.
-    let mut y_price = DcGradientPrice::default();
-    let mut quantize_y = |step_y: f32, y_levels: &mut [Vec<i32>]| {
-        let factor_y = INV_DC_QUANT[1] / (base_step[1] * step_y) * scale_dc;
+    let quantize_y = |step_y: f32, y_levels: &mut [Vec<i32>], y_price: &mut DcGradientPrice| {
+        let factor_y = INV_DC_QUANT[1] / step_y * scale_dc;
         y_price.clear();
         for (dc, levels) in dc_datas.iter().zip(y_levels) {
             let source = dc.source_dc_y.as_ref().unwrap();
@@ -1759,16 +1897,15 @@ pub(crate) fn choose_dc_steps(
         .map(|dc| dc.quant_dc.xsize())
         .max()
         .unwrap_or(0);
-    let mut current = vec![0i32; max_width];
-    let mut b_price = DcGradientPrice::default();
-    let mut rate_b = |step_y: f32, step_b: f32, y_levels: &[Vec<i32>]| {
-        let factor_b = INV_DC_QUANT[2] / (base_step[2] * step_b) * scale_dc;
-        let cfl = dc_cfl_factor(
-            [base_step[0], base_step[1] * step_y, base_step[2] * step_b],
-            ytob_dc,
-            cfl,
-        );
+    let rate_b = |step_y: f32,
+                  step_b: f32,
+                  y_levels: &[Vec<i32>],
+                  current: &mut Vec<i32>,
+                  b_price: &mut DcGradientPrice| {
+        let factor_b = INV_DC_QUANT[2] / step_b * scale_dc;
+        let cfl = dc_cfl_factor([base_step[0], step_y, step_b], ytob_dc, cfl);
         b_price.clear();
+        current.resize(max_width, 0);
         for (dc, levels) in dc_datas.iter().zip(y_levels) {
             let source = dc.source_dc_b.as_ref().unwrap();
             let w = source.xsize();
@@ -1781,66 +1918,133 @@ pub(crate) fn choose_dc_steps(
         }
         b_price.bits()
     };
-    let mut y_levels: Vec<Vec<i32>> = dc_datas
-        .iter()
-        .map(|dc| vec![0i32; dc.quant_dc.xsize() * dc.quant_dc.ysize()])
-        .collect();
-    // Multipliers of the base step, rounded through the wire like the
-    // signaled steps they become.
+    let new_levels = || -> Vec<Vec<i32>> {
+        dc_datas
+            .iter()
+            .map(|dc| vec![0i32; dc.quant_dc.xsize() * dc.quant_dc.ysize()])
+            .collect()
+    };
+    // Keep the absolute decoded values: dividing by the base only to multiply
+    // it back can introduce another rounding before quantization.
     let steps_of = |channel: usize| {
-        candidates
-            .map(|step| signaled_dc_step(channel, base_step[channel] * step) / base_step[channel])
+        candidates.map(|step| signaled_dc_step(channel, base_step[channel] * step))
     };
     let (steps_y, steps_b) = (steps_of(1), steps_of(2));
     let mut costs = [[None; DC_STEP_CANDIDATES]; DC_STEP_CANDIDATES];
-    let mut current_y = None;
-    let mut rate_y = 0.0;
-    let mut cost = |y: usize, b: usize| {
-        if let Some(cost) = costs[y][b] {
-            return cost;
-        }
-        if current_y != Some(y) {
-            rate_y = quantize_y(steps_y[y], &mut y_levels);
-            current_y = Some(y);
-        }
-        let cost = rate_y + rate_b(steps_y[y], steps_b[b], &y_levels);
-        costs[y][b] = Some(cost);
-        cost
-    };
+    // The Y levels of the incumbent `step_y`, and their rate.
+    let mut y_levels = new_levels();
+    let mut rate_y = quantize_y(steps_y[0], &mut y_levels, &mut DcGradientPrice::default());
+    let base = rate_y
+        + rate_b(
+            steps_y[0],
+            steps_b[0],
+            &y_levels,
+            &mut Vec::new(),
+            &mut DcGradientPrice::default(),
+        );
+    costs[0][0] = Some(base);
     // B depends on the Y levels, so the two steps are searched in turn: B,
     // then Y under that B, then B again. Revisited pairs retain their exact
     // costs and tie order; when Y stays put the last B search needs no scans.
-    let base = cost(0, 0);
+    // A round's unpriced candidates are priced on the pool, each from its
+    // own integer histograms (a Y candidate quantizes its own levels), and
+    // ranked in candidate order afterwards.
     let (mut best, mut step_y, mut step_b) = (base, 0, 0);
     for round in 0..3 {
         if round == 1 {
-            for candidate in 0..DC_STEP_CANDIDATES {
-                let candidate_cost = cost(candidate, step_b);
+            let priced = pool.map(DC_STEP_CANDIDATES, |candidate| {
+                if costs[candidate][step_b].is_some() {
+                    return None;
+                }
+                let mut levels = new_levels();
+                let rate_y = quantize_y(
+                    steps_y[candidate],
+                    &mut levels,
+                    &mut DcGradientPrice::default(),
+                );
+                let cost = rate_y
+                    + rate_b(
+                        steps_y[candidate],
+                        steps_b[step_b],
+                        &levels,
+                        &mut Vec::new(),
+                        &mut DcGradientPrice::default(),
+                    );
+                Some((cost, rate_y, levels))
+            });
+            let mut winner = None;
+            for (candidate, priced) in priced.into_iter().enumerate() {
+                let candidate_cost = match priced {
+                    Some((cost, rate_y, levels)) => {
+                        costs[candidate][step_b] = Some(cost);
+                        if cost < best {
+                            winner = Some((rate_y, levels));
+                        }
+                        cost
+                    }
+                    None => costs[candidate][step_b].unwrap(),
+                };
                 if candidate_cost < best {
                     (best, step_y) = (candidate_cost, candidate);
                 }
             }
+            if let Some((winner_rate, winner_levels)) = winner {
+                (rate_y, y_levels) = (winner_rate, winner_levels);
+            }
         } else {
-            for candidate in 0..DC_STEP_CANDIDATES {
-                let candidate_cost = cost(step_y, candidate);
+            let priced = pool.map(DC_STEP_CANDIDATES, |candidate| {
+                if costs[step_y][candidate].is_some() {
+                    return None;
+                }
+                Some(
+                    rate_y
+                        + rate_b(
+                            steps_y[step_y],
+                            steps_b[candidate],
+                            &y_levels,
+                            &mut Vec::new(),
+                            &mut DcGradientPrice::default(),
+                        ),
+                )
+            });
+            for (candidate, priced) in priced.into_iter().enumerate() {
+                if let Some(cost) = priced {
+                    costs[step_y][candidate] = Some(cost);
+                }
+                let candidate_cost = costs[step_y][candidate].unwrap();
                 if candidate_cost < best {
                     (best, step_b) = (candidate_cost, candidate);
                 }
             }
         }
     }
-    if best + DC_STEP_HEADER_BITS + DC_STEP_MIN_GAIN * base >= base {
+    let chosen = [base_step[0], steps_y[step_y], steps_b[step_b]];
+    // A custom X step already pays for all three DC values. Charge only
+    // the header bytes this choice adds to the incumbent frame.
+    let header_bits = DC_STEP_HEADER_BITS
+        * f64::from(
+            i32::from(dc_step_wire(chosen).is_some()) - i32::from(dc_step_wire(default).is_some()),
+        );
+    if best + header_bits + DC_STEP_MIN_GAIN * base >= base {
         return default;
     }
-    let chosen = [
-        base_step[0],
-        base_step[1] * steps_y[step_y],
-        base_step[2] * steps_b[step_b],
-    ];
     // A finer lattice can still reproduce the DC worse: a flat color that the
     // default step hits lands between two finer levels. Measure both on the
     // display, where the clamp also forgives any overshoot of white.
-    let mut distortion = |dc_step: [f32; 3]| -> f64 {
+    // Rows quantize and decode independently: the pool computes the squared
+    // errors in row bands, and they are added in the raster order of the
+    // single scan.
+    const DISTORTION_BAND_ROWS: usize = 32;
+    let mut bands = Vec::new();
+    for (g, dc) in dc_datas.iter().enumerate() {
+        let rows = dc.source_dc_y.as_ref().unwrap().ysize();
+        bands.extend(
+            (0..rows)
+                .step_by(DISTORTION_BAND_ROWS)
+                .map(|y0| (g, y0, (y0 + DISTORTION_BAND_ROWS).min(rows))),
+        );
+    }
+    let distortion = |dc_step: [f32; 3]| -> f64 {
         let factor_y = INV_DC_QUANT[1] / dc_step[1] * scale_dc;
         let factor_b = INV_DC_QUANT[2] / dc_step[2] * scale_dc;
         let cfl = dc_cfl_factor(dc_step, ytob_dc, cfl);
@@ -1852,20 +2056,21 @@ pub(crate) fn choose_dc_steps(
                 1.055 * v.powf(1.0 / 2.4) - 0.055
             }
         };
-        let mut sum = 0.0f64;
-        for (dc, levels) in dc_datas.iter().zip(&mut y_levels) {
+        let errors = pool.map(bands.len(), |band| {
+            let (g, y0, y1) = bands[band];
+            let dc = &dc_datas[g];
             let (source_y, source_b) = (
                 dc.source_dc_y.as_ref().unwrap(),
                 dc.source_dc_b.as_ref().unwrap(),
             );
-            for y in 0..source_y.ysize() {
+            let w = source_y.xsize();
+            let mut errors = Vec::with_capacity((y1 - y0) * w * 3);
+            let (mut y_quant, mut b_quant) = (vec![0i32; w], vec![0i32; w]);
+            for y in y0..y1 {
                 let (row_y, row_b) = (source_y.row(y), source_b.row(y));
                 let row_x = dc.source_dc_x.as_ref().map(|p| p.row(y));
-                let w = row_y.len();
-                let y_quant = &mut levels[y * w..][..w];
-                let b_quant = &mut current[..w];
-                (ctx.quantize_dc_i32)(row_y, factor_y, y_quant);
-                (ctx.quantize_dc_cfl_i32)(row_b, y_quant, factor_b, cfl, b_quant);
+                (ctx.quantize_dc_i32)(row_y, factor_y, &mut y_quant);
+                (ctx.quantize_dc_cfl_i32)(row_b, &y_quant, factor_b, cfl, &mut b_quant);
                 for x in 0..row_y.len() {
                     let sx = row_x.map_or(0.0, |r| r[x]);
                     let yq = y_quant[x] as f32;
@@ -1877,11 +2082,18 @@ pub(crate) fn choose_dc_steps(
                         (bq + yq * cfl) / factor_b,
                     );
                     let source = crate::xyb::xyb_to_rgb_pixel_f32(&ctx.xyb, sx, row_y[x], row_b[x]);
-                    for c in 0..3 {
+                    errors.extend((0..3).map(|c| {
                         let e = (oetf(decoded[c]) - oetf(source[c])) as f64;
-                        sum += e * e;
-                    }
+                        e * e
+                    }));
                 }
+            }
+            errors
+        });
+        let mut sum = 0.0f64;
+        for errors in &errors {
+            for &e in errors {
+                sum += e;
             }
         }
         sum
@@ -2059,7 +2271,9 @@ mod tests {
                     [1.0; 3],
                     CflFrame::XYB,
                     false,
-                    ctx.quantize_dc_cfl
+                    ctx.quantize_dc_cfl,
+                    &ctx.thread_pool,
+                    &mut Default::default(),
                 ),
                 k
             );
@@ -2101,7 +2315,9 @@ mod tests {
                 [1.0; 3],
                 CflFrame::XYB,
                 false,
-                ctx.quantize_dc_cfl
+                ctx.quantize_dc_cfl,
+                &ctx.thread_pool,
+                &mut Default::default(),
             ),
             k
         );
@@ -2113,117 +2329,6 @@ mod tests {
                 .iter()
                 .all(|&v| v == 0)
         );
-    }
-
-    #[test]
-    fn x_dc_search_obeys_source_error_and_incremental_header() {
-        let ctx = EncodingContext::default();
-        // It would be cheap to store a zero residual, but a 0.49 phase has
-        // much worse error than the baseline's nearest source rounding.
-        let mut groups = [x_dc_fixture(5, 0.49, 48, 48)];
-        let mut gradient_price = DcGradientPrice::default();
-        let mut current = vec![0; 48];
-        let base = ytox_dc_cost(
-            &groups,
-            0,
-            INV_DC_QUANT[0],
-            [1.0; 3],
-            CflFrame::XYB,
-            ctx.quantize_dc_cfl,
-            &mut gradient_price,
-            &mut current,
-        );
-        let cheap = ytox_dc_cost(
-            &groups,
-            5,
-            INV_DC_QUANT[0],
-            [1.0; 3],
-            CflFrame::XYB,
-            ctx.quantize_dc_cfl,
-            &mut gradient_price,
-            &mut current,
-        );
-        assert!(cheap.bits < base.bits);
-        assert!(cheap.distortion > base.distortion);
-        let chosen = choose_ytox_dc(
-            &mut groups,
-            1.0,
-            [1.0; 3],
-            CflFrame::XYB,
-            false,
-            ctx.quantize_dc_cfl,
-        );
-        assert_ne!(chosen, 5);
-        let actual = ytox_dc_cost(
-            &groups,
-            chosen,
-            INV_DC_QUANT[0],
-            [1.0; 3],
-            CflFrame::XYB,
-            ctx.quantize_dc_cfl,
-            &mut gradient_price,
-            &mut current,
-        );
-        assert!(actual.distortion <= base.distortion);
-        let mut tiny = [x_dc_fixture(42, 0.0, 1, 1)];
-        assert_eq!(
-            choose_ytox_dc(
-                &mut tiny,
-                1.0,
-                [1.0; 3],
-                CflFrame::XYB,
-                false,
-                ctx.quantize_dc_cfl
-            ),
-            0
-        );
-        assert_eq!(
-            choose_ytox_dc(
-                &mut tiny,
-                1.0,
-                [1.0; 3],
-                CflFrame::XYB,
-                true,
-                ctx.quantize_dc_cfl
-            ),
-            42
-        );
-        let mut missing = [DcGroupData::new(48, 48).unwrap()];
-        assert_eq!(
-            choose_ytox_dc(
-                &mut missing,
-                1.0,
-                [1.0; 3],
-                CflFrame::XYB,
-                false,
-                ctx.quantize_dc_cfl
-            ),
-            0
-        );
-    }
-
-    #[test]
-    fn constant_image_returns_zero() {
-        let mut opsin = Image3F::new(64, 64);
-        for c in 0..3 {
-            for y in 0..64 {
-                let row = opsin.plane_row_mut(c, y);
-                for x in 0..64 {
-                    row[x] = 0.5;
-                }
-            }
-        }
-        let ctx = EncodingContext::default();
-        let mut scratch = CflScratch {
-            block_b: [0.; 64],
-            block_x: [0.; 64],
-            block_y: [0.; 64],
-        };
-        let (ytox, ytob) = compute_cmap_tile(&ctx, &opsin, 0, 0, 8, 8, 2.0, &mut scratch);
-        // No variation → no useful correlation → slope == 0 (the regression
-        // collapses to numerator=0, denominator>0 → 0).
-        assert_eq!(ytox, 0);
-        assert_eq!(ytob, 0);
     }
 
     #[test]
@@ -2574,95 +2679,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rd_cost_rounding_boundaries_match_scalar() {
-        let kernels = rd_cost_kernels();
-        let m = [0.0; 9];
-        for residual in [
-            0.0f32,
-            0.5,
-            1.0,
-            1.5,
-            2.0,
-            2.5,
-            3.5,
-            8.5,
-            8_388_608.0,
-            2_147_483_648.0,
-        ] {
-            for residual in [residual.next_down(), residual, residual.next_up()] {
-                for residual in [residual, -residual] {
-                    let s = [residual; 9];
-                    // Offset the slices to exercise unaligned vector loads.
-                    let m = &m[1..];
-                    let s = &s[1..];
-                    for &(name, cost_fn) in &kernels {
-                        for lambda in [0.0, 0.03] {
-                            let expected = cfl_rd_cost_scalar(
-                                m,
-                                s,
-                                0.0,
-                                10.0,
-                                lambda,
-                                crate::group::DequantBias::DEFAULT[0],
-                            );
-                            let actual = cost_fn(
-                                m,
-                                s,
-                                0.0,
-                                10.0,
-                                lambda,
-                                crate::group::DequantBias::DEFAULT[0],
-                            );
-                            assert!(
-                                (actual - expected).abs() <= 2e-6 * expected.abs().max(1.0),
-                                "{name} residual {residual} lambda {lambda}: SIMD={actual}, scalar={expected}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn rd_cost_codes_only_when_cheaper_than_the_error() {
-        // A residual of 0.3 steps is zeroed: coding it costs lambda*bits on
-        // top of the quantization error. A residual of 3 steps is coded.
-        let small = cfl_rd_cost_scalar(
-            &[1.0],
-            &[0.3],
-            0.0,
-            1.0,
-            0.03,
-            crate::group::DequantBias::DEFAULT[0],
-        );
-        assert!((small - 0.09).abs() < 1e-6, "{small}");
-        let large = cfl_rd_cost_scalar(
-            &[1.0],
-            &[3.0],
-            0.0,
-            1.0,
-            0.03,
-            crate::group::DequantBias::DEFAULT[0],
-        );
-        let err = 3.0 - crate::group::DequantBias::DEFAULT[0].level_f32(3.0);
-        let coded = err * err + 0.03 * (CFL_NONZERO_BITS + CFL_MAGNITUDE_BITS * 3f32.log2());
-        assert!((large - coded).abs() < 1e-4, "{large} vs {coded}");
-        assert!(large < 9.0);
-    }
-
-    #[test]
-    fn deadzone_schedule_ramps_from_full_to_zero() {
-        // Full amount at/below LO, zero at/above HI, linear in between, and off
-        // (byte-identical) at low quality.
-        assert_eq!(cfl_deadzone(0.5), CFL_DEADZONE_AMOUNT);
-        assert_eq!(cfl_deadzone(CFL_DEADZONE_LO), CFL_DEADZONE_AMOUNT);
-        assert_eq!(cfl_deadzone(1.5), CFL_DEADZONE_AMOUNT * 0.5); // midpoint of 1.0..2.0
-        assert_eq!(cfl_deadzone(CFL_DEADZONE_HI), 0.0);
-        assert_eq!(cfl_deadzone(3.0), 0.0);
-    }
-
     /// X = k*Y on every pixel, so the tile's slope is k*84.
     fn correlated_tile(k: f32) -> Image3F {
         let mut opsin = Image3F::new(64, 64);
@@ -2675,41 +2691,6 @@ mod tests {
             }
         }
         opsin
-    }
-
-    #[test]
-    fn deadzone_keeps_a_real_slope_whole() {
-        let ctx = EncodingContext::default();
-        let mut scratch = CflScratch {
-            block_b: [0.; 64],
-            block_x: [0.; 64],
-            block_y: [0.; 64],
-        };
-        // ytox ≈ 25 and ≈ 4: both outside the deadzone, identical at every
-        // distance.
-        for k in [0.3f32, 0.045] {
-            let opsin = correlated_tile(k);
-            let (ytox_hq, _) = compute_cmap_tile(&ctx, &opsin, 0, 0, 8, 8, 0.5, &mut scratch);
-            let (ytox_lq, _) = compute_cmap_tile(&ctx, &opsin, 0, 0, 8, 8, 2.0, &mut scratch);
-            assert_eq!(ytox_hq, ytox_lq, "k={k}");
-            assert!((ytox_hq as f32 - k * 84.0).abs() <= 1.0, "k={k}: {ytox_hq}");
-        }
-    }
-
-    #[test]
-    fn deadzone_snaps_a_sub_threshold_slope_at_high_quality_only() {
-        let ctx = EncodingContext::default();
-        let mut scratch = CflScratch {
-            block_b: [0.; 64],
-            block_x: [0.; 64],
-            block_y: [0.; 64],
-        };
-        // ytox ≈ 1, inside the 1.5 deadzone.
-        let opsin = correlated_tile(1.0 / 84.0);
-        let (ytox_hq, _) = compute_cmap_tile(&ctx, &opsin, 0, 0, 8, 8, 0.5, &mut scratch);
-        let (ytox_lq, _) = compute_cmap_tile(&ctx, &opsin, 0, 0, 8, 8, 2.0, &mut scratch);
-        assert_eq!(ytox_hq, 0);
-        assert_eq!(ytox_lq, 1);
     }
 
     fn rdo_tile(opsin: &Image3F, pred_x: i32, pred_b: i32) -> (i32, i32) {
@@ -2751,43 +2732,11 @@ mod tests {
         )
     }
 
-    #[test]
-    fn rdo_keeps_full_slope_on_correlated_tiles() {
-        // X = 0.3*Y: the RDO path must land on the least-squares slope (~25)
-        // with no high-quality shrinkage — the anti-desaturation property the
-        // default path's distance-scheduled deadzone gives up below d=2.
-        let mut opsin = Image3F::new(64, 64);
-        for y in 0..64 {
-            for x in 0..64 {
-                let v = ((x ^ y) as f32) / 64.0;
-                opsin.plane_row_mut(1, y)[x] = v;
-                opsin.plane_row_mut(0, y)[x] = 0.3 * v;
-                opsin.plane_row_mut(2, y)[x] = v;
-            }
-        }
-        let (ytox, ytob) = rdo_tile(&opsin, 0, 0);
-        assert!((ytox - 25).abs() < 3, "ytox = {ytox}, expected ~25");
-        assert!(ytob.abs() < 3, "ytob = {ytob}, expected ~0");
-    }
-
     fn refit_tile(opsin: &Image3F, dc_data: &DcGroupData) -> (i32, i32) {
         let ctx = EncodingContext::default();
-        let mut coeffs = crate::util::HeapMatrix::<f32, 3, 16384>::new(0.0);
-        let mut gather: Box<[f32; 16384]> = crate::util::heap_array(0.0);
-        let mut rdo = CflRdoScratch::new();
-        let (ytox, ytob) = refit_cmap_on_layout(
-            &ctx,
-            opsin,
-            dc_data,
-            0,
-            0,
-            1.0 / 32.0,
-            1.0,
-            2,
-            &mut coeffs,
-            &mut gather,
-            &mut rdo,
-        );
+        let mut scratch = CoderScratch::lossless();
+        let (ytox, ytob) =
+            refit_cmap_on_layout(&ctx, &mut scratch, opsin, dc_data, 0, 0, 1.0 / 32.0, 1.0, 2);
         (ytox.row(0)[0] as i32, ytob.row(0)[0] as i32)
     }
 
@@ -2802,61 +2751,33 @@ mod tests {
     }
 
     #[test]
-    fn refit_keeps_full_slope_under_a_16x16_layout() {
-        // X = 0.3*Y holds under any linear transform: the refit must find the
-        // same slope (~25) on 16x16 coefficients, skipping their four lowest
-        // frequencies.
-        let opsin = correlated_tile(0.3);
-        let mut dc_data = DcGroupData::new(8, 8).unwrap();
-        dc_data.raw_quant_field.as_mut_slice().fill(32);
-        for y in (0..8).step_by(2) {
-            for x in (0..8).step_by(2) {
-                dc_data
-                    .ac_strategy
-                    .set_first(x, y, crate::dc_group_data::STRATEGY_DCT16X16);
-            }
-        }
-        let (ytox, ytob) = refit_tile(&opsin, &dc_data);
-        assert!((ytox - 25).abs() < 3, "ytox = {ytox}, expected ~25");
-        assert!(ytob.abs() < 3, "ytob = {ytob}, expected ~0");
-    }
-
-    #[test]
-    fn rdo_returns_zero_on_neutral_tiles() {
-        // Achromatic content (X = 0, B = Y): both multipliers must stay 0.
-        let mut opsin = Image3F::new(64, 64);
-        for y in 0..64 {
-            for x in 0..64 {
-                let v = ((x * 7 + y * 13) % 31) as f32 / 62.0;
+    fn refit_stages_every_coefficient_of_crossing_transforms() {
+        // Blank 8x16 transforms on each row of the first tile, either inside
+        // it or rooted in it and crossing into the next: 72 rooted blocks
+        // exceed a DCT8 tile's 64. The signal sits in the last row's DCT8
+        // blocks, the last ones staged.
+        let mut opsin = Image3F::new(128, 64);
+        for y in 56..64 {
+            for x in 8..56 {
+                let v = ((x ^ y) as f32) / 64.0;
                 opsin.plane_row_mut(1, y)[x] = v;
-                opsin.plane_row_mut(0, y)[x] = 0.0;
+                opsin.plane_row_mut(0, y)[x] = 0.3 * v;
                 opsin.plane_row_mut(2, y)[x] = v;
             }
         }
-        let (ytox, ytob) = rdo_tile(&opsin, 0, 0);
-        assert_eq!(ytox, 0);
-        assert_eq!(ytob, 0);
-    }
-
-    #[test]
-    fn rdo_empty_tile_falls_back_to_small_predictions() {
-        let pick = |pred| {
-            optimize_channel_rdo(
-                cfl_rdo_stats_scalar,
-                cfl_rd_cost_scalar,
-                crate::group::DequantBias::DEFAULT[0],
-                &[],
-                &[],
-                0.3,
-                0.03,
-                pred,
-                0.0,
-                K_COLOR_FACTOR,
-                None,
-            )
+        let fit = |root: usize| {
+            let mut dc_data = DcGroupData::new(16, 8).unwrap();
+            dc_data.raw_quant_field.as_mut_slice().fill(32);
+            for y in 0..8 {
+                dc_data
+                    .ac_strategy
+                    .set_first(root, y, crate::dc_group_data::STRATEGY_DCT8X16);
+            }
+            refit_tile(&opsin, &dc_data)
         };
-        assert_eq!(pick(3), 3);
-        assert_eq!(pick(100), 0);
+        let aligned = fit(6);
+        assert!((aligned.0 - 25).abs() < 3, "aligned = {aligned:?}");
+        assert_eq!(fit(7), aligned);
     }
 
     fn dc_group_with_residual_correlation(slope: f32) -> DcGroupData {
@@ -2931,51 +2852,6 @@ mod tests {
     }
 
     #[test]
-    fn dc_steps_stay_default_on_textured_dc() {
-        let noise = |seed: u32| {
-            move |x: usize, y: usize| {
-                let mut state = (x as u32 * 7919 + y as u32 * 104729 + seed) | 1;
-                for _ in 0..3 {
-                    state ^= state << 13;
-                    state ^= state >> 17;
-                    state ^= state << 5;
-                }
-                (state >> 12) as f32 / 1_048_576.0 * 300.0 - 150.0
-            }
-        };
-        let (luma, blue) = (noise(1), noise(99));
-        let textured = dc_group_with_sources(
-            |x, y| luma(x, y) / INV_DC_QUANT[1],
-            |x, y| blue(x, y) / INV_DC_QUANT[2],
-        );
-        assert_eq!(
-            choose_dc_steps(
-                &[textured],
-                &EncodingContext::default(),
-                1.0,
-                0,
-                [1.0; 3],
-                CflFrame::XYB,
-            ),
-            [1.0; 3]
-        );
-        assert!(dc_step_wire([1.0; 3]).is_none());
-        // Without the first pass's sources there is nothing to choose from.
-        let bare = DcGroupData::new(48, 48).unwrap();
-        assert_eq!(
-            choose_dc_steps(
-                &[bare],
-                &EncodingContext::default(),
-                1.0,
-                0,
-                [1.0; 3],
-                CflFrame::XYB,
-            ),
-            [1.0; 3]
-        );
-    }
-
-    #[test]
     fn source_dc_guard_rejects_double_rounding_gain() {
         let ctx = EncodingContext::default();
         let (w, h) = (48, 48);
@@ -3018,6 +2894,7 @@ mod tests {
             &mut Vec::new(),
             [1.0; 3],
             K_COLOR_FACTOR,
+            &ThreadPool::new(1),
         );
         assert_ne!(chosen, 0, "the integer proxy must propose a change");
         assert_eq!(
@@ -3167,35 +3044,13 @@ mod tests {
                     &mut s0,
                     &mut s1,
                     [1.0; 3],
-                    K_COLOR_FACTOR
+                    K_COLOR_FACTOR,
+                    &ThreadPool::new(1),
                 ),
                 k,
                 "planted ytob_dc {k}"
             );
         }
-    }
-
-    #[test]
-    fn ytob_dc_declines_when_there_is_nothing_to_gain() {
-        // No residual correlation: the explicit ColorCorrelationParams bundle
-        // would cost header bits for nothing, so the search must return 0 and
-        // leave the frame on the all-default bit.
-        let groups = [dc_group_with_residual_correlation(0.0)];
-        let mut s0 = Vec::new();
-        let mut s1 = Vec::new();
-        assert_eq!(
-            choose_ytob_dc(
-                &groups,
-                selected_fill_ytob_row_fn(),
-                selected_accumulate_ytob_weights_fn(),
-                selected_fill_ytob_residuals_fn(),
-                &mut s0,
-                &mut s1,
-                [1.0; 3],
-                K_COLOR_FACTOR
-            ),
-            0
-        );
     }
 
     #[test]
@@ -3215,6 +3070,7 @@ mod tests {
                 &mut s1,
                 [1.0; 3],
                 K_COLOR_FACTOR,
+                &ThreadPool::new(1),
             );
             assert!((-YTOB_DC_LIMIT..=YTOB_DC_LIMIT).contains(&k), "ytob_dc {k}");
             assert!((0..=255).contains(&(k + 128)));

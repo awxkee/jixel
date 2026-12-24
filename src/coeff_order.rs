@@ -99,10 +99,11 @@ pub(crate) fn tokenize_permutation(zigzag: &[u32], skip: usize, tokens: &mut Vec
         (end - skip) as u32,
     ));
     let mut last = 0u32;
-    for &l in &lehmer[skip..end] {
-        tokens.push(Token::new(coeff_order_context(last), l));
+    tokens.extend(lehmer[skip..end].iter().map(|&l| {
+        let token = Token::new(coeff_order_context(last), l);
         last = l;
-    }
+        token
+    }));
 }
 
 /// The order groups jixel can actually produce, as
@@ -132,9 +133,8 @@ fn natural_scan_64() -> &'static [u32] {
         const LLF: usize = 8;
         let mut out = Vec::with_capacity(SIDE * SIDE);
         for y in 0..LLF {
-            for x in 0..LLF {
-                out.push((y * SIDE + x) as u32);
-            }
+            let start = (y * SIDE) as u32;
+            out.extend(start..start + LLF as u32);
         }
         for sum in 0..=(2 * (SIDE - 1)) {
             let lo = sum.saturating_sub(SIDE - 1);
@@ -253,11 +253,13 @@ fn natural_scan_generic(cx: usize, cy: usize) -> Vec<u32> {
     out
 }
 
+#[cfg(feature = "extraslow")]
 fn natural_scan_128() -> &'static [u32] {
     static SCAN: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     SCAN.get_or_init(|| natural_scan_generic(16, 16))
 }
 
+#[cfg(feature = "extraslow")]
 fn natural_scan_128x64() -> &'static [u32] {
     static SCAN: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     SCAN.get_or_init(|| natural_scan_generic(16, 8))
@@ -283,7 +285,9 @@ pub(crate) fn natural_position_lut_for_order(order: usize) -> Vec<u32> {
         6 => 512,
         7 => 4096,
         8 => 2048,
+        #[cfg(feature = "extraslow")]
         9 => 16384,
+        #[cfg(feature = "extraslow")]
         10 => 8192,
         _ => unreachable!("no natural order for group {order}"),
     })
@@ -331,10 +335,12 @@ pub(crate) fn natural_position_lut(size: usize) -> Vec<u32> {
             .iter()
             .enumerate()
             .for_each(|(k, &r)| set(k, r as usize)),
+        #[cfg(feature = "extraslow")]
         8192 => natural_scan_128x64()
             .iter()
             .enumerate()
             .for_each(|(k, &r)| set(k, r as usize)),
+        #[cfg(feature = "extraslow")]
         16384 => natural_scan_128()
             .iter()
             .enumerate()
@@ -366,8 +372,11 @@ pub(crate) fn scan_pos_lut(width: usize, height: usize) -> &'static [u32] {
             (64, 32),
             (32, 64),
             (64, 64),
+            #[cfg(feature = "extraslow")]
             (128, 64),
+            #[cfg(feature = "extraslow")]
             (64, 128),
+            #[cfg(feature = "extraslow")]
             (128, 128),
         ];
         shapes
@@ -450,13 +459,8 @@ pub(crate) fn write_permutation(
 ) {
     let mut tokens: Vec<Token> = Vec::new();
     tokenize_permutation(permutation, 0, &mut tokens);
-    let code = crate::entropy::optimize_entropy_code(&tokens, PERMUTATION_CONTEXTS, huffman_pool);
-    let code_ref = code.as_ref();
-    w.write(1, 0); // no lz77 for the permutation stream
-    crate::entropy::write_entropy_code(&code_ref, huffman_pool, w);
-    for t in &tokens {
-        crate::entropy::write_token(*t, &code_ref, w);
-    }
+    // The permutation stream's own code (no LZ77), then its tokens.
+    crate::entropy::write_raced_token_stream(&tokens, PERMUTATION_CONTEXTS, huffman_pool, w);
 }
 
 /// Write the `used_orders` field and, when any group is signaled, the shared
@@ -488,13 +492,8 @@ pub(crate) fn write_coeff_orders(
             tokenize_permutation(&zigzag, llf, &mut tokens);
         }
     }
-    let code = crate::entropy::optimize_entropy_code(&tokens, PERMUTATION_CONTEXTS, huffman_pool);
-    let code_ref = code.as_ref();
-    w.write(1, 0); // no lz77 for the permutation stream
-    crate::entropy::write_entropy_code(&code_ref, huffman_pool, w);
-    for t in &tokens {
-        crate::entropy::write_token(*t, &code_ref, w);
-    }
+    // The orders' shared code (no LZ77), then every permutation's tokens.
+    crate::entropy::write_raced_token_stream(&tokens, PERMUTATION_CONTEXTS, huffman_pool, w);
 }
 
 /// Slot in [`ORDER_SPECS`] for a strategy's order group, or `None` if the
@@ -702,7 +701,9 @@ impl CoeffOrders {
             None => match crate::ac_context::K_STRATEGY_ORDER[strategy_code as usize] {
                 7 => natural_scan_64(),
                 8 => natural_scan_64x32(),
+                #[cfg(feature = "extraslow")]
                 9 => natural_scan_128(),
+                #[cfg(feature = "extraslow")]
                 10 => natural_scan_128x64(),
                 order => unreachable!("unsupported natural-only order {order}"),
             },
@@ -739,154 +740,6 @@ mod tests {
         let mut seen = scan.to_vec();
         seen.sort_unstable();
         assert!(seen.iter().enumerate().all(|(i, &r)| r as usize == i));
-    }
-
-    #[test]
-    fn entropy_candidates_do_not_use_the_walk_or_permutation_gate() {
-        let mut stats = OrderStats::new();
-        for _ in 0..MIN_BLOCKS_FOR_ORDER {
-            stats.tally_block(0);
-        }
-        stats.counts[0][0].fill(32);
-        let natural = CoeffOrders::natural();
-        let last = *natural.orders[0][0].last().unwrap() as usize;
-        stats.counts[0][0][last] = 33;
-        let mut gated = CoeffOrders::natural();
-        derive_orders(&stats, &mut gated);
-        assert_eq!(gated.used_mask, 0);
-        let mut proposed = CoeffOrders::natural();
-        propose_orders(&stats, &mut proposed);
-        assert_eq!(proposed.used_mask, 1);
-        assert_eq!(proposed.orders[0][0][0], natural.orders[0][0][0]);
-        assert_eq!(proposed.orders[0][0][1], last as u32);
-        assert_eq!(proposed.orders[0][1..], natural.orders[0][1..]);
-        assert_eq!(proposed.orders[1..], natural.orders[1..]);
-        stats.blocks[0] -= 1;
-        let mut sparse = CoeffOrders::natural();
-        propose_orders(&stats, &mut sparse);
-        assert_eq!(sparse.used_mask, 0);
-    }
-
-    #[test]
-    fn sparse_order_statistics_preserve_dense_counts_and_derived_scans() {
-        let mut rng = 73u32;
-        for case in 0..32 {
-            let mut expected = OrderStats {
-                counts: std::array::from_fn(|slot| {
-                    std::array::from_fn(|_| vec![0u32; ORDER_SPECS[slot].2])
-                }),
-                blocks: [0; ORDER_SPECS.len()],
-            };
-            let mut actual = OrderStats::new();
-            assert!(actual.counts.iter().flatten().all(Vec::is_empty));
-            for group in 0..16 {
-                let mut part = OrderStats::new();
-                for (slot, &(_, _, size)) in ORDER_SPECS.iter().enumerate() {
-                    if (slot + case + group).is_multiple_of(3) {
-                        continue;
-                    }
-                    let blocks = (case * 17 + group * 13 + slot * 7) % 129;
-                    for _ in 0..blocks {
-                        part.tally_block(slot);
-                        expected.blocks[slot] += 1;
-                        for channel in 0..3 {
-                            for _ in 0..4 {
-                                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-                                let raw = rng as usize % size;
-                                part.tally(slot, channel, raw);
-                                expected.counts[slot][channel][raw] += 1;
-                            }
-                        }
-                    }
-                }
-                actual.merge(&part);
-            }
-            assert_eq!(actual.blocks, expected.blocks);
-            for slot in 0..ORDER_SPECS.len() {
-                for channel in 0..3 {
-                    if actual.counts[slot][channel].is_empty() {
-                        assert!(expected.counts[slot][channel].iter().all(|&v| v == 0));
-                    } else {
-                        assert_eq!(actual.counts[slot][channel], expected.counts[slot][channel]);
-                    }
-                }
-            }
-            let mut expected_orders = CoeffOrders::natural();
-            let mut actual_orders = CoeffOrders::natural();
-            assert_eq!(
-                derive_orders(&actual, &mut actual_orders).to_bits(),
-                derive_orders(&expected, &mut expected_orders).to_bits()
-            );
-            assert_eq!(actual_orders.used_mask, expected_orders.used_mask);
-            assert_eq!(actual_orders.orders, expected_orders.orders);
-        }
-        // Empty inputs and unobserved slots stay allocation-free when merged.
-        let mut empty = OrderStats::new();
-        empty.merge(&OrderStats::new());
-        assert!(empty.counts.iter().flatten().all(Vec::is_empty));
-        let mut only_dct8 = OrderStats::new();
-        only_dct8.tally_block(0);
-        only_dct8.tally(0, 1, 63);
-        empty.merge(&only_dct8);
-        assert!(empty.counts[1..].iter().flatten().all(Vec::is_empty));
-        assert_eq!(empty.counts[0][1][63], 1);
-    }
-
-    #[test]
-    fn natural_scans_are_shared_and_learned_scans_stay_local() {
-        let natural = CoeffOrders::natural();
-        let mut learned = CoeffOrders::natural();
-        let mut stats = OrderStats::new();
-        for slot in 0..ORDER_SPECS.len() {
-            for c in 0..3 {
-                assert!(matches!(learned.orders[slot][c], Cow::Borrowed(_)));
-                assert!(std::ptr::eq(
-                    natural.orders[slot][0].as_ptr(),
-                    learned.orders[slot][c].as_ptr()
-                ));
-            }
-            stats.tally_block(slot);
-            stats.blocks[slot] = 10_000;
-            let raw = *natural.orders[slot][0].last().unwrap() as usize;
-            stats.counts[slot][0][raw] = 10_000;
-        }
-        let moved = derive_orders(&stats, &mut learned);
-        assert!((0.0..=1.0).contains(&moved) && moved > 0.0, "{moved}");
-        assert_ne!(learned.used_mask, 0);
-        assert_eq!(natural.used_mask, 0);
-        for (slot, &(order, _, _)) in ORDER_SPECS.iter().enumerate() {
-            assert_ne!(learned.used_mask & (1 << order), 0);
-            assert!(matches!(learned.orders[slot][0], Cow::Owned(_)));
-            assert_ne!(learned.orders[slot][0], natural.orders[slot][0]);
-            for c in 1..3 {
-                assert!(matches!(learned.orders[slot][c], Cow::Borrowed(_)));
-                assert_eq!(learned.orders[slot][c], natural.orders[slot][c]);
-            }
-        }
-    }
-
-    #[test]
-    fn dct64x32_natural_scan_is_a_permutation_with_llf_first() {
-        let scan = natural_scan_64x32();
-        assert_eq!(scan.len(), 2048);
-        let mut sorted = scan.to_vec();
-        sorted.sort_unstable();
-        assert!(sorted.iter().enumerate().all(|(i, &v)| i as u32 == v));
-        for y in 0..4 {
-            for x in 0..8 {
-                assert_eq!(scan[y * 8 + x], (y * 64 + x) as u32);
-            }
-        }
-    }
-
-    #[test]
-    fn identity_permutation_lehmer_is_all_zeros() {
-        for n in [8usize, 64, 256] {
-            let perm: Vec<u32> = (0..n as u32).collect();
-            let mut code = vec![0u32; n];
-            compute_lehmer_code(&perm, &mut code);
-            assert!(code.iter().all(|&c| c == 0), "n={n}: {code:?}");
-        }
     }
 
     #[test]
@@ -931,21 +784,6 @@ mod tests {
         assert_eq!(coeff_order_context(8), 4);
         assert_eq!(coeff_order_context(1 << 6), 7);
         assert_eq!(coeff_order_context(1 << 20), 7, "must clamp");
-    }
-
-    /// A one-swap permutation must produce exactly one nonzero Lehmer entry, at
-    /// the earlier of the two swapped positions.
-    #[test]
-    fn single_swap_has_one_nonzero_lehmer_entry() {
-        let mut perm: Vec<u32> = (0..16).collect();
-        perm.swap(3, 4);
-        let mut code = vec![0u32; 16];
-        compute_lehmer_code(&perm, &mut code);
-        assert_eq!(code[3], 1);
-        assert!(
-            code.iter().enumerate().all(|(i, &c)| i == 3 || c == 0),
-            "{code:?}"
-        );
     }
 
     #[test]

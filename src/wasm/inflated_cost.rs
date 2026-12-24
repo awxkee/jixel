@@ -253,168 +253,6 @@ pub(crate) fn rgb_hue_chroma_edge_loss_wasm(
 
 #[inline]
 #[target_feature(enable = "simd128")]
-fn accumulate_gradient_vectors_x4(left: v128, right: v128, sum: v128) -> v128 {
-    let difference = f32x4_sub(right, left);
-    f32x4_add(sum, f32x4_mul(difference, difference))
-}
-
-#[inline]
-#[target_feature(enable = "simd128")]
-fn accumulate_gradient_x4(left: &[f32; 4], right: &[f32; 4], sum: v128) -> v128 {
-    let left = unsafe { v128_load(left.as_ptr().cast()) };
-    let right = unsafe { v128_load(right.as_ptr().cast()) };
-    accumulate_gradient_vectors_x4(left, right, sum)
-}
-
-#[target_feature(enable = "simd128")]
-pub(crate) fn error_gradient_energy_wasm(error: &[f32], width: usize, height: usize) -> f32 {
-    let n = width
-        .checked_mul(height)
-        .expect("gradient plane size overflow");
-    assert!(error.len() >= n);
-    if width == 0 || height == 0 {
-        return 0.0;
-    }
-    let rows = error[..n].chunks_exact(width);
-    let mut sum = f32x4_splat(0.0);
-
-    for row in rows.clone() {
-        let (row4, row_tail) = row.as_chunks::<4>();
-        if row_tail.is_empty() {
-            let (right4, _) = row[1..].as_chunks::<4>();
-            for (left, right) in row4.iter().zip(right4) {
-                sum = accumulate_gradient_x4(left, right, sum);
-            }
-            let left = unsafe { v128_load(row4.last().unwrap().as_ptr().cast()) };
-            sum =
-                accumulate_gradient_vectors_x4(left, i32x4_shuffle::<1, 2, 3, 3>(left, left), sum);
-            continue;
-        }
-        let (left4, tail) = row[..width - 1].as_chunks::<4>();
-        let (right4, right_tail) = row[1..].as_chunks::<4>();
-        for (left, right) in left4.iter().zip(right4) {
-            sum = accumulate_gradient_x4(left, right, sum);
-        }
-        if !tail.is_empty() {
-            let mut left = [0.0; 4];
-            let mut right = [0.0; 4];
-            left[..tail.len()].copy_from_slice(tail);
-            right[..right_tail.len()].copy_from_slice(right_tail);
-            sum = accumulate_gradient_x4(&left, &right, sum);
-        }
-    }
-
-    for (top, bottom) in rows.clone().zip(rows.skip(1)) {
-        let (top4, top_tail) = top.as_chunks::<4>();
-        let (bottom4, bottom_tail) = bottom.as_chunks::<4>();
-        for (top, bottom) in top4.iter().zip(bottom4) {
-            sum = accumulate_gradient_x4(top, bottom, sum);
-        }
-        if !top_tail.is_empty() {
-            let mut top = [0.0; 4];
-            let mut bottom = [0.0; 4];
-            top[..top_tail.len()].copy_from_slice(top_tail);
-            bottom[..bottom_tail.len()].copy_from_slice(bottom_tail);
-            sum = accumulate_gradient_x4(&top, &bottom, sum);
-        }
-    }
-
-    f32x4_extract_lane::<0>(sum)
-        + f32x4_extract_lane::<1>(sum)
-        + f32x4_extract_lane::<2>(sum)
-        + f32x4_extract_lane::<3>(sum)
-}
-
-#[inline]
-#[target_feature(enable = "simd128")]
-fn peak_excess_x4(a: v128, b: v128, source_a: v128, source_b: v128, floor: v128) -> v128 {
-    let error_gradient = f32x4_abs(f32x4_sub(b, a));
-    let source_gradient = f32x4_abs(f32x4_sub(source_b, source_a));
-    let excess = f32x4_max(
-        f32x4_splat(0.0),
-        f32x4_sub(
-            f32x4_sub(error_gradient, f32x4_mul(source_gradient, f32x4_splat(0.5))),
-            floor,
-        ),
-    );
-    f32x4_mul(excess, excess)
-}
-
-#[inline]
-#[target_feature(enable = "simd128")]
-fn horizontal_max_x4(value: v128) -> f32 {
-    f32x4_extract_lane::<0>(value)
-        .max(f32x4_extract_lane::<1>(value))
-        .max(f32x4_extract_lane::<2>(value))
-        .max(f32x4_extract_lane::<3>(value))
-}
-
-#[target_feature(enable = "simd128")]
-pub(crate) fn error_gradient_peak_energy_wasm(
-    error: &[f32],
-    original: &[f32],
-    width: usize,
-    height: usize,
-    floor: f32,
-) -> f32 {
-    let n = width
-        .checked_mul(height)
-        .expect("gradient plane size overflow");
-    assert!(error.len() >= n && original.len() >= n);
-    assert!(floor.is_finite() && floor >= 0.0);
-    if width == 0 || height == 0 {
-        return 0.0;
-    }
-    if !width.is_multiple_of(4) {
-        return crate::inflated_cost::error_gradient_peak_energy_scalar(
-            error, original, width, height, floor,
-        );
-    }
-
-    let floor = f32x4_splat(floor);
-    let zero = f32x4_splat(0.0);
-    let mut total = 0.0f32;
-    for cell_y in (0..height).step_by(4) {
-        for cell_x in (0..width).step_by(4) {
-            let mut max_x = zero;
-            let mut max_y = zero;
-            for y in cell_y..(cell_y + 4).min(height) {
-                let p = y * width + cell_x;
-                let current = unsafe { v128_load(error.as_ptr().add(p).cast()) };
-                let source = unsafe { v128_load(original.as_ptr().add(p).cast()) };
-                let (right, source_right) = if cell_x + 4 < width {
-                    (
-                        unsafe { v128_load(error.as_ptr().add(p + 1).cast()) },
-                        unsafe { v128_load(original.as_ptr().add(p + 1).cast()) },
-                    )
-                } else {
-                    (
-                        i32x4_shuffle::<1, 2, 3, 3>(current, current),
-                        i32x4_shuffle::<1, 2, 3, 3>(source, source),
-                    )
-                };
-                max_x = f32x4_max(
-                    max_x,
-                    peak_excess_x4(current, right, source, source_right, floor),
-                );
-                if y + 1 < height {
-                    let below = unsafe { v128_load(error.as_ptr().add(p + width).cast()) };
-                    let source_below =
-                        unsafe { v128_load(original.as_ptr().add(p + width).cast()) };
-                    max_y = f32x4_max(
-                        max_y,
-                        peak_excess_x4(current, below, source, source_below, floor),
-                    );
-                }
-            }
-            total += horizontal_max_x4(max_x) + horizontal_max_x4(max_y);
-        }
-    }
-    total
-}
-
-#[inline]
-#[target_feature(enable = "simd128")]
 fn combine_error_x4(spatial: &[f32; 4], luma: &[f32; 4], factor: v128, combined: &mut [f32; 4]) {
     let spatial = unsafe { v128_load(spatial.as_ptr().cast()) };
     let luma = unsafe { v128_load(luma.as_ptr().cast()) };
@@ -462,4 +300,92 @@ pub(crate) fn combine_error_wasm(spatial: &[f32], luma: &[f32], factor: f32, com
         combine_error_x4(&spatial, &luma, factor, &mut combined);
         combined_remainder.copy_from_slice(&combined[..combined_remainder.len()]);
     }
+}
+
+/// `f32::round` (ties away from zero) on every lane, signed zeros included.
+#[inline]
+#[target_feature(enable = "simd128")]
+pub(super) fn round_ties_away(x: v128) -> v128 {
+    let sign = v128_and(x, f32x4_splat(-0.0));
+    let truncated = f32x4_trunc(x);
+    let adjust = f32x4_ge(f32x4_abs(f32x4_sub(x, truncated)), f32x4_splat(0.5));
+    let signed_one = v128_or(f32x4_splat(1.0), sign);
+    v128_or(f32x4_add(truncated, v128_and(signed_one, adjust)), sign)
+}
+
+/// The biased, rate-free coefficient error of `recon_quantize_scalar`, bit
+/// for bit: levels round ties away from zero as the scalar quantizer does.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "simd128")]
+pub(crate) fn recon_quantize_error_wasm(
+    coeff: &[f32],
+    inv: &[f32],
+    matrix: &[f32],
+    quant_scale: f32,
+    bias: crate::group::DequantBias,
+    thresholds: &[f32; 4],
+    width: usize,
+    height: usize,
+    half: usize,
+    cx: usize,
+    cy: usize,
+    coeff_error: &mut [f32],
+    _rate_log2_lut: &crate::inflated_cost::RateLog2Lut,
+    _scan_pos: &[u32],
+) -> f32 {
+    let n = width
+        .checked_mul(height)
+        .expect("coefficient size overflow");
+    assert!(width.is_multiple_of(4) && half.is_multiple_of(4));
+    assert!(coeff.len() >= n && inv.len() >= n && matrix.len() >= n && coeff_error.len() >= n);
+    let scale = f32x4_splat(quant_scale);
+    let inv_scale = f32x4_splat(1.0 / quant_scale);
+    let lane_ids = i32x4(0, 1, 2, 3);
+    for (y, (((coeff_row, inv_row), matrix_row), error_row)) in coeff
+        .chunks_exact(width)
+        .zip(inv.chunks_exact(width))
+        .zip(matrix.chunks_exact(width))
+        .zip(coeff_error.chunks_exact_mut(width))
+        .take(height)
+        .enumerate()
+    {
+        let yfix = if y >= height / 2 { 2 } else { 0 };
+        for (chunk_x, (((coeff4, inv4), matrix4), error4)) in coeff_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(inv_row.as_chunks::<4>().0.iter())
+            .zip(matrix_row.as_chunks::<4>().0.iter())
+            .zip(error_row.as_chunks_mut::<4>().0.iter_mut())
+            .enumerate()
+        {
+            let x = chunk_x * 4;
+            let threshold = f32x4_splat(if x >= half {
+                thresholds[yfix + 1]
+            } else {
+                thresholds[yfix]
+            });
+            let coeff_v = unsafe { v128_load(coeff4.as_ptr().cast()) };
+            let inv_v = unsafe { v128_load(inv4.as_ptr().cast()) };
+            let scaled = f32x4_mul(f32x4_mul(inv_v, scale), coeff_v);
+            let keep = f32x4_ge(f32x4_abs(scaled), threshold);
+            let quantized = v128_and(round_ties_away(scaled), keep);
+            let dequantized = super::ac_strategy::wasm_dequantized_level_f32(quantized, bias);
+            let matrix_v = unsafe { v128_load(matrix4.as_ptr().cast()) };
+            let error = f32x4_mul(
+                f32x4_sub(scaled, dequantized),
+                f32x4_mul(matrix_v, inv_scale),
+            );
+            let active = if y < cy && x < cx {
+                i32x4_gt(
+                    i32x4_add(i32x4_splat(x as i32), lane_ids),
+                    i32x4_splat(cx as i32 - 1),
+                )
+            } else {
+                i32x4_splat(-1)
+            };
+            unsafe { v128_store(error4.as_mut_ptr().cast(), v128_and(error, active)) };
+        }
+    }
+    0.0
 }

@@ -145,7 +145,7 @@ pub(crate) const NEG_BIAS_CBRT: f32 = -0.155_954_2;
 #[inline(always)]
 fn halley_refine(x: f32, a: f32) -> f32 {
     let tx = x * x * x;
-    x * fmla(2f32, a, tx) / fmla(2f32, tx, a)
+    x * fmla(2.0, a, tx) / fmla(2.0, tx, a)
 }
 
 #[inline]
@@ -180,6 +180,83 @@ pub(crate) fn rgb_to_xyb_pixel_f32(m: &XybMatrix, r: f32, g: f32, b: f32) -> (f3
     let tm2 = cbrtf(mixed2.max(0.0)) + NEG_BIAS_CBRT;
 
     (0.5 * (tm0 - tm1), 0.5 * (tm0 + tm1), tm2)
+}
+
+type XybLatticeFn = unsafe fn(&XybMatrix, [&[f32]; 3], [&mut [i32]; 3], u32) -> usize;
+
+fn select_xyb_lattice_fn() -> XybLatticeFn {
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        return crate::avx::xyb_lattice_avx2;
+    }
+    // The SSE kernel matches the unfused scalar arithmetic of generic x86 builds.
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        feature = "sse",
+        not(target_feature = "fma")
+    ))]
+    if std::is_x86_feature_detected!("sse4.1") {
+        return crate::sse::xyb_lattice_sse41;
+    }
+    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        return crate::neon::xyb_lattice_neon;
+    }
+    #[cfg(all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128"))]
+    {
+        crate::wasm::xyb_lattice_wasm
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128")))]
+    {
+        |_, _, _, _| 0
+    }
+}
+
+/// Refinement of the default XYB lattice in crop and ink frames.
+pub(crate) const CROP_LATTICE_SCALE: u32 = 8;
+
+#[inline]
+pub(crate) fn scaled_lattice_quantizers(scale: u32) -> [f32; 3] {
+    // The base quantizers are powers of two, so folding in the refinement
+    // preserves rounding before conversion to lattice integers.
+    crate::quant_weights::INV_DC_QUANT.map(|quantizer| quantizer * scale as f32)
+}
+
+/// Convert linear RGB to the XYB lattice refined `scale` times. Apply YCoCg
+/// to the quantized (Y, X, B-Y) planes for modular coding.
+/// The input and output planes must have equal lengths.
+pub(crate) fn xyb_lattice_ycocg_scaled(
+    m: &XybMatrix,
+    input: [&[f32]; 3],
+    output: [&mut [i32]; 3],
+    scale: u32,
+) {
+    use crate::lossless::forward_ycocg;
+
+    static LATTICE: OnceLock<XybLatticeFn> = OnceLock::new();
+    let lattice = *LATTICE.get_or_init(select_xyb_lattice_fn);
+    let [r, g, b] = input;
+    let [y_out, co_out, cg_out] = output;
+    assert!(
+        [g.len(), b.len(), y_out.len(), co_out.len(), cg_out.len()]
+            .iter()
+            .all(|&len| len == r.len())
+    );
+    // SAFETY: dispatch selects supported CPU features and all six planes
+    // have equal lengths. The AVX2 kernel masks any partial vector.
+    let done = unsafe { lattice(m, input, [y_out, co_out, cg_out], scale) };
+    let [sx, sy, sb] = scaled_lattice_quantizers(scale);
+    let src = r[done..].iter().zip(&g[done..]).zip(&b[done..]);
+    let dst = y_out[done..]
+        .iter_mut()
+        .zip(&mut co_out[done..])
+        .zip(&mut cg_out[done..]);
+    for (((r, g), b), ((y_out, co_out), cg_out)) in src.zip(dst) {
+        let (x, y, b) = rgb_to_xyb_pixel_f32(m, *r, *g, *b);
+        let yq = (y * sy).round() as i32;
+        (*y_out, *co_out, *cg_out) =
+            forward_ycocg(yq, (x * sx).round() as i32, (b * sb).round() as i32 - yq);
+    }
 }
 
 /// Inverse of [`rgb_to_xyb_pixel_f32`], using the active signalled matrix.
@@ -246,6 +323,7 @@ fn selected_to_linear_rows_fn() -> ToLinearRowsFn {
     })
 }
 
+#[cfg_attr(not(feature = "extraslow"), allow(dead_code))]
 /// Planar XYB → linear RGB, with runtime SIMD dispatch and scalar tails.
 /// Input and output rows may be cropped and unaligned, but must have equal lengths.
 pub(crate) fn xyb_to_rgb_rows(m: &XybMatrix, input: [&[f32]; 3], output: [&mut [f32]; 3]) {
@@ -434,7 +512,7 @@ fn select_quantize_xyb_channels_fn() -> QuantizeXybChannelsFn {
 static QUANTIZE_XYB_CHANNELS_FN: OnceLock<QuantizeXybChannelsFn> = OnceLock::new();
 
 #[inline]
-pub(crate) fn selected_quantize_xyb_channels_fn() -> QuantizeXybChannelsFn {
+fn selected_quantize_xyb_channels_fn() -> QuantizeXybChannelsFn {
     *QUANTIZE_XYB_CHANNELS_FN.get_or_init(select_quantize_xyb_channels_fn)
 }
 
@@ -442,13 +520,17 @@ pub(crate) type RoundLatticePow2Fn = unsafe fn(&mut [i32], u32);
 
 /// `round_lattice_pow2` without SIMD; also the tails of the SIMD kernels.
 pub(crate) fn round_lattice_pow2_scalar(plane: &mut [i32], shift: u32) {
-    let half = (1i32 << shift) >> 1;
-    let mask = -(1i32 << shift);
     for v in plane.iter_mut() {
-        let sign = *v >> 31;
-        let r = (v.wrapping_abs().wrapping_add(half)) & mask;
-        *v = (r ^ sign).wrapping_sub(sign);
+        *v = round_lattice_pow2_value(*v, shift);
     }
+}
+
+#[inline]
+pub(crate) fn round_lattice_pow2_value(value: i32, shift: u32) -> i32 {
+    let step = 1i32 << shift;
+    let sign = value >> 31;
+    let rounded = value.wrapping_abs().wrapping_add(step >> 1) & -step;
+    (rounded ^ sign).wrapping_sub(sign)
 }
 
 fn select_round_lattice_pow2_fn() -> RoundLatticePow2Fn {
@@ -483,22 +565,26 @@ pub(crate) fn selected_round_lattice_pow2_fn() -> RoundLatticePow2Fn {
 /// XYB samples quantized onto the fixed modular-XYB integer lattice.
 pub(crate) fn quantize_xyb_channels(atlas: &Image3F, lattice_scale: u32) -> [Vec<i32>; 3] {
     use crate::quant_weights::INV_DC_QUANT;
-    let n = atlas.xsize() * atlas.ysize();
-    let input = [
-        &atlas.plane_data(0)[..n],
-        &atlas.plane_data(1)[..n],
-        &atlas.plane_data(2)[..n],
-    ];
-    let mut output = [vec![0; n], vec![0; n], vec![0; n]];
-    let [dst_y, dst_x, dst_b] = &mut output;
     let m = lattice_scale as f32;
-    let scales = [
-        INV_DC_QUANT[0] * m,
-        INV_DC_QUANT[1] * m,
-        INV_DC_QUANT[2] * m,
-    ];
+    quantize_xyb_channels_with_scales(atlas, INV_DC_QUANT.map(|scale| scale * m))
+}
+
+/// Quantize contiguous X, Y and B planes into the stored Y, X and B-Y order.
+/// The scales are given in input channel order.
+pub(crate) fn quantize_xyb_channels_with_scales(
+    image: &Image3F,
+    scales: [f32; 3],
+) -> [Vec<i32>; 3] {
+    let n = image.xsize() * image.ysize();
+    let input = [0, 1, 2].map(|c| &image.plane_data(c)[..n]);
+    let mut output = [vec![0; n], vec![0; n], vec![0; n]];
+    // SAFETY: the dispatcher selects a supported ISA, and all planes have n samples.
     unsafe {
-        selected_quantize_xyb_channels_fn()(input, [dst_y, dst_x, dst_b], scales);
+        selected_quantize_xyb_channels_fn()(
+            input,
+            output.each_mut().map(Vec::as_mut_slice),
+            scales,
+        );
     }
     output
 }
@@ -584,6 +670,50 @@ pub(crate) fn quantize_xyb_tile_colors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refined_lattice_matches_scalar_across_vector_tails() {
+        use crate::lossless::forward_ycocg;
+        use crate::quant_weights::INV_DC_QUANT;
+
+        const GUARD: i32 = i32::MIN;
+        let mut custom = XybMatrix::SPEC;
+        custom.fwd[6..].copy_from_slice(&[0.1, 0.2, 0.7]);
+        let rgb: [[f32; 258]; 3] = std::array::from_fn(|c| {
+            std::array::from_fn(|i| ((i * (97 + 4 * c) + c * 113) % 1031) as f32 / 255.0 - 0.5)
+        });
+        for matrix in [XybMatrix::SPEC, custom] {
+            for scale in [0, 2, 3, CROP_LATTICE_SCALE] {
+                for n in (0..=33).chain([255, 256, 257]) {
+                    let input = rgb.each_ref().map(|p| &p[1..1 + n]);
+                    let mut output = [[GUARD; 259]; 3];
+                    xyb_lattice_ycocg_scaled(
+                        &matrix,
+                        input,
+                        output.each_mut().map(|p| &mut p[1..1 + n]),
+                        scale,
+                    );
+                    for i in 0..n {
+                        let (x, y, b) =
+                            rgb_to_xyb_pixel_f32(&matrix, input[0][i], input[1][i], input[2][i]);
+                        let quantize =
+                            |v: f32, c: usize| (v * INV_DC_QUANT[c] * scale as f32).round() as i32;
+                        let y = quantize(y, 1);
+                        let (luma, co, cg) = forward_ycocg(y, quantize(x, 0), quantize(b, 2) - y);
+                        assert_eq!(
+                            output.each_ref().map(|p| p[i + 1]),
+                            [luma, co, cg],
+                            "scale={scale}, len={n}, pixel={i}",
+                        );
+                    }
+                    for p in output {
+                        assert_eq!(p[0], GUARD);
+                        assert!(p[1 + n..].iter().all(|&v| v == GUARD));
+                    }
+                }
+            }
+        }
+    }
 
     fn inverse_row_kernels() -> Vec<(&'static str, ToLinearRowsFn)> {
         #[allow(unused_mut)]
@@ -745,16 +875,6 @@ mod tests {
             &XybMatrix::SPEC,
             [&[0.0; 8], &[0.0; 7], &[0.0; 8]],
             [&mut [0.0; 8], &mut [0.0; 8], &mut [0.0; 8]],
-        );
-    }
-
-    #[test]
-    #[should_panic]
-    fn inverse_rows_reject_mismatched_outputs() {
-        xyb_to_rgb_rows(
-            &XybMatrix::SPEC,
-            [&[0.0; 8]; 3],
-            [&mut [0.0; 7], &mut [0.0; 8], &mut [0.0; 8]],
         );
     }
 

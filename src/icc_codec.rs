@@ -26,6 +26,7 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+use crate::shared_sort::SharedSort;
 use std::collections::HashMap;
 
 use crate::bit_writer::BitWriter;
@@ -264,10 +265,10 @@ fn predict_and_shuffle(
         return None;
     }
     let start = out.len();
-    for i in 0..num {
+    out.extend((0..num).map(|i| {
         let predicted = linear_predict_icc_value(icc, *pos, i, stride, width, order);
-        out.push(icc[*pos + i].wrapping_sub(predicted));
-    }
+        icc[*pos + i].wrapping_sub(predicted)
+    }));
     *pos += num;
     if width > 1 {
         unshuffle(&mut out[start..], width);
@@ -280,11 +281,12 @@ fn predict_icc_minimal(icc: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(icc.len() + 32);
     encode_varint(icc.len() as u64, &mut out);
     let mut header = icc_initial_header_prediction(icc.len() as u64);
-    let mut header_data = Vec::with_capacity(K_ICC_HEADER_SIZE);
-    for i in 0..K_ICC_HEADER_SIZE.min(icc.len()) {
-        icc_predict_header(icc, &mut header, i);
-        header_data.push(icc[i].wrapping_sub(header[i]));
-    }
+    let header_data: Vec<_> = (0..K_ICC_HEADER_SIZE.min(icc.len()))
+        .map(|i| {
+            icc_predict_header(icc, &mut header, i);
+            icc[i].wrapping_sub(header[i])
+        })
+        .collect();
     let mut commands = Vec::new();
     if icc.len() > K_ICC_HEADER_SIZE {
         encode_varint(0, &mut commands); // no tag list
@@ -313,10 +315,10 @@ fn predict_icc(icc: &[u8]) -> Option<Vec<u8>> {
 
     encode_varint(size as u64, &mut result);
     let mut header = icc_initial_header_prediction(size as u64);
-    for i in 0..K_ICC_HEADER_SIZE.min(size) {
+    data.extend((0..K_ICC_HEADER_SIZE.min(size)).map(|i| {
         icc_predict_header(icc, &mut header, i);
-        data.push(icc[i].wrapping_sub(header[i]));
-    }
+        icc[i].wrapping_sub(header[i])
+    }));
     if size <= K_ICC_HEADER_SIZE {
         encode_varint(0, &mut result); // no commands
         result.extend_from_slice(&data);
@@ -1379,7 +1381,7 @@ fn encode_icc_tokens(enc: &[u8], huffman_pool: &mut Vec<HuffmanNode>) -> BitWrit
             Some((w.bits_written(), config))
         })
         .collect();
-    ranked.sort_by_key(|r| r.0);
+    ranked.shared_sort_by_key(|r| r.0);
     let mut configs: Vec<HybridUintConfig> = ranked.iter().take(2).map(|r| r.1).collect();
 
     let mut prices = evaluate_parse(
@@ -1542,9 +1544,7 @@ mod tests {
                 trc = (offset, data.len());
             }
             body.extend_from_slice(data);
-            while body.len() % 4 != 0 {
-                body.push(0);
-            }
+            body.resize(body.len().next_multiple_of(4), 0);
             offset = K_ICC_HEADER_SIZE + 4 + num_tags * 12 + body.len();
         }
         for tag in [b"gTRC", b"bTRC"] {

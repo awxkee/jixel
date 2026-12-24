@@ -31,7 +31,13 @@
 //! rate-model reconciliation log rely on.
 
 use crate::adaptive_quant::dirty_log2f;
-use crate::entropy::{OwnedEntropyCode, TokenSlice};
+use crate::entropy::{ALPHABET_SIZE, OwnedEntropyCode, TokenSlice};
+use crate::thread_pool::ThreadPool;
+
+/// Price of a symbol the code never saw or cannot express: the estimate
+/// stays finite and the caller's exact coding decides.
+const UNSEEN_ANS_BITS: f32 = crate::entropy::ANS_LOG_TAB_SIZE as f32;
+const UNSEEN_PREFIX_BITS: u8 = 15;
 
 pub(crate) fn estimate_ac_plain_bits<'a, I>(streams: I, code: &OwnedEntropyCode) -> u64
 where
@@ -58,7 +64,7 @@ fn estimate_ac_plain_bits_shared(
                     .iter()
                     .map(|&f| {
                         if f == 0 {
-                            crate::entropy::ANS_LOG_TAB_SIZE as f32
+                            UNSEEN_ANS_BITS
                         } else {
                             crate::entropy::ANS_LOG_TAB_SIZE as f32 - dirty_log2f(f as f32)
                         }
@@ -68,11 +74,19 @@ fn estimate_ac_plain_bits_shared(
             .collect();
         let mut bits = 0.0f64;
         for tokens in streams {
+            // Every stream carries its 32-bit state, empty or not.
+            bits += 32.0;
             tokens.iter().for_each(|t| {
                 let cl = code.context_map[t.context as usize] as usize;
                 let (sym, nbits, _) =
                     crate::entropy::uint_encode_with_config(t.value, code.hybrid_uint_configs[cl]);
-                bits += cost[cl][sym as usize] as f64 + nbits as f64;
+                // A token priced under another stream's code can need a
+                // symbol past its alphabet; it pays the unseen-symbol price.
+                let symbol_bits = cost[cl]
+                    .get(sym as usize)
+                    .copied()
+                    .unwrap_or(UNSEEN_ANS_BITS);
+                bits += symbol_bits as f64 + nbits as f64;
             });
         }
         return bits as u64;
@@ -83,10 +97,112 @@ fn estimate_ac_plain_bits_shared(
             let cl = code.context_map[t.context as usize] as usize;
             let (sym, nbits, _) =
                 crate::entropy::uint_encode_with_config(t.value, code.hybrid_uint_configs[cl]);
-            bits += code.prefix_codes[cl].depths[sym as usize] as u64 + nbits as u64;
+            // A single-symbol code's codeword is empty.
+            let prefix = &code.prefix_codes[cl];
+            let depth = if prefix.single_symbol {
+                0
+            } else {
+                prefix
+                    .depths
+                    .get(sym as usize)
+                    .copied()
+                    .unwrap_or(UNSEEN_PREFIX_BITS)
+            };
+            bits += depth as u64 + nbits as u64;
         });
     }
     bits
+}
+
+/// `estimate_ac_plain_bits` with the streams counted on the pool: a prefix
+/// code's bits are integers and sum in any order; the rANS price is the
+/// per-cluster symbol counts (integers, merged in stream order) times the
+/// cost table, one f64 term per (cluster, symbol) instead of one per token.
+/// That reorders the serial token-order sum by about 1e-6 bit, which the
+/// truncation to whole bits practically never sees (0 of 60 encodes changed
+/// a byte); the result is the same at any thread count.
+pub(crate) fn estimate_ac_plain_bits_pooled(
+    streams: &[TokenSlice<'_>],
+    code: &OwnedEntropyCode,
+    pool: Option<&ThreadPool>,
+) -> u64 {
+    fn map<T: Send>(
+        pool: Option<&ThreadPool>,
+        len: usize,
+        f: impl Fn(usize) -> T + Sync,
+    ) -> Vec<T> {
+        match pool {
+            Some(pool) => pool.map(len, f),
+            None => (0..len).map(f).collect(),
+        }
+    }
+    if code.use_prefix_code {
+        return map(pool, streams.len(), |i| {
+            let mut bits = 0u64;
+            streams[i].iter().for_each(|t| {
+                let cl = code.context_map[t.context as usize] as usize;
+                let (sym, nbits, _) =
+                    crate::entropy::uint_encode_with_config(t.value, code.hybrid_uint_configs[cl]);
+                let prefix = &code.prefix_codes[cl];
+                let depth = if prefix.single_symbol {
+                    0
+                } else {
+                    prefix
+                        .depths
+                        .get(sym as usize)
+                        .copied()
+                        .unwrap_or(UNSEEN_PREFIX_BITS)
+                };
+                bits += depth as u64 + nbits as u64;
+            });
+            bits
+        })
+        .into_iter()
+        .sum();
+    }
+    let num_clusters = code.ans_histograms.len();
+    let counted = map(pool, streams.len(), |i| {
+        let mut counts = vec![0u32; num_clusters * ALPHABET_SIZE];
+        let mut raw_bits = 0u64;
+        streams[i].iter().for_each(|t| {
+            let cl = code.context_map[t.context as usize] as usize;
+            let (sym, nbits, _) =
+                crate::entropy::uint_encode_with_config(t.value, code.hybrid_uint_configs[cl]);
+            if (sym as usize) < ALPHABET_SIZE {
+                counts[cl * ALPHABET_SIZE + sym as usize] += 1;
+            } else {
+                raw_bits += UNSEEN_ANS_BITS as u64;
+            }
+            raw_bits += u64::from(nbits);
+        });
+        (counts, raw_bits)
+    });
+    let mut counts = vec![0u64; num_clusters * ALPHABET_SIZE];
+    let mut raw_bits = 0u64;
+    for (stream_counts, stream_raw_bits) in counted {
+        for (total, count) in counts.iter_mut().zip(stream_counts) {
+            *total += u64::from(count);
+        }
+        raw_bits += stream_raw_bits;
+    }
+    // Every stream carries its 32-bit state, empty or not.
+    let mut bits = 32.0 * streams.len() as f64;
+    for (cl, histogram) in code.ans_histograms.iter().enumerate() {
+        for (sym, &f) in histogram.freqs.iter().enumerate() {
+            let count = counts[cl * ALPHABET_SIZE + sym];
+            if count == 0 {
+                continue;
+            }
+            let cost = if f == 0 {
+                crate::entropy::ANS_LOG_TAB_SIZE as f32
+            } else {
+                crate::entropy::ANS_LOG_TAB_SIZE as f32 - dirty_log2f(f as f32)
+            };
+            bits += count as f64 * cost as f64;
+        }
+    }
+    bits += raw_bits as f64;
+    bits as u64
 }
 
 #[cfg(test)]

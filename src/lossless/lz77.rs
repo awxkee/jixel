@@ -40,21 +40,25 @@ mod window_tests;
 mod write;
 
 pub(super) use entropy::{
-    build_lz_pixel_code, build_lz_pixel_code_opts, build_lz_pixel_code_tails, estimate_coded_bits,
-    estimate_literal_and_run_bits, estimate_literal_and_run_bits_single, estimate_streams_bits,
-    lz77_literals,
+    FastPrefix, build_lz_pixel_code_tails, build_lz_pixel_code_tails_with, estimate_coded_bits,
+    estimate_literal_and_run_bits, estimate_literal_and_run_bits_single,
+    estimate_parsed_streams_bits, estimate_streams_bits,
 };
-pub(super) use priced::{LiteralPrices, MatchPrices, PRICED_MAX_PROBES, lz77_compress_priced};
+pub(crate) use entropy::{build_lz_pixel_code, build_lz_pixel_code_ans, lz77_literals};
+pub(super) use priced::{
+    LiteralPrices, MatchPrices, PRICED_MAX_PROBES, lz77_compress_optimal, lz77_compress_priced,
+};
 pub(super) use write::{
-    write_local_tree_lz77, write_local_tree_lz77_offsets, write_lz_section, write_lz_section_tail,
-    write_tree_lz77,
+    write_literal_ans_chunks, write_local_tree_lz77, write_local_tree_lz77_offsets,
+    write_lz_section_tail, write_lz_token,
 };
+pub(crate) use write::{write_lz_section, write_tree_lz77};
 
 use crate::coder_scratch::{CoderScratch, LzEntropyScratch};
 use crate::entropy::{CompactToken, Token};
 use entropy::estimate_payload_bits;
 
-pub(super) const LZ77_MIN_SYMBOL: u32 = 64;
+pub(crate) const LZ77_MIN_SYMBOL: u32 = 64;
 
 pub(super) const LZ77_MIN_LENGTH: u32 = 3;
 
@@ -96,6 +100,13 @@ pub(crate) struct LzToken {
 }
 
 impl LzToken {
+    /// Moves the token `by` contexts up: a stream tokenized for fewer
+    /// contexts than the tree it is coded under.
+    #[inline]
+    pub(in crate::lossless) fn raise_context(&mut self, by: u32) {
+        self.context += by;
+    }
+
     #[inline]
     fn pixel(context: u32, value: u32) -> Self {
         Self {
@@ -123,7 +134,7 @@ impl LzToken {
 
 /// Token storage used by the LZ entropy passes. Literal streams retain their
 /// wide or compact representation instead of expanding them to LzToken.
-pub(super) trait LzTokenSource: Copy + Sync {
+pub(crate) trait LzTokenSource: Copy + Sync {
     fn as_lz(self) -> LzToken;
 }
 
@@ -154,7 +165,7 @@ impl LzTokenSource for CompactToken {
 /// LZ77, and its context is clustered alone, so its histogram has one
 /// symbol and the decoder fills the channel without reading a symbol.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct ConstantTail {
+pub(crate) struct ConstantTail {
     pub(super) context: u32,
     pub(super) count: usize,
 }
@@ -263,6 +274,7 @@ const RING_ENTRIES_LEN: usize = RING_HASH_SIZE * RING_BUCKET;
 const DEEP_LZ_SCRATCH_WORDS: usize = RING_ENTRIES_LEN + RING_HASH_SIZE + 1;
 
 #[inline]
+#[cfg(test)]
 fn ring_hash<T: LiteralToken>(tokens: &[T], pos: usize) -> usize {
     fingerprint(tokens, pos) as usize & (RING_HASH_SIZE - 1)
 }
@@ -295,6 +307,7 @@ fn ring_insert(entries: &mut [u32], cursors: &mut [u32], h: usize, pos: usize, e
     cursors[h] = (epoch << 16) | wrapped | next as u32;
 }
 
+#[cfg(test)]
 fn find_match_ring<T: LiteralToken>(
     tokens: &[T],
     pos: usize,
@@ -528,15 +541,17 @@ impl RunLzWriter {
                 LZ77_DIST_VALUE,
             ));
         } else {
-            for &context in &self.next_contexts[..copied] {
-                self.out.push(LzToken::pixel(context, token.value));
-            }
+            self.out.extend(
+                self.next_contexts[..copied]
+                    .iter()
+                    .map(|&context| LzToken::pixel(context, token.value)),
+            );
         }
         self.count = 0;
     }
 }
 
-pub(super) fn lz77_compress_for_speed(
+pub(crate) fn lz77_compress_for_speed(
     tokens: &[Token],
     distance_context: u32,
     speed: crate::Speed,
@@ -612,13 +627,18 @@ fn lz77_compress_for_speed_with_parts<T: LiteralToken, const GRAM: usize>(
     // Slow mode's broader candidate selection protects the major Modular
     // alternatives, so do not discard useful 2..10% LZ wins at this local gate.
     let max_candidate_len = run_tokens.len().saturating_mul(98) / 100;
-    if !lz77_compress_with_depth_into_limit_gram::<_, GRAM>(
-        tokens,
-        8,
-        lz_depth,
-        lz_candidate,
-        max_candidate_len,
-    ) {
+    // Even the longest possible copies need a first literal and one token
+    // per window of remaining input.
+    let min_candidate_len = 1 + tokens.len().saturating_sub(1).div_ceil(LZ77_WINDOW);
+    if max_candidate_len < min_candidate_len
+        || !lz77_compress_with_depth_into_limit_gram::<_, GRAM>(
+            tokens,
+            8,
+            lz_depth,
+            lz_candidate,
+            max_candidate_len,
+        )
+    {
         return run_tokens;
     }
     let deep_bits = estimate_payload_bits(
@@ -667,6 +687,14 @@ pub(super) fn lz77_extend_runs<T: LiteralToken>(tokens: &[T], out: &mut Vec<LzTo
         }
         out.push(token);
     }
+}
+
+pub(super) fn run_tokens_in_channels(
+    channels: &[Vec<Token>],
+) -> impl Iterator<Item = LzToken> + '_ {
+    channels
+        .iter()
+        .flat_map(|channel| RunLzTokens::new(channel))
 }
 
 pub(super) fn lz77_compress_runs_channels(channels: Vec<Vec<Token>>) -> Vec<LzToken> {
@@ -790,20 +818,17 @@ fn lz77_compress_with_depth_into_limit_gram<T: LiteralToken, const GRAM: usize>(
     let match_kernel = T::match_kernel();
     let mut i = 0usize;
     while i < tokens.len() {
-        let (match_len, distance) = if GRAM == 3 {
-            find_match_ring(tokens, i, entries, cursors, max_probes, epoch, match_kernel)
-        } else {
-            find_match_ring_hashed(
-                tokens,
-                i,
-                ring_hash_gram::<T, GRAM>(tokens, i),
-                entries,
-                cursors,
-                max_probes,
-                epoch,
-                match_kernel,
-            )
-        };
+        let hash = ring_hash_gram::<T, GRAM>(tokens, i);
+        let (match_len, distance) = find_match_ring_hashed(
+            tokens,
+            i,
+            hash,
+            entries,
+            cursors,
+            max_probes,
+            epoch,
+            match_kernel,
+        );
         let threshold = if distance <= 16 { 4 } else { 5 };
         if match_len >= threshold {
             let distance_value = if distance == 1 {
@@ -819,16 +844,19 @@ fn lz77_compress_with_depth_into_limit_gram<T: LiteralToken, const GRAM: usize>(
             if out.len() > max_output {
                 return false;
             }
-            let mut insert_start = i;
-            if GRAM > 3 {
-                // All grams inside a constant prefix share one bucket. Only
-                // its newest RING_BUCKET entries can survive insertion, so
-                // skip those that would immediately be overwritten. Preserve
-                // every gram crossing the end of the constant prefix.
-                let constant =
-                    1 + match_kernel(&tokens[i..i + match_len - 1], &tokens[i + 1..i + match_len]);
-                insert_start += constant.saturating_sub(GRAM + RING_BUCKET - 1);
-            }
+            // A distance-one copy is a constant run. All grams wholly
+            // inside its constant prefix land in one bucket, where only the
+            // newest RING_BUCKET entries survive. Skip whole revolutions so
+            // the bucket ends with the same cursor and entries.
+            let constant = if distance == 1 {
+                match_len
+            } else if GRAM > 3 {
+                1 + match_kernel(&tokens[i..i + match_len - 1], &tokens[i + 1..i + match_len])
+            } else {
+                0
+            };
+            let overwritten = constant.saturating_sub(GRAM + RING_BUCKET - 1);
+            let insert_start = i + overwritten / RING_BUCKET * RING_BUCKET;
             for pos in insert_start..i + match_len {
                 ring_insert(
                     entries,
@@ -845,13 +873,7 @@ fn lz77_compress_with_depth_into_limit_gram<T: LiteralToken, const GRAM: usize>(
             if out.len() > max_output {
                 return false;
             }
-            ring_insert(
-                entries,
-                cursors,
-                ring_hash_gram::<T, GRAM>(tokens, i),
-                i,
-                epoch,
-            );
+            ring_insert(entries, cursors, hash, i, epoch);
             i += 1;
         }
     }

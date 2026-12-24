@@ -34,19 +34,32 @@
 use crate::Speed;
 
 macro_rules! effort_gates {
-    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
+    (
+        $($(#[$doc:meta])* $name:ident,)* ;
+        $($(#[$xdoc:meta])* $xname:ident,)*
+    ) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) struct Effort {
             $($(#[$doc])* pub(crate) $name: bool,)*
+            $($xname: bool,)*
         }
 
         impl Effort {
-            const NONE: Self = Self { $($name: false,)* };
-            const ALL: Self = Self { $($name: true,)* };
+            const NONE: Self = Self { $($name: false,)* $($xname: false,)* };
+            const ALL: Self = Self { $($name: true,)* $($xname: true,)* };
+
+            $(
+                $(#[$xdoc])*
+                #[cfg_attr(not(feature = "extraslow"), allow(dead_code))]
+                #[inline(always)]
+                pub(crate) const fn $xname(&self) -> bool {
+                    cfg!(feature = "extraslow") && self.$xname
+                }
+            )*
 
             #[cfg(test)]
             fn gates(&self) -> Vec<(&'static str, bool)> {
-                vec![$((stringify!($name), self.$name),)*]
+                vec![$((stringify!($name), self.$name),)* $((stringify!($xname), self.$xname),)*]
             }
         }
     };
@@ -74,8 +87,25 @@ effort_gates! {
     dc_predictor_search,
     /// Chroma DC rounding with frozen residual prices and a pooled rate check.
     dc_rdoq,
+    /// ... refined once more under the written DC tree's contexts, leaf
+    /// predictors and clustered histograms, then re-tokenized under it.
+    dc_rdoq_refit,
     /// Per-image learned DC context tree raced against the static tree.
     dc_learned_tree,
+    /// The DC streams race the second libjxl weighted-predictor preset
+    /// exactly against the default (Fast and up).
+    dc_wp_race,
+    /// The MA-learned DC tree arm under its xlite budget (32 leaves, 64K
+    /// samples, one side predictor, static metadata side).
+    ma_dc_tree_xlite,
+    /// ... under its lite budget (`ma_dc_tree` runs the full budget).
+    ma_dc_tree_lite,
+    /// ... with 400 leaves learned from every DC sample (Medium; large
+    /// screenshots carry it, small DC planes never fill the lite cap).
+    ma_dc_tree_deep,
+    /// ... and fit the parameters by coordinate descent when it wins
+    /// (`dc_wp_fit` races every preset and always fits).
+    dc_wp_fit_on_win,
     /// Per-cluster hybrid-uint config selection.
     huc_select,
     /// Prefix-model AC context clustering (otherwise a coarse context merge).
@@ -85,6 +115,8 @@ effort_gates! {
     wide_clustering,
     /// Fast ANS cluster refinement of the DC and AC codes.
     ans_fast_refine,
+    /// The refined ANS codes race their prefix-coded twins.
+    ans_prefix_race,
     /// Below `ans_recluster`: recluster at distance >= 3 during the fast refinement.
     ans_recluster_coarse,
     /// Rectangular, sub-8x8 (DCT4/AFV/IDENTITY) and leaf-first transform search.
@@ -97,31 +129,40 @@ effort_gates! {
     /// Chroma content analysis and every policy it drives: saturated/pair-B/x-heavy
     /// tables, point chroma, chroma HF protection, pixel-chromacity B steps.
     chroma_policy,
-    /// Closed-loop quant-field refinement on the reconstructed luma (MS-SSIM).
-    aq_closed_loop,
-    /// 128-family transforms placed by the closed loop's exact SSIMULACRA2 arbiter.
-    dct128_loop,
-    /// 16x16 transform layouts (DCT8 quad, DCT16, rectangle pairs) re-chosen by
-    /// the closed loop's exact SSIMULACRA2 arbiter.
-    layout_loop,
     /// Exact DP re-tiling of closed 64x64 tiles over 8/16/32-family pieces at
     /// any 8-pixel origin; skipped where `layout_loop` re-chooses layouts exactly.
+    /// Where it installs its layout, the rerank's downgrade and upgrade passes
+    /// are skipped: the DP covers both.
     layout_retile,
+    /// 32-family pieces (strips, 32x16/16x32, 32x32) in the `layout_retile` DP;
+    /// otherwise it re-tiles over DCT8, pairs and 16x16 only.
+    layout_retile_32,
+    /// After the aligned `layout_retile` pass, passes on half-tile-shifted
+    /// grids whose pieces may cross the 64px CfL tiles (the format only
+    /// fences the 256px group). libjxl and jxl-rs decode them exactly;
+    /// jxl-oxide 0.12 applies CfL per tile and deviates on crossing pieces.
+    /// Also drives the shifted passes of the coefficient-model DP.
+    layout_crossing,
+    /// The two axis-shifted grids after the diagonal one of `layout_crossing`.
+    layout_crossing_axes,
     /// Coefficient-model DP re-tiling of the merge search's tiles over DCT8,
     /// pairs and 16x16 at any 8-pixel origin; superseded by `layout_retile`.
     layout_dp_coefficient,
+    /// The coefficient-model DP also places pairs and 16x16 squares off the
+    /// 16-pixel grid (otherwise only inside aligned 2x2 quads).
+    layout_dp_unaligned,
     cfl_rdo,
     /// Frame-constant EPF strength and pass count fitted on the final
     /// reconstruction by the luma proxy.
     epf_fit,
     yellow_opsin,
+    /// A refine pass re-quantizes every group on custom coefficient orders
+    /// with RDOQ under the first pass's token prices.
     coeff_orders,
-    /// Race frequency-derived coefficient orders against natural scans using
-    /// serialized permutation headers and final entropy-coded AC streams.
-    coeff_order_entropy_race,
-    /// Re-tokenize on the custom orders before pricing RDOQ however little
-    /// the scans moved (otherwise only past `RDOQ_FRESH_PRICES_MIN_SCAN_MOVE`).
-    rdoq_fresh_prices,
+    /// RDOQ by a beam of backward paths (otherwise one greedy pass).
+    rdoq_beam,
+    /// RDOQ by the count-banded trellis (over `rdoq_beam`).
+    rdoq_trellis,
     ac_ctx_plan,
     ma_dc_tree,
     /// Luma-error-compensated B DC targets and, per chroma channel, a 2x finer
@@ -130,16 +171,16 @@ effort_gates! {
     /// Frame-level X DC chroma-from-luma search on the unrounded source,
     /// under the final luma levels and DC quantization steps.
     dc_x_cfl,
-    /// Rank B DC CfL slopes with weighted prediction in pooled WP-error contexts.
-    dc_cfl_weighted,
     ans_refine,
-    /// Broader final hybrid-uint and ANS-table search.
-    ans_exhaustive,
     /// Below `ans_refine`: recluster at every distance (otherwise from d=3).
     ans_recluster,
     lossy_modular_auto,
     splines,
     patches_default,
+    /// Lossy encodes turn `EncodeConfig::patches` on in its lite form
+    /// (glyph and tile patches without the lattice search; no templates, no
+    /// patch EPF) at this speed.
+    patches_lite_default,
     /// `EncodeConfig::ink_layer` is on by default at this speed.
     ink_layer_default,
     /// `EncodeConfig::vector_layers` is on by default at this speed.
@@ -156,12 +197,16 @@ effort_gates! {
     lz_deep,
     /// ANS, per-cluster hybrid-uint selection and refined clustering for LZ streams.
     lz_refined_entropy,
-    /// Price every hybrid-uint candidate under its fully searched ANS table.
-    lz_exhaustive_entropy,
-    /// Broader cost-aware LZ77 parses alongside the normal stream candidates.
-    lz_priced_search,
+    /// Lossless frames code a large rectangle repeated far away once, on a
+    /// reference frame placed twice by patches (see `find_lossless_copies`).
+    lossless_copies,
+    /// Lossless frames whose content repeats past a 256-px group's reach
+    /// take 512 or 1024 px groups (see `far_repeat_layout`).
+    far_repeat_layout,
     predictor_search,
     rct_search,
+    /// RCT ranking covers all 42 rct_types (otherwise cjxl -e7's seven).
+    rct_all_types,
     /// RCT ranking scores every row (otherwise one row in `RCT_DENSE_ROW_STEP`).
     rct_every_row,
     /// RCT ranking scores one row in `RCT_DENSE_ROW_STEP` (otherwise one in
@@ -179,18 +224,23 @@ effort_gates! {
     palette_dual,
     /// Meta-adaptive learned trees and the candidate-frame race.
     learned_tree,
-    /// Coarse-learn comparison of the palette and RGB sources and the RCT runner-up.
+    /// ... on frames whose samples sit in one plane (gray, or RGB with
+    /// R = G = B) also without `learned_tree`: one plane costs a third of
+    /// the learn, and the fixed contexts miss screentone and halftone.
+    flat_chroma_tree,
+    /// Coarse-learn comparison of the palette and RGB sources.
     tree_rank,
-    /// Ranking learns of every WP preset.
-    tree_rank_deep,
     /// 8M/16M-sample final tree learn.
     tree_dense_sampling,
     /// 2M-sample tree learn (otherwise 512K).
     tree_full_sampling,
+    /// The final tree learns of a lossy encode's lossless layer frames (ink,
+    /// crop, vector and atlas frames) take the 2M-sample budget while the
+    /// ranking learns keep the tier's: these frames are a small share of the
+    /// encode and on graphics up to a third of its bytes.
+    layer_full_final_sampling,
     /// Learn under both the 1024 px and the 256 px group layouts.
     tree_dual_layout,
-    /// Final RCT tree learns score more predictors on each side of a split.
-    tree_wide_side_preds,
     /// Final learns of sub-sampled sources keep the full leaf budget and split
     /// candidates (otherwise `MA_LITE_MAX_LEAVES` and `MA_LITE_CANDIDATES`).
     tree_deep_final,
@@ -198,56 +248,163 @@ effort_gates! {
     /// ranking stage's sample set when it matches their own).
     tree_fresh_final_samples,
     tree_global_palette,
+    /// Channels using only some of their levels code the ranks of those
+    /// levels under one Palette transform each (`LevelCompaction`).
+    level_compaction,
+    /// The global palette's index order by the cheap estimate races the
+    /// coarse learn's best other order: complete estimates under the first
+    /// layout, then complete frames when those are close.
+    palette_order_race,
+    /// A frame of 4097 to 16384 colors learns a global palette beside its
+    /// other sources (`OrderRace::large`).
+    palette_large,
     tree_group_palette,
     tree_ctx_v1,
     /// Gradient and photo-like rectangles of a screenshot as cropped frames
     /// of their own (`region_frames`).
     region_frames,
+    /// A squeezed extra channel codes its AC groups through the frame's global
+    /// tree beside the DC tree, raced against their local trees.
+    extra_global_tree,
+    ;
+    // --- ExtraSlow only: always off without the `extraslow` feature ---
+    /// Closed-loop quant-field refinement on the reconstructed luma (MS-SSIM).
+    aq_closed_loop,
+    /// Per-coefficient polish of the settled frame against the exact
+    /// SSIMULACRA2 and ColorVideoVDP states (`coef_polish`).
+    coef_polish,
+    /// Lossy-modular luma residuals polished against the exact SSIMULACRA2
+    /// and ColorVideoVDP states (`lossy_modular::polish`).
+    lm_residual_polish,
+    /// 128-family transforms placed by the closed loop's exact SSIMULACRA2 arbiter.
+    dct128_loop,
+    /// 16x16 transform layouts (DCT8 quad, DCT16, rectangle pairs) re-chosen by
+    /// the closed loop's exact SSIMULACRA2 arbiter.
+    layout_loop,
+    /// The same loop also re-chooses aligned 32x32 sites among their family:
+    /// DCT32, the 32x16 and 16x32 pairs, and quads of DCT16, 32x8 or 8x32.
+    layout_loop_32,
+    /// Race frequency-derived coefficient orders against natural scans using
+    /// serialized permutation headers and final entropy-coded AC streams.
+    coeff_order_entropy_race,
+    /// Rank B DC CfL slopes with weighted prediction in pooled WP-error contexts.
+    dc_cfl_weighted,
+    /// Re-tokenize on the custom orders before pricing RDOQ however little
+    /// the scans moved (otherwise only past `RDOQ_FRESH_PRICES_MIN_SCAN_MOVE`).
+    rdoq_fresh_prices,
+    /// Broader final hybrid-uint and ANS-table search.
+    ans_exhaustive,
+    /// Price every hybrid-uint candidate under its fully searched ANS table.
+    lz_exhaustive_entropy,
+    /// Broader cost-aware LZ77 parses alongside the normal stream candidates.
+    lz_priced_search,
+    /// The priced LZ77 parse is a shortest path over token positions
+    /// (otherwise greedy: the best match at each position).
+    lz_optimal_parse,
+    /// Ranking learns of every WP preset.
+    tree_rank_deep,
+    /// The VarDCT DC streams race libjxl's four weighted-predictor presets
+    /// exactly, then fit the parameters from the winner by coordinate
+    /// descent on a proxy and price the fit exactly.
+    dc_wp_fit,
+    /// Final RCT tree learns score more predictors on each side of a split.
+    tree_wide_side_preds,
+    /// One EM step on the MA-learned DC tree: leaves re-pick their predictor
+    /// under the clustered histograms and the winning arm is priced again
+    /// (−0.012 % at Slow for +5..13 % time, so ExtraSlow only).
+    ma_dc_repick,
 }
 
-const ULTRAFAST: Effort = Effort::NONE;
+static ULTRAFAST: Effort = Effort {
+    dc_learned_tree: true,
+    ans_fast_refine: true,
+    ..Effort::NONE
+};
 
-const FASTEST: Effort = Effort {
+static FASTEST: Effort = Effort {
+    // --- modular (lossless) ---
+    rct_search: true,
+    local_palette_predictors: true,
+    // --- VarDCT ---
     square_merges: true,
+    merge_32: true,
+    merge_busy_quads: true,
+    layout_dp_coefficient: true,
     dc_predictor_search: true,
+    ma_dc_tree_xlite: true,
     ac_prefix_clustering: true,
     ..ULTRAFAST
 };
 
-const FAST: Effort = Effort {
+static FAST: Effort = Effort {
     full_threads: true,
     square_merges: true,
     merge_32: true,
     merge_busy_quads: true,
     quant_refine: true,
     layout_dp_coefficient: true,
+    layout_dp_unaligned: true,
+    layout_crossing: true,
     pixel_chromacity_x: true,
     cfl_ycbcr_rdo: true,
     dc_predictor_search: true,
     dc_learned_tree: true,
+    dc_wp_race: true,
+    ma_dc_tree_xlite: true,
+    ma_dc_tree_lite: true,
     huc_select: true,
     ac_prefix_clustering: true,
     wide_clustering: true,
     ans_fast_refine: true,
+    ans_prefix_race: true,
     ans_recluster_coarse: true,
     rct_search: true,
     local_palette_predictors: true,
     flat_wp_contexts: true,
+    flat_chroma_tree: true,
+    level_compaction: true,
+    coeff_orders: true,
     ..Effort::NONE
 };
 
-const MEDIUM: Effort = Effort {
-    full_rerank: false,
-    layout_retile: false,
-    learned_rate: false,
-    tree_full_sampling: false,
-    ..MEDIUM_SLOW
+static MEDIUM: Effort = Effort {
+    layout_crossing: true,
+    layout_crossing_axes: true,
+    cfl_rdo: true,
+    yellow_opsin: true,
+    rdoq_beam: true,
+    chroma_policy: true,
+    fine_mosaic: true,
+    dc_rdoq: true,
+    dc_rdoq_refit: true,
+    dc_wp_race: true,
+    ma_dc_tree_deep: true,
+    chroma_dc_squeeze: true,
+    dc_x_cfl: true,
+    ink_layer_default: true,
+    patches_lite_default: true,
+    clip_continuation: true,
+    lz_deep: true,
+    lz_refined_entropy: true,
+    lossless_copies: true,
+    far_repeat_layout: true,
+    predictor_search: true,
+    rct_dense_rows: true,
+    wp_search: true,
+    local_palette_select: true,
+    palette_dual: true,
+    learned_tree: true,
+    tree_rank: true,
+    layer_full_final_sampling: true,
+    tree_global_palette: true,
+    palette_large: true,
+    tree_group_palette: true,
+    ..FAST
 };
 
-const MEDIUM_SLOW: Effort = Effort {
+static MEDIUM_SLOW: Effort = Effort {
+    layout_retile_32: false,
     vector_layers_default: false,
-    clip_continuation: false,
-    epf_fit: false,
     ac_ctx_plan: false,
     lossy_modular_auto: false,
     splines: false,
@@ -257,27 +414,35 @@ const MEDIUM_SLOW: Effort = Effort {
     tree_ctx_v1: false,
     tree_deep_final: false,
     tree_fresh_final_samples: false,
+    palette_order_race: false,
     patches_default: false,
     region_frames: false,
     ..SLOW
 };
 
-const SLOW: Effort = Effort {
+static SLOW: Effort = Effort {
     aq_closed_loop: false,
+    coef_polish: false,
+    lm_residual_polish: false,
     dct128_loop: false,
     layout_loop: false,
+    layout_loop_32: false,
     coeff_order_entropy_race: false,
     dc_cfl_weighted: false,
     rdoq_fresh_prices: false,
     ans_exhaustive: false,
     lz_exhaustive_entropy: false,
     lz_priced_search: false,
+    lz_optimal_parse: false,
     tree_rank_deep: false,
+    dc_wp_fit: false,
     tree_wide_side_preds: false,
+    ma_dc_repick: false,
     ..Effort::ALL
 };
 
-const EXTRASLOW: Effort = Effort::ALL;
+#[cfg(feature = "extraslow")]
+static EXTRASLOW: Effort = Effort::ALL;
 
 impl Speed {
     pub(crate) const fn effort(self) -> &'static Effort {
@@ -288,7 +453,10 @@ impl Speed {
             Speed::Medium => &MEDIUM,
             Speed::MediumSlow => &MEDIUM_SLOW,
             Speed::Slow => &SLOW,
+            #[cfg(feature = "extraslow")]
             Speed::ExtraSlow => &EXTRASLOW,
+            #[cfg(not(feature = "extraslow"))]
+            Speed::ExtraSlow => &SLOW,
         }
     }
 }

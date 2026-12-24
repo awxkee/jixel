@@ -37,11 +37,14 @@ use super::lz77::{
     write_lz_section_tail, write_tree_lz77,
 };
 use super::ma_encoding::tokenize_ma_rect;
-use super::ma_learning::{finish_ma_candidate, ma_leaf_price, ma_learn_params, with_ma_prune};
+use super::ma_learning::{
+    finish_ma_candidate, ma_leaf_price, ma_learn_params, with_index_first, with_ma_prune,
+    with_value_tree,
+};
 use super::ma_sampling::{ma_channel_sample_count, sample_channel_ma};
 use super::ma_source::{
-    LearnedCandidate, MA_MAX_LEAVES, MA_MIN_NODE_SAMPLES, MaPlacement, MaSource, MaTransform,
-    ac_stream_id, with_ma_pixels,
+    LearnedCandidate, MA_MIN_NODE_SAMPLES, MaPlacement, MaSource, MaTransform, ac_stream_id,
+    with_ma_pixels,
 };
 use super::ma_streams::{
     LZ_LITERAL_ALTERNATIVE_MAX_RATIO, VARIANT_WRITE_TOLERANCE, priced_tree_streams,
@@ -70,15 +73,17 @@ const LOCAL_TREE_TARGET_SAMPLES: usize = 1 << 20;
 /// workers.
 const LOCAL_TREE_LEARN_LANES: usize = 4;
 
-/// Local trees are tried when the global tree grew to at least half its
-/// leaf budget and still codes the frame under `LOCAL_TREE_MAX_BITS_PER_VALUE`
-/// bits per value: many contexts, most of them near-deterministic, is the
-/// profile that keeps gaining from denser sampling (IDE screenshot 0.30 b/v
-/// at 4095 leaves: −8%, its patched frame 0.27 b/v at 3773 leaves; a
-/// Buddhabrot render 0.74: −1%; photos 2.2–2.8: −1..0%; a mostly flat
-/// screenshot at 743 leaves: +0.6%; every attempt costs ~2× encode time).
-pub(super) const LOCAL_TREE_MIN_GLOBAL_LEAVES: usize = MA_MAX_LEAVES / 2;
-
+/// Local trees are tried when the global tree codes the frame under this
+/// many bits per value: near-deterministic contexts are the profile that
+/// keeps gaining from denser sampling. Screenshot frames measure 0.03–0.24
+/// at any leaf count (513–4095), a Buddhabrot render 1.0, photos 1.6–3.4.
+/// The frame then takes, per AC group, the smaller of its global-tree and
+/// local-tree section, so flat screenshots whose all-local frame loses
+/// (+13..+17 % at 256-px groups) still gain from the groups that win:
+/// screenshots −0.8..−5.0 % at 1.2–2.3× encode time, everything above the
+/// bound untouched. (The former floor of half the leaf budget skipped
+/// those frames; a whole-image constant-block screen flag instead fires on
+/// illustrations and manga for no gain at 1.5–1.9×.)
 pub(super) const LOCAL_TREE_MAX_BITS_PER_VALUE: f64 = 0.5;
 
 /// Local per-group learned trees: every AC group section carries its own
@@ -94,6 +99,7 @@ pub(super) const LOCAL_TREE_MAX_BITS_PER_VALUE: f64 = 0.5;
 /// order, or `None` when the source has a global stream.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_local_tree_sections(
+    frame_kind: crate::patches::ModularFrameKind<'_>,
     speed: crate::Speed,
     source: &MaSource<'_>,
     placement: &[MaPlacement],
@@ -119,8 +125,8 @@ pub(super) fn write_local_tree_sections(
     let max_candidates = source.max_candidates();
     let leaf_offsets = matches!(source.transform, MaTransform::Rct(_));
     let group_rect = |group_index: usize| {
-        let x0 = (group_index % xsize_groups) * gdim;
-        let y0 = (group_index / xsize_groups) * gdim;
+        let x0 = (group_index % xsize_groups) * source.group_columns(gdim);
+        let y0 = (group_index / xsize_groups) * source.group_rows(gdim);
         (x0, y0)
     };
 
@@ -141,7 +147,8 @@ pub(super) fn write_local_tree_sections(
             let group_values: usize = sampled()
                 .map(|p| {
                     let ch = &source.channels[p.channel];
-                    gdim.min(ch.w - x0) * gdim.min(ch.h - y0)
+                    source.group_columns(gdim).min(ch.w - x0)
+                        * source.group_rows(gdim).min(ch.h - y0)
                 })
                 .sum();
             let mut stride = group_values.div_ceil(target).max(1);
@@ -151,14 +158,18 @@ pub(super) fn write_local_tree_sections(
             let capacity = sampled()
                 .map(|p| {
                     let ch = &source.channels[p.channel];
-                    ma_channel_sample_count(gdim.min(ch.w - x0), gdim.min(ch.h - y0), stride)
+                    ma_channel_sample_count(
+                        source.group_columns(gdim).min(ch.w - x0),
+                        source.group_rows(gdim).min(ch.h - y0),
+                        stride,
+                    )
                 })
                 .sum();
             let mut samples = MaSamples::with_capacity(capacity);
             for p in sampled() {
                 let ch = &source.channels[p.channel];
-                let gw = gdim.min(ch.w - x0);
-                let gh = gdim.min(ch.h - y0);
+                let gw = source.group_columns(gdim).min(ch.w - x0);
+                let gh = source.group_rows(gdim).min(ch.h - y0);
                 let refs = source.ref_planes(placement, p, x0, y0);
                 with_ma_pixels!(ch, |pixels| sample_channel_ma(
                     |y| &pixels[(y0 + y) * ch.w + x0..][..gw],
@@ -183,27 +194,33 @@ pub(super) fn write_local_tree_sections(
             // only those rows; the dense learner can partition the full set
             // in place instead of allocating a second full set and indices.
             let offsets = (leaf_offsets && max_leaves > 1).then(|| MaSamples {
-                props: samples.props.iter().step_by(4).copied().collect(),
+                props: samples.props.sampled(4),
                 tok: samples.tok.iter().step_by(4).copied().collect(),
                 val: Vec::new(),
             });
-            let params = with_ma_prune(
-                ma_learn_params(
-                    min_symbol,
-                    max_leaves,
-                    max_candidates,
-                    stride as f64,
-                    use_wp,
-                    !leaf_offsets,
+            let params = with_index_first(
+                with_value_tree(
+                    with_ma_prune(
+                        ma_learn_params(
+                            min_symbol,
+                            max_leaves,
+                            max_candidates,
+                            stride as f64,
+                            use_wp,
+                            !leaf_offsets,
+                        ),
+                        stride as f64,
+                    ),
+                    source.value_tree,
                 ),
-                stride as f64,
+                source.index_first_depth(),
             );
             let leaf_price = ma_leaf_price(&params, stride as f64);
             let tree = learn_ma_tree_in_place(&mut samples, params, pool, scratch);
             drop(samples);
             let mut cand = finish_ma_candidate(tree, stride as f64, leaf_price);
             if let Some(offsets) = offsets {
-                cand.set_leaf_offsets(offsets.props.iter().zip(&offsets.tok));
+                cand.set_leaf_offsets(&offsets, 1);
             }
             cand
         },
@@ -233,7 +250,8 @@ pub(super) fn write_local_tree_sections(
                 .iter()
                 .map(|p| {
                     let ch = &source.channels[p.channel];
-                    gdim.min(ch.w - x0) * gdim.min(ch.h - y0)
+                    source.group_columns(gdim).min(ch.w - x0)
+                        * source.group_rows(gdim).min(ch.h - y0)
                 })
                 .sum();
             let mut toks = RawTokens::with_capacity(num_values);
@@ -241,8 +259,10 @@ pub(super) fn write_local_tree_sections(
             for p in placement {
                 let ch = &source.channels[p.channel];
                 if ch.constant.is_some() {
-                    tail = cands_ref[group_index]
-                        .constant_tail(gdim.min(ch.w - x0), gdim.min(ch.h - y0));
+                    tail = cands_ref[group_index].constant_tail(
+                        source.group_columns(gdim).min(ch.w - x0),
+                        source.group_rows(gdim).min(ch.h - y0),
+                    );
                     continue;
                 }
                 tokenize_ma_rect(
@@ -252,8 +272,8 @@ pub(super) fn write_local_tree_sections(
                     ac_stream_id(num_dc_groups, group_index),
                     x0,
                     y0,
-                    gdim.min(ch.w - x0),
-                    gdim.min(ch.h - y0),
+                    source.group_columns(gdim).min(ch.w - x0),
+                    source.group_rows(gdim).min(ch.h - y0),
                     &cands_ref[group_index],
                     wp_params,
                     use_wp,
@@ -293,7 +313,7 @@ pub(super) fn write_local_tree_sections(
     if let Some(dictionary) = dictionary {
         sections[0].append(dictionary);
     }
-    sections[0].write(1, 1); // dc_quant all_default = 1
+    super::header::write_dc_quant(frame_kind, &mut sections[0]);
     sections[0].write(1, 0); // has_tree = 0
     sections[0].write(1, 0); // use_global_tree = 0 (no channel is coded here)
     write_wp_header(wp_params, &mut sections[0]);
@@ -424,7 +444,7 @@ fn write_local_tree_group<T: lz77::LiteralToken>(
             );
         }
     }
-    if speed.effort().lz_priced_search {
+    if speed.effort().lz_priced_search() {
         let (e_lit, _) =
             estimate_literal_and_run_bits_single(tokens, num_ctx as usize + 1, min_symbol);
         if let Some(streams) = priced_tree_streams(
@@ -466,7 +486,7 @@ fn write_local_tree_variant<T: lz77::LzTokenSource>(
     let num_ctx = cand.num_ctx;
     let distance_ctx = num_ctx;
     let code = build_lz_pixel_code_tails(
-        speed.effort().lz_exhaustive_entropy,
+        speed.effort().lz_exhaustive_entropy(),
         &[stream],
         &[tail],
         num_ctx as usize,
@@ -477,7 +497,7 @@ fn write_local_tree_variant<T: lz77::LzTokenSource>(
         &mut scratch.lz_entropy,
         &mut scratch.huffman_pool,
     );
-    let estimate = estimate_coded_bits(&[stream], distance_ctx, &code, min_symbol, 1);
+    let estimate = estimate_coded_bits(&[stream], distance_ctx, &code, min_symbol, None);
     if estimate >= *best_estimate * VARIANT_WRITE_TOLERANCE {
         return;
     }

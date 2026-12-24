@@ -435,16 +435,18 @@ pub(super) fn try_encode_context_tree_single_group(
 
     // Tokenize: each pixel routed to context (channel,bucket).
     let channel_tokens = pool.steal_map(scratch, nb_chans, |chan, _scratch| {
-        let mut tokens = Vec::with_capacity(xsize * ysize);
         let res = &chan_res[chan];
         let prp = &chan_prp[chan];
         let t = ts[chan] as i64;
-        for (&prp, &res) in prp[..res.len()].iter().zip(res.iter()) {
-            let bucket = bucket_of(prp, t);
-            let ctx = ctx_lut[chan * 3 + bucket as usize];
-            tokens.push(Token::new(ctx, res));
-        }
-        tokens
+        prp[..res.len()]
+            .iter()
+            .zip(res)
+            .map(|(&prp, &res)| {
+                let bucket = bucket_of(prp, t);
+                let ctx = ctx_lut[chan * 3 + bucket as usize];
+                Token::new(ctx, res)
+            })
+            .collect::<Vec<_>>()
     });
     let mut tokens: Vec<Token> = Vec::with_capacity(xsize * ysize * nb_chans);
     for channel in channel_tokens {
@@ -457,7 +459,7 @@ pub(super) fn try_encode_context_tree_single_group(
     if let ModularFrameKind::Patched { references, .. } = frame_kind {
         write_patch_dictionary(references, alpha.is_some(), scratch, &mut section);
     }
-    section.write(1, 1); // dc_quant all_default = 1
+    super::header::write_dc_quant(frame_kind, &mut section);
     section.write(1, 0); // has_tree = 0
     section.write(1, 0); // use_global_tree = 0
     write_wp_header(wp_params, &mut section);
@@ -466,7 +468,7 @@ pub(super) fn try_encode_context_tree_single_group(
     let distance_ctx = num_pixel_ctx as u32;
     let lz_tokens = lz77_compress_for_speed(&tokens, distance_ctx, speed, scratch);
     let code = build_lz_pixel_code(
-        speed.effort().lz_exhaustive_entropy,
+        speed.effort().lz_exhaustive_entropy(),
         std::iter::once(lz_tokens.as_slice()),
         num_pixel_ctx,
         min_symbol,
@@ -602,11 +604,11 @@ pub(super) fn try_encode_context_tree_multi_group(
                     .zip(ctx_lut.as_chunks::<3>().0)
                 {
                     let t = threshold as i64;
-                    for (&prp, &res) in prp[..res.len()].iter().zip(res.iter()) {
+                    toks.extend(prp[..res.len()].iter().zip(res).map(|(&prp, &res)| {
                         let bucket = bucket_of(prp, t);
                         let ctx = contexts[bucket as usize];
-                        toks.push(Token::new(ctx, res));
-                    }
+                        Token::new(ctx, res)
+                    }));
                 }
                 deep_lz.with_depth(|depth| {
                     lz77_compress_for_speed_with_depth(
@@ -632,7 +634,7 @@ pub(super) fn try_encode_context_tree_multi_group(
         _ => None,
     };
     let code = build_lz_pixel_code(
-        speed.effort().lz_exhaustive_entropy,
+        speed.effort().lz_exhaustive_entropy(),
         group_lz_tokens.iter().map(Vec::as_slice),
         num_pixel_ctx,
         min_symbol,
@@ -649,7 +651,7 @@ pub(super) fn try_encode_context_tree_multi_group(
     if let Some(dictionary) = &dictionary {
         sections[0].append(dictionary);
     }
-    sections[0].write(1, 1); // dc_quant all_default = 1
+    super::header::write_dc_quant(frame_kind, &mut sections[0]);
     sections[0].write(1, 1); // has_tree = 1
     write_tree_lz77(
         &tree_tokens,

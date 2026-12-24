@@ -28,7 +28,7 @@
  */
 //! Adaptive transform (AC strategy) selection via rate-distortion optimization.
 
-use crate::adaptive_quant::fast_exp2;
+use crate::adaptive_quant::{dirty_log2f, fast_exp2};
 use crate::coder_scratch::{
     AcStrategyBandScratch, CachedQuantCost, CoderScratch, FineMergeRollback, MergeUpgrade,
     MergeUpgradeCandidate, QuantRefinement, RerankDowngrade,
@@ -47,10 +47,15 @@ use crate::inflated_cost::{
     Footprint, ReconCost, ReconDistInput, ReconQuantization, ReconScoring, ReconSource,
     ReconTransform, channel_rd,
 };
+use crate::util::fast_exp;
 
 mod matrix_overhead;
 mod rate_prices;
 mod selection;
+mod selection_quantizer;
+
+#[cfg(feature = "extraslow")]
+pub(crate) use selection_quantizer::enabled as content_selection_enabled;
 
 pub(crate) use matrix_overhead::account_matrix_headers;
 pub(crate) use rate_prices::RatePrices;
@@ -58,7 +63,7 @@ use rate_prices::RatePricesScope;
 
 pub(crate) use selection::{
     Chosen32Cost, FineMosaicScratch, LayoutDpScratch, LeafChoice, Recon64Scratch, SavedChild,
-    aggregate_quant, fill_ac_strategy,
+    ScoreStrips, aggregate_quant, fill_ac_strategy,
 };
 
 const DCT8_ONLY_MAX_DISTANCE: f32 = 0.056_713_393;
@@ -125,6 +130,8 @@ const RERANK_LAMBDA_LO: f32 = 0.25;
 const RERANK_LAMBDA_HI: f32 = 10.0;
 const RERANK_LAMBDA_D0: f32 = 1.0;
 const RERANK_LAMBDA_D1: f32 = 4.0;
+const RERANK_LAMBDA_KNEE: f32 = 2.0;
+const RERANK_LAMBDA_KNEE_POWER: f32 = 1.33;
 
 const BIAS_RECT: Banded = Banded::new(1.026_200_7, 0.915);
 const BIAS_16X16: Banded = Banded::new(1.205_927_5, 1.05);
@@ -215,6 +222,51 @@ pub(crate) struct MergeTuning {
     /// DCT64-family acceptance factors (see [`ACCEPT_64`]/[`ACCEPT_64_RECT`]).
     pub(crate) accept_64: f32,
     pub(crate) accept_64_rect: f32,
+    /// Per-site modulation of the 16x16 and 32x32 biases by the site's luma
+    /// variance (see [`SITE_BIAS_K`]); 0 keeps the frame-level biases.
+    pub(crate) site_k16: f32,
+    pub(crate) site_k32: f32,
+}
+
+/// Per-site merge-bias modulation: a 16x16 or 32x32 site's bias is scaled by
+/// `exp(k * clamp(log2(var / SITE_BIAS_V0) / SITE_BIAS_OCTAVES, -1, 1))`, so
+/// busy sites merge less readily and smooth sites more. The selector's
+/// frame-level biases are right on average but the per-image optimum splits
+/// by local texture (2026-10-31, docs/per-image-qm-medium-2026-10-31.md).
+/// Fast, 42 mixed/synthetic/illustration images, BD SS2 / butteraugli vs the
+/// frame-level biases: −0.19 % / −0.27 %, 24 both-win, 2 images over 0.5 %
+/// worse (smooth photos); 18-image photo holdout −0.20 / −0.05, one loss.
+/// Fastest: −0.19 / −0.21 on the 42 (±4 octaves), holdout −0.18 / +0.01. The
+/// 32x32 sites carry most of it; a steeper slope (±4 octaves) gains a little
+/// more on synthetic content but loses on smooth photos, and a one-sided
+/// (busy-only) form keeps those losses. Medium is weaker and the slow tiers
+/// re-decide layouts with the exact metric, so only the fast tiers use it.
+const SITE_BIAS_K: f32 = 0.2;
+/// Luma variance (XYB Y) of a site that keeps its frame-level bias.
+const SITE_BIAS_V0: f32 = 0.003;
+/// Octaves of variance either side of `SITE_BIAS_V0` that span the full modulation.
+const SITE_BIAS_OCTAVES: f32 = 8.0;
+
+/// Luma variance of the `n`×`n` site at (`x0`, `y0`), clipped to the image.
+fn site_variance(opsin: &Image3F, x0: usize, y0: usize, n: usize) -> f32 {
+    site_variance_rect(opsin, x0, y0, n, n)
+}
+
+fn site_variance_rect(opsin: &Image3F, x0: usize, y0: usize, w: usize, h: usize) -> f32 {
+    let (mut s1, mut s2, mut cnt) = (0f64, 0f64, 0usize);
+    for y in y0..(y0 + h).min(opsin.ysize()) {
+        let row = opsin.plane_row(1, y);
+        for &v in &row[x0..(x0 + w).min(opsin.xsize())] {
+            let v = f64::from(v);
+            s1 += v;
+            s2 += v * v;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        return 0.0;
+    }
+    (s2 / cnt as f64 - (s1 / cnt as f64).powi(2)).max(0.0) as f32
 }
 
 /// Very-low-quality band
@@ -231,9 +283,32 @@ const VLQ_ACCEPT_64: f32 = 0.973;
 const VLQ_ACCEPT_64_RECT: f32 = 0.736;
 
 impl MergeTuning {
-    pub(crate) fn new(distance: f32, arbiter: crate::Arbiter) -> Self {
+    /// Multiplier on the 16x16 (`n` = 16) or 32x32 (`n` = 32) bias at a site.
+    #[inline]
+    pub(crate) fn site_bias(&self, opsin: &Image3F, x0: usize, y0: usize, n: usize) -> f32 {
+        let k = if n == 16 {
+            self.site_k16
+        } else {
+            self.site_k32
+        };
+        if k == 0.0 {
+            return 1.0;
+        }
+        let var = site_variance(opsin, x0, y0, n).max(1e-9);
+        let s = (dirty_log2f(var / SITE_BIAS_V0) / SITE_BIAS_OCTAVES).clamp(-1.0, 1.0);
+        fast_exp(k * s)
+    }
+
+    pub(crate) fn new(distance: f32, arbiter: crate::Arbiter, speed: crate::Speed) -> Self {
         let accept = |margin: Banded| 1.0 - merge_margin(distance, margin);
+        let site_k = if matches!(speed, crate::Speed::Fast | crate::Speed::Fastest) {
+            SITE_BIAS_K
+        } else {
+            0.0
+        };
         let mut tuning = Self {
+            site_k16: site_k,
+            site_k32: site_k,
             bias_rect: BIAS_RECT.at(distance),
             bias_16x16: BIAS_16X16.at(distance),
             bias_32x32: BIAS_32X32.at(distance),
@@ -584,11 +659,25 @@ fn strategy_cost64(
     let CoderScratch {
         strategy_coeffs: coeffs,
         transform_gather: input,
+        recon,
         rate_prices,
         ..
     } = scratch;
     let (cx, cy, size) =
         prepare_strategy_coeffs(ctx, coeffs, input, strategy, opsin, px, py, cmap_factor);
+    if coefficient_rebase(rate_prices.as_deref(), strategy) {
+        rebase_cfl_coefficients(
+            ctx,
+            coeffs,
+            &mut recon[0],
+            strategy,
+            qac,
+            distance,
+            cx,
+            cy,
+            cmap_factor,
+        );
+    }
     let visible = Footprint::of_strategy(opsin, px, py, strategy).visible_fraction();
 
     if let Some((distortion, rate)) = rate_prices.as_deref().and_then(|prices| {
@@ -669,8 +758,10 @@ struct ReconStrategyCost {
     /// Ramped-lambda RD cost including the caller's metadata charge.
     cost: f32,
     /// Ramped-lambda RD cost without metadata, for quantizer refinement.
-    /// NaN when rerank-only gradient penalties make the score incompatible
-    /// with refinement's unpenalized candidates; the caller must recompute it.
+    /// NaN when the selection quantizer rescaled the candidate, so the score
+    /// does not match refinement's candidates; the caller must recompute it.
+    /// For a candidate a bounded score gave up on (`cost` infinite), the
+    /// lower bound on its cost that exceeded the limit.
     base: f32,
     distortion: f32,
     rate: f32,
@@ -692,8 +783,6 @@ fn reconstruction_strategy_cost_and_base(
     meta_r: f32,
     distance: f32,
     cmap_factor: [f32; 3],
-    gradient_alpha: f32,
-    gradient_peak_alpha: f32,
     spatial_errors: Option<[&mut [f32]; 3]>,
 ) -> ReconStrategyCost {
     reconstruction_strategy_cost_bounded(
@@ -708,8 +797,6 @@ fn reconstruction_strategy_cost_and_base(
         meta_r,
         distance,
         cmap_factor,
-        gradient_alpha,
-        gradient_peak_alpha,
         spatial_errors,
         f32::INFINITY,
     )
@@ -730,11 +817,11 @@ fn reconstruction_strategy_cost_bounded(
     meta_r: f32,
     distance: f32,
     cmap_factor: [f32; 3],
-    gradient_alpha: f32,
-    gradient_peak_alpha: f32,
     spatial_errors: Option<[&mut [f32]; 3]>,
     limit: f32,
 ) -> ReconStrategyCost {
+    let mut qac = qac;
+    let original_qac = qac;
     let CoderScratch {
         strategy_coeffs: coeffs,
         transform_gather,
@@ -744,9 +831,11 @@ fn reconstruction_strategy_cost_bounded(
     } = scratch;
     let prices = rate_prices.as_deref();
     let keep_spatial_errors = spatial_errors.is_some();
-    let infinite = |distortion: f32, rate: f32| ReconStrategyCost {
+    // A given-up candidate carries, as its `base`, the lower bound on its
+    // cost that exceeded `limit`: any limit below that bound gives it up too.
+    let infinite = |distortion: f32, rate: f32, bound: f32| ReconStrategyCost {
         cost: f32::INFINITY,
-        base: f32::NAN,
+        base: bound,
         distortion,
         rate,
         hue_distortion: 0.0,
@@ -762,7 +851,8 @@ fn reconstruction_strategy_cost_bounded(
             py,
             cmap_factor,
         );
-        let cost = reconstruction_dist_and_rate(
+        qac *= selection_quantizer::scale(ctx, strategy, &coeffs[1], qac, distance, meta_r);
+        let cost = reconstruction_dist_and_rate_with_class(
             ctx,
             recon,
             coeffs,
@@ -771,13 +861,12 @@ fn reconstruction_strategy_cost_bounded(
             px,
             py,
             qac,
+            original_qac,
             qm_mult_x,
             distance,
             cmap_factor,
             cx,
             cy,
-            gradient_alpha,
-            gradient_peak_alpha,
             keep_spatial_errors,
             prices,
         );
@@ -801,10 +890,21 @@ fn reconstruction_strategy_cost_bounded(
             py,
             &mut coeffs[1],
         );
+        qac *= selection_quantizer::scale(ctx, strategy, &coeffs[1], qac, distance, meta_r);
         let size = cx * cy * 64;
         let y_bits = table.map(|prices| {
             learned_channel_bits(
-                ctx, prices, strategy, &coeffs[1], 1, qac, qm_mult_x, distance, cx, cy,
+                ctx,
+                prices,
+                strategy,
+                &coeffs[1],
+                1,
+                qac,
+                original_qac,
+                qm_mult_x,
+                distance,
+                cx,
+                cy,
             )
         });
         let luma = {
@@ -821,20 +921,19 @@ fn reconstruction_strategy_cost_bounded(
                 cmap_factor,
                 cx,
                 cy,
-                gradient_alpha,
-                gradient_peak_alpha,
                 keep_spatial_errors,
                 table.is_none(),
             );
             (ctx.recon_luma_phase)(recon, &input, &ctx.recon_error_kernels)
         };
-        let luma_distortion = luma.distortion(gradient_alpha, gradient_peak_alpha);
+        let luma_distortion = luma.distortion;
         let y_rate = match (table, y_bits) {
             (Some(prices), Some(bits)) => prices.scaled_rate(strategy, distance, bits),
             _ => luma.rate,
         };
-        if fmla(lambda, y_rate + meta_r, luma_distortion) > limit {
-            return infinite(luma_distortion, y_rate);
+        let bound = fmla(lambda, y_rate + meta_r, luma_distortion);
+        if bound > limit {
+            return infinite(luma_distortion, y_rate, bound);
         }
         for c in [0, 2] {
             forward_transform(
@@ -854,12 +953,36 @@ fn reconstruction_strategy_cost_bounded(
         let bits = table.map(|prices| {
             // Summed in channel order.
             let mut bits = 0f32;
-            bits += learned_channel_bits(
-                ctx, prices, strategy, &coeffs[0], 0, qac, qm_mult_x, distance, cx, cy,
+            bits += chroma_bits(
+                ctx,
+                prices,
+                strategy,
+                coeffs,
+                recon,
+                0,
+                qac,
+                original_qac,
+                qm_mult_x,
+                distance,
+                cx,
+                cy,
+                cmap_factor,
             );
             bits += y_bits.expect("priced luma");
-            bits += learned_channel_bits(
-                ctx, prices, strategy, &coeffs[2], 2, qac, qm_mult_x, distance, cx, cy,
+            bits += chroma_bits(
+                ctx,
+                prices,
+                strategy,
+                coeffs,
+                recon,
+                2,
+                qac,
+                original_qac,
+                qm_mult_x,
+                distance,
+                cx,
+                cy,
+                cmap_factor,
             );
             bits
         });
@@ -867,10 +990,11 @@ fn reconstruction_strategy_cost_bounded(
             (Some(prices), Some(bits)) => Some(prices.scaled_rate(strategy, distance, bits)),
             _ => None,
         };
-        if let Some(rate) = rate
-            && fmla(lambda, rate + meta_r, luma_distortion) > limit
-        {
-            return infinite(luma_distortion, rate);
+        if let Some(rate) = rate {
+            let bound = fmla(lambda, rate + meta_r, luma_distortion);
+            if bound > limit {
+                return infinite(luma_distortion, rate, bound);
+            }
         }
         let input = recon_input(
             ctx,
@@ -885,8 +1009,6 @@ fn reconstruction_strategy_cost_bounded(
             cmap_factor,
             cx,
             cy,
-            gradient_alpha,
-            gradient_peak_alpha,
             keep_spatial_errors,
             table.is_none(),
         );
@@ -915,7 +1037,7 @@ fn reconstruction_strategy_cost_bounded(
             distortion,
             rate,
         ),
-        base: if gradient_alpha == 0.0 && gradient_peak_alpha == 0.0 {
+        base: if qac == original_qac {
             rd_cost(
                 DistortionModel::Reconstruction,
                 distance,
@@ -985,6 +1107,95 @@ fn apply_cfl(ctx: &EncodingContext, coeffs: CflXyb<'_>, size: usize, cmap_factor
     (ctx.apply_cfl)(&mut x[..size], &y[..size], &mut b[..size], cmap_factor);
 }
 
+/// The luma coefficient error (source minus dequantized) the reconstruction
+/// kernel's luma phase leaves in its first scratch slot, LLF positions zero.
+#[allow(clippy::too_many_arguments)]
+fn luma_coefficient_error(
+    ctx: &EncodingContext,
+    strategy: u8,
+    y: &[f32],
+    qac: f32,
+    distance: f32,
+    cx: usize,
+    cy: usize,
+    error: &mut [f32],
+) {
+    let width = cx * 8;
+    // Every selected kernel is bit-exact with the scalar one on this path.
+    // SAFETY: the selector checked the kernel's target features.
+    unsafe {
+        crate::inflated_cost::recon_quantize_error_fn()(
+            y,
+            inverse_matrix_for(ctx, strategy, 1),
+            matrix_for(ctx, strategy, 1),
+            qac,
+            ctx.dequant_bias(1),
+            &crate::group::quantize_ac_thresholds(1, cx, cy, distance),
+            width,
+            cy * 8,
+            width / 2,
+            cx,
+            cy,
+            error,
+            ctx.rate_log2_lut,
+            &[],
+        )
+    };
+}
+
+/// Moves chroma residuals taken against the source luma onto the dequantized
+/// luma the writer subtracts: `C - a*Y + a*(Y - Yq) = C - a*Yq`.
+fn rebase_cfl(
+    ctx: &EncodingContext,
+    x: &mut [f32],
+    luma_error: &[f32],
+    b: &mut [f32],
+    cmap_factor: [f32; 3],
+) {
+    (ctx.apply_cfl)(x, luma_error, b, [-cmap_factor[0], 0.0, -cmap_factor[2]]);
+}
+
+/// `rebase_cfl` for the coefficient model: quantizes the luma of `coeffs`
+/// (chroma already residual against the source luma) into `error` first.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rebase_cfl_coefficients(
+    ctx: &EncodingContext,
+    coeffs: &mut [[f32; 4096]; 3],
+    error: &mut [f32],
+    strategy: u8,
+    qac: f32,
+    distance: f32,
+    cx: usize,
+    cy: usize,
+    cmap_factor: [f32; 3],
+) {
+    let size = cx * cy * 64;
+    luma_coefficient_error(
+        ctx,
+        strategy,
+        &coeffs[1][..size],
+        qac,
+        distance,
+        cx,
+        cy,
+        &mut error[..size],
+    );
+    let [x, _, b] = coeffs;
+    rebase_cfl(
+        ctx,
+        &mut x[..size],
+        &error[..size],
+        &mut b[..size],
+        cmap_factor,
+    );
+}
+
+/// Whether the coefficient model prices chroma against the decoded luma:
+/// learned tables are trained on the residual the writer codes.
+fn coefficient_rebase(prices: Option<&RatePrices>, strategy: u8) -> bool {
+    prices.is_some_and(|prices| prices.has_table(strategy))
+}
+
 #[inline]
 fn inverse_matrix_for(ctx: &EncodingContext, strategy: u8, channel: usize) -> &[f32] {
     let matrices = ctx.matrices();
@@ -1005,6 +1216,27 @@ fn inverse_matrix_for(ctx: &EncodingContext, strategy: u8, channel: usize) -> &[
     }
 }
 
+/// The forward matrix of [`inverse_matrix_for`] (same strategy mapping).
+#[inline]
+fn matrix_for(ctx: &EncodingContext, strategy: u8, channel: usize) -> &[f32] {
+    let matrices = ctx.matrices();
+    match strategy {
+        STRATEGY_DCT => &matrices.matrix(channel)[..],
+        STRATEGY_IDENTITY => &matrices.matrix_identity(channel)[..],
+        STRATEGY_DCT2X2 => &matrices.matrix_dct2x2(channel)[..],
+        STRATEGY_DCT4X4 => &matrices.matrix_4x4(channel)[..],
+        STRATEGY_DCT4X8 | STRATEGY_DCT8X4 => &matrices.matrix_4x8(channel)[..],
+        STRATEGY_AFV0..=STRATEGY_AFV3 => &matrices.matrix_afv(channel)[..],
+        STRATEGY_DCT16X16 => &matrices.matrix_16x16(channel)[..],
+        STRATEGY_DCT32X32 => &matrices.matrix_32x32(channel)[..],
+        STRATEGY_DCT32X16 | STRATEGY_DCT16X32 => &matrices.matrix_32x16(channel)[..],
+        STRATEGY_DCT32X8 | STRATEGY_DCT8X32 => &matrices.matrix_8x32(channel)[..],
+        STRATEGY_DCT64X64 => &matrices.matrix_64x64(channel)[..],
+        STRATEGY_DCT64X32 | STRATEGY_DCT32X64 => &matrices.matrix_64x32(channel)[..],
+        _ => &matrices.matrix_16x8(channel)[..],
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn coefficient_dist_and_rate(
@@ -1013,6 +1245,7 @@ fn coefficient_dist_and_rate(
     coeffs: &[[f32; 4096]; 3],
     size: usize,
     qac: f32,
+    class_qac: f32,
     qm_mult_x: f32,
     distance: f32,
     cx: usize,
@@ -1021,7 +1254,9 @@ fn coefficient_dist_and_rate(
     visible: f32,
 ) -> (f32, f32) {
     if let Some((d, r)) = prices.and_then(|prices| {
-        prices.coefficient_dist_and_rate(ctx, strategy, coeffs, qac, qm_mult_x, distance, cx, cy)
+        prices.coefficient_dist_and_rate_with_class(
+            ctx, strategy, coeffs, qac, class_qac, qm_mult_x, distance, cx, cy,
+        )
     }) {
         return (d * visible, r);
     }
@@ -1088,8 +1323,10 @@ fn strategy_cost_impl(
         cmap_factor,
     );
 
+    let class_qac = qac;
+    let qac = qac * selection_quantizer::scale(ctx, strategy, &coeffs[1], qac, distance, meta_r);
     let (d_total, r_total) = match distortion_model {
-        DistortionModel::Reconstruction => reconstruction_dist_and_rate(
+        DistortionModel::Reconstruction => reconstruction_dist_and_rate_with_class(
             ctx,
             recon,
             coeffs,
@@ -1098,30 +1335,45 @@ fn strategy_cost_impl(
             px,
             py,
             qac,
+            class_qac,
             qm_mult_x,
             distance,
             cmap_factor,
             cx,
             cy,
-            0.0,
-            0.0,
             false,
             prices,
         )
         .dist_and_rate(),
-        DistortionModel::Coefficient => coefficient_dist_and_rate(
-            ctx,
-            strategy,
-            coeffs,
-            size,
-            qac,
-            qm_mult_x,
-            distance,
-            cx,
-            cy,
-            prices,
-            Footprint::of_strategy(opsin, px, py, strategy).visible_fraction(),
-        ),
+        DistortionModel::Coefficient => {
+            if coefficient_rebase(prices, strategy) {
+                rebase_cfl_coefficients(
+                    ctx,
+                    coeffs,
+                    &mut recon[0],
+                    strategy,
+                    qac,
+                    distance,
+                    cx,
+                    cy,
+                    cmap_factor,
+                );
+            }
+            coefficient_dist_and_rate(
+                ctx,
+                strategy,
+                coeffs,
+                size,
+                qac,
+                class_qac,
+                qm_mult_x,
+                distance,
+                cx,
+                cy,
+                prices,
+                Footprint::of_strategy(opsin, px, py, strategy).visible_fraction(),
+            )
+        }
     };
     rd_cost(distortion_model, distance, meta_r, d_total, r_total)
 }
@@ -1173,8 +1425,6 @@ fn recon_input<'a>(
     cmap_factor: [f32; 3],
     cx: usize,
     cy: usize,
-    gradient_alpha: f32,
-    gradient_peak_alpha: f32,
     keep_spatial_errors: bool,
     compute_rate: bool,
 ) -> ReconDistInput<'a> {
@@ -1188,6 +1438,11 @@ fn recon_input<'a>(
                 inverse_matrix_for(ctx, strategy, 0),
                 inverse_matrix_for(ctx, strategy, 1),
                 inverse_matrix_for(ctx, strategy, 2),
+            ],
+            matrices: [
+                matrix_for(ctx, strategy, 0),
+                matrix_for(ctx, strategy, 1),
+                matrix_for(ctx, strategy, 2),
             ],
             qac,
             qm_mult_x,
@@ -1211,8 +1466,6 @@ fn recon_input<'a>(
             channel_weights: ctx.channel_weights(),
             xyb_matrix: ctx.xyb,
             rgb_hue_alpha: rerank_rgb_hue_alpha(ctx, distance),
-            gradient_alpha,
-            gradient_peak_alpha,
             keep_spatial_errors,
         },
     }
@@ -1227,14 +1480,58 @@ fn learned_channel_bits(
     coeffs: &[f32],
     c: usize,
     qac: f32,
+    class_qac: f32,
     qm_mult_x: f32,
     distance: f32,
     cx: usize,
     cy: usize,
 ) -> f32 {
     prices
-        .channel_rate_bits(ctx, strategy, coeffs, c, qac, qm_mult_x, distance, cx, cy)
+        .channel_rate_bits_with_class(
+            ctx, strategy, coeffs, c, qac, class_qac, qm_mult_x, distance, cx, cy,
+        )
         .expect("priced table")
+}
+
+/// Learned bits of chroma channel `c` once the luma phase has left the luma
+/// coefficient error in `recon[1]`: against the dequantized luma, as written.
+#[allow(clippy::too_many_arguments)]
+fn chroma_bits(
+    ctx: &EncodingContext,
+    prices: &RatePrices,
+    strategy: u8,
+    coeffs: &[[f32; 4096]; 3],
+    recon: &mut [[f32; 4096]; 8],
+    c: usize,
+    qac: f32,
+    class_qac: f32,
+    qm_mult_x: f32,
+    distance: f32,
+    cx: usize,
+    cy: usize,
+    cmap_factor: [f32; 3],
+) -> f32 {
+    let size = cx * cy * 64;
+    let [_, luma_error, _, _, _, rebased, ..] = recon;
+    (ctx.recon_error_kernels.combine)(
+        &coeffs[c][..size],
+        &luma_error[..size],
+        cmap_factor[c],
+        &mut rebased[..size],
+    );
+    learned_channel_bits(
+        ctx,
+        prices,
+        strategy,
+        &rebased[..size],
+        c,
+        qac,
+        class_qac,
+        qm_mult_x,
+        distance,
+        cx,
+        cy,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1252,8 +1549,47 @@ fn reconstruction_dist_and_rate(
     cmap_factor: [f32; 3],
     cx: usize,
     cy: usize,
-    gradient_alpha: f32,
-    gradient_peak_alpha: f32,
+    keep_spatial_errors: bool,
+    prices: Option<&RatePrices>,
+) -> ReconCost {
+    reconstruction_dist_and_rate_with_class(
+        ctx,
+        recon,
+        coeffs,
+        strategy,
+        opsin,
+        px,
+        py,
+        qac,
+        qac,
+        qm_mult_x,
+        distance,
+        cmap_factor,
+        cx,
+        cy,
+        keep_spatial_errors,
+        prices,
+    )
+}
+
+/// Uses the selection quantizer for reconstruction and the coding quantizer
+/// for learned entropy classes, matching a selection-only matrix rescale.
+#[allow(clippy::too_many_arguments)]
+fn reconstruction_dist_and_rate_with_class(
+    ctx: &EncodingContext,
+    recon: &mut [[f32; 4096]; 8],
+    coeffs: &[[f32; 4096]; 3],
+    strategy: u8,
+    opsin: &Image3F,
+    px: usize,
+    py: usize,
+    qac: f32,
+    class_qac: f32,
+    qm_mult_x: f32,
+    distance: f32,
+    cmap_factor: [f32; 3],
+    cx: usize,
+    cy: usize,
     keep_spatial_errors: bool,
     prices: Option<&RatePrices>,
 ) -> ReconCost {
@@ -1271,50 +1607,53 @@ fn reconstruction_dist_and_rate(
         cmap_factor,
         cx,
         cy,
-        gradient_alpha,
-        gradient_peak_alpha,
         keep_spatial_errors,
         table.is_none(),
     );
-    let mut cost = (ctx.recon_dist_and_rate)(recon, &input, &ctx.recon_error_kernels);
-    // The reconstruction kernel quantizes chroma against the reconstructed
-    // luma, so its counts say nothing about the residual priced here.
-    if let Some(prices) = table {
-        // Summed in channel order.
-        let mut bits = 0f32;
-        for (c, coeffs) in coeffs.iter().enumerate() {
-            bits += learned_channel_bits(
-                ctx, prices, strategy, coeffs, c, qac, qm_mult_x, distance, cx, cy,
-            );
-        }
-        cost.rate = prices.scaled_rate(strategy, distance, bits);
-    }
+    let Some(prices) = table else {
+        return (ctx.recon_dist_and_rate)(recon, &input, &ctx.recon_error_kernels);
+    };
+    let luma = (ctx.recon_luma_phase)(recon, &input, &ctx.recon_error_kernels);
+    // Summed in channel order.
+    let mut bits = 0f32;
+    bits += chroma_bits(
+        ctx,
+        prices,
+        strategy,
+        coeffs,
+        recon,
+        0,
+        qac,
+        class_qac,
+        qm_mult_x,
+        distance,
+        cx,
+        cy,
+        cmap_factor,
+    );
+    bits += learned_channel_bits(
+        ctx, prices, strategy, &coeffs[1], 1, qac, class_qac, qm_mult_x, distance, cx, cy,
+    );
+    bits += chroma_bits(
+        ctx,
+        prices,
+        strategy,
+        coeffs,
+        recon,
+        2,
+        qac,
+        class_qac,
+        qm_mult_x,
+        distance,
+        cx,
+        cy,
+        cmap_factor,
+    );
+    let mut cost = (ctx.recon_chroma_phase)(recon, &input, &ctx.recon_error_kernels, luma);
+    cost.rate = prices.scaled_rate(strategy, distance, bits);
     cost
 }
 
-/// Pair-transform gradient protection used only by the reconstruction rerank.
-/// The raw energy term handles small high-quality errors; the source-masked,
-/// peak-pooled term takes over as quantization grows. Its coarse tail is limited
-/// to bright, nearly neutral gradients, where blocking remains visible without
-/// texture or chroma masking.
-// Fitted on the sun-beam set, then checked on the general 768px corpus and Kodak.
-const RERANK_PAIR_GRADIENT_FADE_IN_START: f32 = 0.5;
-const RERANK_PAIR_GRADIENT_FADE_IN_END: f32 = 0.8;
-const RERANK_PAIR_GRADIENT_FADE_OUT_START: f32 = 1.0;
-const RERANK_PAIR_GRADIENT_FADE_OUT_END: f32 = 1.5;
-const RERANK_PAIR_GRADIENT_ALPHA: f32 = 8.0;
-const RERANK_PAIR_GRADIENT_MIN_DOMINANCE: f32 = 0.4;
-const RERANK_PAIR_GRADIENT_PEAK_FADE_IN_START: f32 = 1.2;
-const RERANK_PAIR_GRADIENT_PEAK_FADE_IN_END: f32 = 1.8;
-const RERANK_PAIR_GRADIENT_PEAK_FADE_OUT_START: f32 = 3.0;
-const RERANK_PAIR_GRADIENT_PEAK_FADE_OUT_END: f32 = 3.5;
-const RERANK_PAIR_GRADIENT_PEAK_COARSE_START: f32 = 1.9;
-const RERANK_PAIR_GRADIENT_PEAK_COARSE_END: f32 = 2.0;
-const RERANK_PAIR_GRADIENT_PEAK_ALPHA: f32 = 192.0;
-const RERANK_PAIR_GRADIENT_PEAK_COARSE_ALPHA: f32 = 96.0;
-const RERANK_PAIR_GRADIENT_PEAK_MIN_DOMINANCE: f32 = 0.4;
-const RERANK_PAIR_GRADIENT_PEAK_MIN_LUMA: f32 = 0.45;
-const RERANK_PAIR_GRADIENT_PEAK_MAX_COARSE_CHROMA: f32 = 0.01;
 const RERANK_RGB_HUE_ALPHA: f32 = 800.0;
 
 fn rerank_rgb_hue_alpha(ctx: &EncodingContext, distance: f32) -> f32 {
@@ -1326,63 +1665,20 @@ fn rerank_rgb_hue_alpha(ctx: &EncodingContext, distance: f32) -> f32 {
 }
 
 #[inline]
-fn rerank_pair_gradient_scale(distance: f32) -> f32 {
-    let fade_in = ((distance - RERANK_PAIR_GRADIENT_FADE_IN_START)
-        / (RERANK_PAIR_GRADIENT_FADE_IN_END - RERANK_PAIR_GRADIENT_FADE_IN_START))
-        .clamp(0.0, 1.0);
-    let fade_out = 1.0
-        - ((distance - RERANK_PAIR_GRADIENT_FADE_OUT_START)
-            / (RERANK_PAIR_GRADIENT_FADE_OUT_END - RERANK_PAIR_GRADIENT_FADE_OUT_START))
-            .clamp(0.0, 1.0);
-    fade_in * fade_out
-}
-
-fn rerank_pair_gradient_alpha(distance: f32) -> f32 {
-    RERANK_PAIR_GRADIENT_ALPHA * rerank_pair_gradient_scale(distance)
-}
-
-#[inline]
-fn rerank_pair_gradient_peak_alpha(distance: f32) -> f32 {
-    let fade_in = ((distance - RERANK_PAIR_GRADIENT_PEAK_FADE_IN_START)
-        / (RERANK_PAIR_GRADIENT_PEAK_FADE_IN_END - RERANK_PAIR_GRADIENT_PEAK_FADE_IN_START))
-        .clamp(0.0, 1.0);
-    let fade_out = 1.0
-        - ((distance - RERANK_PAIR_GRADIENT_PEAK_FADE_OUT_START)
-            / (RERANK_PAIR_GRADIENT_PEAK_FADE_OUT_END - RERANK_PAIR_GRADIENT_PEAK_FADE_OUT_START))
-            .clamp(0.0, 1.0);
-    let coarse_mix = ((distance - RERANK_PAIR_GRADIENT_PEAK_COARSE_START)
-        / (RERANK_PAIR_GRADIENT_PEAK_COARSE_END - RERANK_PAIR_GRADIENT_PEAK_COARSE_START))
-        .clamp(0.0, 1.0);
-    let fit = &PAIR_GRAD_FIT;
-    let alpha = fmla(
-        coarse_mix,
-        fit.peak_coarse_alpha - fit.peak_alpha,
-        fit.peak_alpha,
-    );
-    alpha * fade_in * fade_out
-}
-
-struct PairGradFit {
-    peak_alpha: f32,
-    peak_coarse_alpha: f32,
-    min_luma: f32,
-    chroma_cap: f32,
-    peak_min_dominance: f32,
-}
-
-static PAIR_GRAD_FIT: PairGradFit = PairGradFit {
-    peak_alpha: RERANK_PAIR_GRADIENT_PEAK_ALPHA,
-    peak_coarse_alpha: RERANK_PAIR_GRADIENT_PEAK_COARSE_ALPHA,
-    min_luma: RERANK_PAIR_GRADIENT_PEAK_MIN_LUMA,
-    chroma_cap: RERANK_PAIR_GRADIENT_PEAK_MAX_COARSE_CHROMA,
-    peak_min_dominance: RERANK_PAIR_GRADIENT_PEAK_MIN_DOMINANCE,
-};
-
-#[inline]
 fn reconstruction_lambda(distance: f32) -> f32 {
     const RECIP_RERANKING: f32 = 1. / (RERANK_LAMBDA_D1 - RERANK_LAMBDA_D0);
     let ramp = ((distance - RERANK_LAMBDA_D0) * RECIP_RERANKING).clamp(0.0, 1.0);
-    let multiplier = fmla(ramp, RERANK_LAMBDA_HI - RERANK_LAMBDA_LO, RERANK_LAMBDA_LO);
+    let mut multiplier = fmla(ramp, RERANK_LAMBDA_HI - RERANK_LAMBDA_LO, RERANK_LAMBDA_LO);
+    // Below the knee the ramp bows under the line, keeping both of its ends.
+    if distance > RERANK_LAMBDA_D0 && distance < RERANK_LAMBDA_KNEE {
+        const KNEE_RAMP: f32 = (RERANK_LAMBDA_KNEE - RERANK_LAMBDA_D0) * RECIP_RERANKING;
+        let t = (distance - RERANK_LAMBDA_D0) / (RERANK_LAMBDA_KNEE - RERANK_LAMBDA_D0);
+        multiplier = fmla(
+            t.powf(RERANK_LAMBDA_KNEE_POWER),
+            KNEE_RAMP * (RERANK_LAMBDA_HI - RERANK_LAMBDA_LO),
+            RERANK_LAMBDA_LO,
+        );
+    }
     RD_LAMBDA * multiplier
 }
 
@@ -1474,10 +1770,26 @@ fn sub8_strategy_costs(
         for c in 0..3 {
             forward_sub8_transform(ctx, strategy, &pixels[c], &mut coeffs[c]);
         }
-        let [x, y, b] = &mut ***coeffs;
-        apply_cfl(ctx, CflXyb { x, y, b }, 64, cmap_factor);
+        {
+            let [x, y, b] = &mut ***coeffs;
+            apply_cfl(ctx, CflXyb { x, y, b }, 64, cmap_factor);
+        }
+        if coefficient_rebase(prices, strategy) {
+            let mut error = [0.0f32; 64];
+            rebase_cfl_coefficients(
+                ctx,
+                coeffs,
+                &mut error,
+                strategy,
+                qac,
+                distance,
+                1,
+                1,
+                cmap_factor,
+            );
+        }
         let (distortion, rate) = coefficient_dist_and_rate(
-            ctx, strategy, coeffs, 64, qac, qm_mult_x, distance, 1, 1, prices, visible,
+            ctx, strategy, coeffs, 64, qac, qac, qm_mult_x, distance, 1, 1, prices, visible,
         );
         fmla(RD_LAMBDA, rate + meta_r, distortion)
     };
@@ -1543,164 +1855,6 @@ fn cmap_factors(
 }
 
 const MERGE_RISK_K: f32 = std::f32::consts::LOG2_E;
-
-/// Fraction of the region's Y variance carried by the smooth >=4px-scale
-/// component. Luminance ramps (sun beams, vignettes) score high; flat sky and
-/// texture-dominated regions score low.
-/// `w`/`h` must be multiples of 4 (transform sizes always are).
-#[derive(Clone, Copy)]
-pub(crate) struct GradientRegionStats {
-    pub(crate) dominance: f32,
-    pub(crate) mean: f32,
-    pub(crate) chroma: f32,
-}
-
-pub(crate) type GradientRegionStatsFn =
-    fn(&Image3F, usize, usize, usize, usize, f32) -> GradientRegionStats;
-
-#[inline]
-pub(crate) fn finish_gradient_region_stats(
-    means: &[f32],
-    within_sum: f32,
-    chroma_sum: f32,
-    pixel_count: usize,
-    eps: f32,
-) -> GradientRegionStats {
-    let n_cells = means.len() as f32;
-    let within = within_sum / n_cells;
-    let grand = means.iter().sum::<f32>() / n_cells;
-    let lf = means.iter().map(|m| (m - grand) * (m - grand)).sum::<f32>() / n_cells;
-    GradientRegionStats {
-        dominance: lf / (lf + within + eps),
-        mean: grand,
-        chroma: chroma_sum / pixel_count as f32,
-    }
-}
-
-pub(crate) fn gradient_region_stats_scalar(
-    opsin: &Image3F,
-    px0: usize,
-    py0: usize,
-    w: usize,
-    h: usize,
-    eps: f32,
-) -> GradientRegionStats {
-    let xs = opsin.xsize();
-    let ys = opsin.ysize();
-    let cw = w / 4;
-    let ch = h / 4;
-    let mut means = [0.0f32; 256]; // 64x64 region -> 16x16 cells max
-    let mut within = 0.0f32;
-    for cy in 0..ch {
-        for cx in 0..cw {
-            let mut s = 0.0f32;
-            let mut s2 = 0.0f32;
-            for dy in 0..4 {
-                let row = opsin.plane_row(1, (py0 + cy * 4 + dy).min(ys - 1));
-                for dx in 0..4 {
-                    let sx = (px0 + cx * 4 + dx).min(xs - 1);
-                    let v = row[sx];
-                    s += v;
-                    s2 = fmla(v, v, s2);
-                }
-            }
-            let m = s * (1.0 / 16.0);
-            means[cy * cw + cx] = m;
-            within += (s2 * (1.0 / 16.0) - m * m).max(0.0);
-        }
-    }
-    finish_gradient_region_stats(&means[..cw * ch], within, 0.0, w * h, eps)
-}
-
-pub(crate) fn gradient_region_stats_with_chroma_scalar(
-    opsin: &Image3F,
-    px0: usize,
-    py0: usize,
-    w: usize,
-    h: usize,
-    eps: f32,
-) -> GradientRegionStats {
-    let xs = opsin.xsize();
-    let ys = opsin.ysize();
-    let cw = w / 4;
-    let ch = h / 4;
-    let mut means = [0.0f32; 256];
-    let mut within = 0.0f32;
-    let mut chroma = 0.0f32;
-    for cy in 0..ch {
-        for cx in 0..cw {
-            let mut s = 0.0f32;
-            let mut s2 = 0.0f32;
-            for dy in 0..4 {
-                let y = (py0 + cy * 4 + dy).min(ys - 1);
-                let row = opsin.plane_row(1, y);
-                let xrow = opsin.plane_row(0, y);
-                let brow = opsin.plane_row(2, y);
-                for dx in 0..4 {
-                    let sx = (px0 + cx * 4 + dx).min(xs - 1);
-                    let v = row[sx];
-                    s += v;
-                    s2 = fmla(v, v, s2);
-                    chroma += xrow[sx].abs() + (brow[sx] - v).abs();
-                }
-            }
-            let m = s * (1.0 / 16.0);
-            means[cy * cw + cx] = m;
-            within += (s2 * (1.0 / 16.0) - m * m).max(0.0);
-        }
-    }
-    finish_gradient_region_stats(&means[..cw * ch], within, chroma, w * h, eps)
-}
-
-pub(crate) fn select_gradient_region_stats_fn() -> GradientRegionStatsFn {
-    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
-    {
-        return |opsin, px, py, w, h, eps| unsafe {
-            crate::neon::gradient_region_stats_neon(opsin, px, py, w, h, eps)
-        };
-    }
-    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        return |opsin, px, py, w, h, eps| unsafe {
-            crate::avx::gradient_region_stats_avx2(opsin, px, py, w, h, eps)
-        };
-    }
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "sse"))]
-    if is_x86_feature_detected!("sse4.1") {
-        return |opsin, px, py, w, h, eps| unsafe {
-            crate::sse::gradient_region_stats_sse41(opsin, px, py, w, h, eps)
-        };
-    }
-    #[cfg(all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128"))]
-    return crate::wasm::gradient_region_stats_wasm;
-    #[allow(unreachable_code)]
-    gradient_region_stats_scalar
-}
-
-pub(crate) fn select_gradient_region_stats_with_chroma_fn() -> GradientRegionStatsFn {
-    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
-    {
-        return |opsin, px, py, w, h, eps| unsafe {
-            crate::neon::gradient_region_stats_with_chroma_neon(opsin, px, py, w, h, eps)
-        };
-    }
-    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        return |opsin, px, py, w, h, eps| unsafe {
-            crate::avx::gradient_region_stats_with_chroma_avx2(opsin, px, py, w, h, eps)
-        };
-    }
-    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "sse"))]
-    if is_x86_feature_detected!("sse4.1") {
-        return |opsin, px, py, w, h, eps| unsafe {
-            crate::sse::gradient_region_stats_with_chroma_sse41(opsin, px, py, w, h, eps)
-        };
-    }
-    #[cfg(all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128"))]
-    return crate::wasm::gradient_region_stats_with_chroma_wasm;
-    #[allow(unreachable_code)]
-    gradient_region_stats_with_chroma_scalar
-}
 
 #[inline]
 fn risk_gated(k: f32, accept: f32, q_min: f32, q_max: f32, area_scale: f32) -> f32 {

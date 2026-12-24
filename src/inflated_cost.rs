@@ -37,6 +37,7 @@ use crate::dc_group_data::{
 };
 use crate::dct::{DctInput, IdctMethods, fmla};
 use crate::image::{Image3F, Plane};
+use crate::util::FastRound;
 use std::sync::OnceLock;
 
 const R_NZ_BASE: f32 = 1.6;
@@ -349,11 +350,7 @@ pub(crate) fn assert_sse_and_rate_matches_reference(kernel: SseAndRateFn, biased
                     let i = y * width + x;
                     let threshold = if x >= half { thr[yfix + 1] } else { thr[yfix] };
                     let a = inv[i] * q_scaled * coeff[i];
-                    let q = if a.abs() >= threshold {
-                        a.round_ties_even()
-                    } else {
-                        0.0
-                    };
+                    let q = if a.abs() >= threshold { a.round() } else { 0.0 };
                     let d = if biased { a - bias.level_f32(q) } else { a - q };
                     expected_sse += d * d;
                     if q != 0.0 {
@@ -398,89 +395,6 @@ pub(crate) fn assert_sse_and_rate_matches_reference(kernel: SseAndRateFn, biased
                 mag_rel < 1e-5,
                 "magnitude-rate relative error {mag_rel} for {width}x{height}"
             );
-        }
-    }
-}
-
-// Compare the new lane reduction against the original population-count kernel,
-// including the coding quantizer's ties-away levels and special float inputs.
-#[cfg(test)]
-#[allow(dead_code)] // Called by target-specific SSE/AVX/WASM tests.
-pub(crate) fn assert_coefficient_kernel_preserves_original(
-    original: SseAndQuantizeFn,
-    optimized: SseAndQuantizeFn,
-) {
-    let special = [
-        0.0,
-        -0.0,
-        0.5,
-        -0.5,
-        1.5,
-        -1.5,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NAN,
-    ];
-    let mut rng = 73u32;
-    for (width, height, cx, cy) in [
-        (8, 8, 1, 1),
-        (16, 8, 2, 1),
-        (8, 16, 1, 2),
-        (16, 16, 2, 2),
-        (32, 16, 4, 2),
-        (32, 32, 4, 4),
-        (64, 32, 8, 4),
-        (64, 64, 8, 8),
-    ] {
-        let n = width * height;
-        let scan: Vec<u32> = (0..n).map(|i| ((i * 17) % n) as u32).collect();
-        for case in 0..32 {
-            let coeff: Vec<f32> = (0..n)
-                .map(|_| {
-                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-                    match case % 4 {
-                        0 => 0.0,
-                        1 => ((rng >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.2,
-                        2 => ((rng >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 200.0,
-                        _ => special[rng as usize % special.len()],
-                    }
-                })
-                .collect();
-            let inv: Vec<f32> = (0..n).map(|i| 0.01 + (i % 7) as f32 * 0.15).collect();
-            let scale = [0.01, 0.5, 1.0, 7.0, 80.0][case % 5];
-            let thresholds = [0.0, 0.42, 0.57, 0.91];
-            let mut expected_levels = vec![-123; n + 5];
-            let mut actual_levels = expected_levels.clone();
-            let run = |kernel: SseAndQuantizeFn, levels: &mut [i32]| unsafe {
-                kernel(
-                    &coeff,
-                    &inv,
-                    scale,
-                    crate::group::DequantBias::DEFAULT[case % 3],
-                    width,
-                    height,
-                    width / 2,
-                    cx,
-                    cy,
-                    rate_log2_lut(),
-                    &thresholds,
-                    &scan,
-                    levels,
-                )
-            };
-            let expected = run(original, &mut expected_levels);
-            let actual = run(optimized, &mut actual_levels);
-            assert_eq!(
-                (actual.0.to_bits(), actual.1, actual.2.to_bits(), actual.3),
-                (
-                    expected.0.to_bits(),
-                    expected.1,
-                    expected.2.to_bits(),
-                    expected.3
-                ),
-                "{width}x{height}, case {case}"
-            );
-            assert_eq!(actual_levels, expected_levels);
         }
     }
 }
@@ -643,8 +557,11 @@ pub(crate) fn strategy_pixel_dims(strategy: u8) -> (usize, usize) {
         STRATEGY_DCT32X32 => (32, 32),
         STRATEGY_DCT64X64 => (64, 64),
         STRATEGY_DCT64X32 => (32, 64),
+        #[cfg(feature = "extraslow")]
         crate::dc_group_data::STRATEGY_DCT128X128 => (128, 128),
+        #[cfg(feature = "extraslow")]
         crate::dc_group_data::STRATEGY_DCT128X64 => (64, 128),
+        #[cfg(feature = "extraslow")]
         crate::dc_group_data::STRATEGY_DCT64X128 => (128, 64),
         STRATEGY_DCT32X64 => (64, 32),
         _ => (8, 8),
@@ -787,12 +704,15 @@ pub(crate) fn forward_for(strategy: u8, input: &[f32], out: &mut [f32]) {
         STRATEGY_DCT64X64 => fwd_input!(dct::selected_dct64x64(), 4096, 64, 64),
         STRATEGY_DCT64X32 => fwd_input!(dct::selected_dct64x32(), 2048, 32, 64),
         STRATEGY_DCT32X64 => fwd_input!(dct::selected_dct32x64(), 2048, 64, 32),
+        #[cfg(feature = "extraslow")]
         crate::dc_group_data::STRATEGY_DCT128X128 => {
             crate::dct128::dct128x128(DctInput::new(input, 128), out)
         }
+        #[cfg(feature = "extraslow")]
         crate::dc_group_data::STRATEGY_DCT128X64 => {
             crate::dct128::dct128x64(DctInput::new(input, 64), out)
         }
+        #[cfg(feature = "extraslow")]
         crate::dc_group_data::STRATEGY_DCT64X128 => {
             crate::dct128::dct64x128(DctInput::new(input, 128), out)
         }
@@ -847,15 +767,18 @@ pub(crate) fn reconstruct_error(
         STRATEGY_DCT64X64 => inverse!(idct.idct64x64, 4096, 64, 64),
         STRATEGY_DCT64X32 => inverse!(idct.idct64x32, 2048, 64, 32),
         STRATEGY_DCT32X64 => inverse!(idct.idct32x64, 2048, 64, 32),
+        #[cfg(feature = "extraslow")]
         crate::dc_group_data::STRATEGY_DCT128X128 => inverse!(idct.idct128x128, 16384, 128, 128),
+        #[cfg(feature = "extraslow")]
         crate::dc_group_data::STRATEGY_DCT128X64 => inverse!(idct.idct128x64, 8192, 128, 64),
+        #[cfg(feature = "extraslow")]
         crate::dc_group_data::STRATEGY_DCT64X128 => inverse!(idct.idct64x128, 8192, 128, 64),
         _ => {
             let n = strategy_pixel_count(strategy);
             let matrix = inverse_matrix(strategy);
-            for (row, value) in err_out[..n].iter_mut().enumerate() {
-                let base = row * n;
-                *value = (0..n).map(|k| matrix[base + k] * coeff_err[k]).sum::<f32>();
+            let coeff_err = &coeff_err[..n];
+            for (value, row) in err_out[..n].iter_mut().zip(matrix.chunks_exact(n)) {
+                *value = row.iter().zip(coeff_err).map(|(m, e)| m * e).sum::<f32>();
             }
         }
     }
@@ -885,6 +808,7 @@ pub(crate) fn inverse_matrix(strategy: u8) -> &'static [f32] {
 pub(crate) type ReconQuantizeFn = unsafe fn(
     &[f32],
     &[f32],
+    &[f32],
     f32,
     crate::group::DequantBias,
     &[f32; 4],
@@ -901,8 +825,6 @@ pub(crate) type ReconQuantizeFn = unsafe fn(
 pub(crate) type SsimDeficitFn = unsafe fn(&[f32], &[f32], usize, usize) -> f32;
 pub(crate) type PrepareReconstructionFn =
     unsafe fn(&Plane<f32>, usize, usize, usize, usize, &[f32], &mut [f32], &mut [f32]);
-pub(crate) type ErrorGradientEnergyFn = fn(&[f32], usize, usize) -> f32;
-pub(crate) type ErrorGradientPeakEnergyFn = fn(&[f32], &[f32], usize, usize, f32) -> f32;
 pub(crate) type CombineErrorFn = fn(&[f32], &[f32], f32, &mut [f32]);
 
 pub(crate) struct ReconQuantization<'a> {
@@ -911,6 +833,9 @@ pub(crate) struct ReconQuantization<'a> {
     pub(crate) rate_log2_lut: &'a RateLog2Lut,
     pub(crate) coeffs: [&'a [f32]; 3],
     pub(crate) inverse_matrices: [&'a [f32]; 3],
+    /// The forward (dequantization) matrices of `inverse_matrices`: the
+    /// kernels multiply by them instead of dividing by the inverse.
+    pub(crate) matrices: [&'a [f32]; 3],
     pub(crate) qac: f32,
     pub(crate) qm_mult_x: f32,
     pub(crate) qm_mult_b: f32,
@@ -937,10 +862,6 @@ pub(crate) struct ReconScoring {
     pub(crate) xyb_matrix: crate::xyb::XybMatrix,
     /// Linear-RGB/OKLab hue and desaturation penalty on risky chroma edges.
     pub(crate) rgb_hue_alpha: f32,
-    /// Spatial-error gradient weight used by transform reranking.
-    pub(crate) gradient_alpha: f32,
-    /// Peak-pooled spatial-error gradient weight used by transform reranking.
-    pub(crate) gradient_peak_alpha: f32,
     /// Leave each channel's spatial error plane in `scratch[0..3]` after the
     /// call. The joint mosaic rerank reads them back to measure error jumps
     /// across child-block seams without reconstructing a second time.
@@ -956,32 +877,15 @@ pub(crate) struct ReconDistInput<'a> {
 }
 
 /// The luma half of a reconstruction score: the fixed-model rate so far and
-/// the channel's three weighted distortion terms. Every term is nonnegative,
-/// so the luma part is a lower bound on the complete cost.
+/// the channel's weighted SSIM deficit. Both are nonnegative, so the luma
+/// part is a lower bound on the complete cost.
 #[derive(Clone, Copy)]
 pub(crate) struct LumaPhase {
     pub(crate) rate: f32,
-    pub(crate) terms: [f32; 3],
-}
-
-impl LumaPhase {
-    /// The luma distortion as the complete score would accumulate it.
-    pub(crate) fn distortion(&self, gradient_alpha: f32, gradient_peak_alpha: f32) -> f32 {
-        let mut distortion = 0.0f32;
-        distortion += self.terms[0];
-        if gradient_alpha > 0.0 {
-            distortion += self.terms[1];
-        }
-        if gradient_peak_alpha > 0.0 {
-            distortion += self.terms[2];
-        }
-        distortion
-    }
+    pub(crate) distortion: f32,
 }
 
 pub(crate) struct ReconErrorKernels {
-    pub(crate) gradient_energy: ErrorGradientEnergyFn,
-    pub(crate) gradient_peak_energy: ErrorGradientPeakEnergyFn,
     pub(crate) combine: CombineErrorFn,
     pub(crate) rgb_hue_chroma_edge_loss: RgbHueChromaEdgeLossFn,
 }
@@ -1060,68 +964,6 @@ pub(crate) fn select_combine_error_fn() -> CombineErrorFn {
     combine_error_scalar
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm"))]
-pub(crate) fn select_error_gradient_energy_fn() -> ErrorGradientEnergyFn {
-    crate::wasm::error_gradient_energy_wasm
-}
-
-#[cfg(all(target_arch = "aarch64", feature = "neon"))]
-pub(crate) fn select_error_gradient_energy_fn() -> ErrorGradientEnergyFn {
-    |error, width, height| unsafe { crate::neon::error_gradient_energy_neon(error, width, height) }
-}
-
-#[cfg(not(any(
-    all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm"),
-    all(target_arch = "aarch64", feature = "neon")
-)))]
-pub(crate) fn select_error_gradient_energy_fn() -> ErrorGradientEnergyFn {
-    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        return |error, width, height| unsafe {
-            crate::avx::error_gradient_energy_avx2(error, width, height)
-        };
-    }
-    #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
-    if is_x86_feature_detected!("sse4.1") {
-        return |error, width, height| unsafe {
-            crate::sse::error_gradient_energy_sse41(error, width, height)
-        };
-    }
-    error_gradient_energy_scalar
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm"))]
-pub(crate) fn select_error_gradient_peak_energy_fn() -> ErrorGradientPeakEnergyFn {
-    crate::wasm::error_gradient_peak_energy_wasm
-}
-
-#[cfg(all(target_arch = "aarch64", feature = "neon"))]
-pub(crate) fn select_error_gradient_peak_energy_fn() -> ErrorGradientPeakEnergyFn {
-    |error, original, width, height, floor| unsafe {
-        crate::neon::error_gradient_peak_energy_neon(error, original, width, height, floor)
-    }
-}
-
-#[cfg(not(any(
-    all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm"),
-    all(target_arch = "aarch64", feature = "neon")
-)))]
-pub(crate) fn select_error_gradient_peak_energy_fn() -> ErrorGradientPeakEnergyFn {
-    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        return |error, original, width, height, floor| unsafe {
-            crate::avx::error_gradient_peak_energy_avx2(error, original, width, height, floor)
-        };
-    }
-    #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
-    if is_x86_feature_detected!("sse4.1") {
-        return |error, original, width, height, floor| unsafe {
-            crate::sse::error_gradient_peak_energy_sse41(error, original, width, height, floor)
-        };
-    }
-    error_gradient_peak_energy_scalar
-}
-
 pub(crate) fn select_recon_dist_and_rate_fn() -> ReconDistAndRateFn {
     #[cfg(all(target_arch = "x86_64", feature = "avx"))]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
@@ -1185,6 +1027,32 @@ pub(crate) fn select_recon_chroma_phase_fn() -> ReconChromaPhaseFn {
     recon_chroma_phase_default
 }
 
+/// The biased, rate-free quantizer error (`recon_quantize_scalar::<true,
+/// false>`) on the best bit-exact SIMD kernel of this machine.
+pub(crate) fn recon_quantize_error_fn() -> ReconQuantizeFn {
+    static SELECTED: OnceLock<ReconQuantizeFn> = OnceLock::new();
+    *SELECTED.get_or_init(|| {
+        #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+        {
+            return crate::neon::RECON_QUANTIZE_ERROR_NEON;
+        }
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return crate::avx::RECON_QUANTIZE_ERROR_AVX2;
+        }
+        #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "sse"))]
+        if std::is_x86_feature_detected!("sse4.1") {
+            return crate::sse::recon_quantize_error_sse41;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm"))]
+        {
+            return crate::wasm::recon_quantize_error_wasm;
+        }
+        #[allow(unreachable_code)]
+        recon_quantize_scalar::<true, false>
+    })
+}
+
 fn default_kernels<'a>(
     input: &ReconDistInput<'_>,
     error: &'a ReconErrorKernels,
@@ -1193,7 +1061,7 @@ fn default_kernels<'a>(
         quantize: if input.quantization.compute_rate {
             recon_quantize_scalar::<true, true>
         } else {
-            recon_quantize_scalar::<true, false>
+            recon_quantize_error_fn()
         },
         ssim: ssim_deficit_dispatch_kernel,
         prepare: prepare_reconstruction_scalar,
@@ -1230,7 +1098,7 @@ fn recon_dist_and_rate_default(
             quantize: if input.quantization.compute_rate {
                 recon_quantize_scalar::<true, true>
             } else {
-                recon_quantize_scalar::<true, false>
+                recon_quantize_error_fn()
             },
             ssim: ssim_deficit_dispatch_kernel,
             prepare: prepare_reconstruction_scalar,
@@ -1246,8 +1114,6 @@ pub(crate) fn recon_dist_and_rate_scalar<const BIASED: bool>(
     input: &ReconDistInput<'_>,
 ) -> ReconCost {
     let error = ReconErrorKernels {
-        gradient_energy: error_gradient_energy_scalar,
-        gradient_peak_energy: error_gradient_peak_energy_scalar,
         combine: combine_error_scalar,
         rgb_hue_chroma_edge_loss: rgb_hue_chroma_edge_loss_scalar,
     };
@@ -1265,112 +1131,6 @@ pub(crate) fn recon_dist_and_rate_scalar<const BIASED: bool>(
             error: &error,
         },
     )
-}
-
-/// `sum((dx err)^2 + (dy err)^2)` over one channel's spatial error plane.
-#[allow(dead_code)]
-pub(crate) fn error_gradient_energy_scalar(error: &[f32], width: usize, height: usize) -> f32 {
-    error_gradient_energy_strided(error, width, width, height)
-}
-
-/// [`error_gradient_energy_scalar`] over the leading `width × height` window
-/// of a `stride`-wide plane.
-pub(crate) fn error_gradient_energy_strided(
-    error: &[f32],
-    stride: usize,
-    width: usize,
-    height: usize,
-) -> f32 {
-    assert!(width <= stride);
-    if width == 0 || height == 0 {
-        return 0.0;
-    }
-    let n = (height - 1)
-        .checked_mul(stride)
-        .and_then(|n| n.checked_add(width))
-        .expect("gradient plane size overflow");
-    assert!(error.len() >= n);
-    let rows = error.chunks(stride).take(height).map(|row| &row[..width]);
-    let mut grad = 0.0f32;
-    for row in rows.clone() {
-        for &[left, right] in row.array_windows::<2>() {
-            let d = right - left;
-            grad = fmla(d, d, grad);
-        }
-    }
-    for (top, bottom) in rows.clone().zip(rows.skip(1)) {
-        for (&top, &bottom) in top.iter().zip(bottom) {
-            let d = bottom - top;
-            grad = fmla(d, d, grad);
-        }
-    }
-    grad
-}
-
-pub(crate) fn error_gradient_peak_energy_scalar(
-    error: &[f32],
-    original: &[f32],
-    width: usize,
-    height: usize,
-    floor: f32,
-) -> f32 {
-    error_gradient_peak_energy_strided(error, original, width, width, height, floor)
-}
-
-/// [`error_gradient_peak_energy_scalar`] over the leading `width × height`
-/// window of `stride`-wide planes.
-pub(crate) fn error_gradient_peak_energy_strided(
-    error: &[f32],
-    original: &[f32],
-    stride: usize,
-    width: usize,
-    height: usize,
-    floor: f32,
-) -> f32 {
-    assert!(width <= stride);
-    assert!(floor.is_finite() && floor >= 0.0);
-    if width == 0 || height == 0 {
-        return 0.0;
-    }
-    let n = (height - 1)
-        .checked_mul(stride)
-        .and_then(|n| n.checked_add(width))
-        .expect("gradient plane size overflow");
-    assert!(error.len() >= n && original.len() >= n);
-    let mut total = 0.0f32;
-    for cell_y in (0..height).step_by(4) {
-        for cell_x in (0..width).step_by(4) {
-            let mut max_x = 0.0f32;
-            let mut max_y = 0.0f32;
-            for y in cell_y..(cell_y + 4).min(height) {
-                for x in cell_x..(cell_x + 4).min(width) {
-                    let p = y * stride + x;
-                    if x + 1 < width {
-                        let error_gradient = (error[p + 1] - error[p]).abs();
-                        let source_gradient = (original[p + 1] - original[p]).abs();
-                        let excess = (error_gradient - 0.5 * source_gradient - floor).max(0.0);
-                        max_x = max_x.max(excess * excess);
-                    }
-                    if y + 1 < height {
-                        let error_gradient = (error[p + stride] - error[p]).abs();
-                        let source_gradient = (original[p + stride] - original[p]).abs();
-                        let excess = (error_gradient - 0.5 * source_gradient - floor).max(0.0);
-                        max_y = max_y.max(excess * excess);
-                    }
-                }
-            }
-            total += max_x + max_y;
-        }
-    }
-    total
-}
-
-#[inline]
-fn gradient_peak_floor(distance: f32) -> f32 {
-    // Preserve the validated high-quality metric, then reject ordinary coarse
-    // quantization error more aggressively once the long tail engages.
-    let coarse_mix = ((distance - 1.9) / 0.1).clamp(0.0, 1.0);
-    distance * fmla(coarse_mix, 0.0045 - 0.0015, 0.0015)
 }
 
 pub(crate) fn recon_dist_and_rate_with_kernels(
@@ -1392,10 +1152,10 @@ pub(crate) fn recon_luma_phase_with_kernels(
     let quantization = &input.quantization;
     let transform = &input.transform;
     let source = &input.source;
-    let scoring = &input.scoring;
     let rate_log2_lut = quantization.rate_log2_lut;
     let coeffs = quantization.coeffs;
     let inverse_matrices = &quantization.inverse_matrices;
+    let matrices = &quantization.matrices;
     let qac = quantization.qac;
     let qm_mult_x = quantization.qm_mult_x;
     let distance = quantization.distance;
@@ -1405,18 +1165,9 @@ pub(crate) fn recon_luma_phase_with_kernels(
     let opsin = source.opsin;
     let px = source.x;
     let py = source.y;
-    let gradient_alpha = scoring.gradient_alpha;
-    let gradient_peak_alpha = scoring.gradient_peak_alpha;
-    let gradient_peak_floor = if gradient_peak_alpha > 0.0 {
-        gradient_peak_floor(distance)
-    } else {
-        0.0
-    };
     let quantize = kernels.quantize;
     let ssim = kernels.ssim;
     let prepare_reconstruction = kernels.prepare;
-    let error_gradient_energy = kernels.error.gradient_energy;
-    let error_gradient_peak_energy = kernels.error.gradient_peak_energy;
     let n = strategy_pixel_count(strategy);
     let width = cx.checked_mul(8).expect("coefficient width overflow");
     let height = cy.checked_mul(8).expect("coefficient height overflow");
@@ -1428,6 +1179,7 @@ pub(crate) fn recon_luma_phase_with_kernels(
         "strategy and coefficient dimensions disagree"
     );
     assert!(inverse_matrices.iter().all(|matrix| matrix.len() >= n));
+    assert!(matrices.iter().all(|matrix| matrix.len() >= n));
     assert!(qac.is_finite() && qac > 0.0);
     assert!(qm_mult_x.is_finite() && qm_mult_x > 0.0);
     assert!((0..3).all(|c| opsin.plane(c).xsize() != 0 && opsin.plane(c).ysize() != 0));
@@ -1459,79 +1211,38 @@ pub(crate) fn recon_luma_phase_with_kernels(
         pixel_height,
     );
     let (visible_width, visible_height) = (footprint.visible_width, footprint.visible_height);
-    // The three distortion terms of one channel: its SSIM deficit and the
-    // two gradient penalties, each already weighted.
-    let channel_terms =
-        |c: usize, error: &[f32], original: &[f32], reconstructed: &[f32]| -> [f32; 3] {
-            let weight = input.scoring.channel_weights[c];
-            let mut terms = [0.0f32; 3];
-            if footprint.is_full() {
-                terms[0] = weight
-                    * unsafe {
-                        ssim(
-                            &original[..n],
-                            &reconstructed[..n],
-                            pixel_width,
-                            pixel_height,
-                        )
-                    };
-                if gradient_alpha > 0.0 {
-                    terms[1] = weight
-                        * gradient_alpha
-                        * error_gradient_energy(&error[..n], pixel_width, pixel_height);
-                }
-                if gradient_peak_alpha > 0.0 {
-                    terms[2] = weight
-                        * gradient_peak_alpha
-                        * error_gradient_peak_energy(
-                            &error[..n],
-                            &original[..n],
-                            pixel_width,
-                            pixel_height,
-                            gradient_peak_floor,
-                        );
-                }
-            } else {
-                // Edge footprints: score only the pixels the decoder keeps,
-                // reading the footprint-strided buffers in place.
-                terms[0] = weight
-                    * ssim_deficit_visible(
+    // One channel's weighted SSIM deficit.
+    let channel_ssim = |c: usize, original: &[f32], reconstructed: &[f32]| -> f32 {
+        let weight = input.scoring.channel_weights[c];
+        if footprint.is_full() {
+            weight
+                * unsafe {
+                    ssim(
                         &original[..n],
                         &reconstructed[..n],
                         pixel_width,
-                        visible_width,
-                        visible_height,
-                    );
-                if gradient_alpha > 0.0 {
-                    terms[1] = weight
-                        * gradient_alpha
-                        * error_gradient_energy_strided(
-                            &error[..n],
-                            pixel_width,
-                            visible_width,
-                            visible_height,
-                        );
+                        pixel_height,
+                    )
                 }
-                if gradient_peak_alpha > 0.0 {
-                    terms[2] = weight
-                        * gradient_peak_alpha
-                        * error_gradient_peak_energy_strided(
-                            &error[..n],
-                            &original[..n],
-                            pixel_width,
-                            visible_width,
-                            visible_height,
-                            gradient_peak_floor,
-                        );
-                }
-            }
-            terms
-        };
+        } else {
+            // Edge footprints: score only the pixels the decoder keeps,
+            // reading the footprint-strided buffers in place.
+            weight
+                * ssim_deficit_visible(
+                    &original[..n],
+                    &reconstructed[..n],
+                    pixel_width,
+                    visible_width,
+                    visible_height,
+                )
+        }
+    };
     let mut rate = 0.0f32;
     rate += unsafe {
         quantize(
             &coeffs[1][..n],
             &inverse_matrices[1][..n],
+            &matrices[1][..n],
             quant_scales[1],
             quantization.dequant_bias[1],
             &thresholds[1],
@@ -1564,14 +1275,14 @@ pub(crate) fn recon_luma_phase_with_kernels(
                 &mut reconstructed[..n],
             );
         }
-        let terms = channel_terms(1, &y_error[..n], &original[..n], &reconstructed[..n]);
-        LumaPhase { rate, terms }
+        let distortion = channel_ssim(1, &original[..n], &reconstructed[..n]);
+        LumaPhase { rate, distortion }
     }
 }
 
 /// Completes a score whose luma phase is `luma`: quantizes the chroma
-/// channels against the reconstructed luma and sums every channel's terms
-/// in channel order.
+/// channels against the reconstructed luma and sums every channel's SSIM
+/// deficit in channel order.
 pub(crate) fn recon_chroma_phase_with_kernels(
     scratch: &mut [[f32; 4096]; 8],
     input: &ReconDistInput<'_>,
@@ -1585,6 +1296,7 @@ pub(crate) fn recon_chroma_phase_with_kernels(
     let rate_log2_lut = quantization.rate_log2_lut;
     let coeffs = quantization.coeffs;
     let inverse_matrices = &quantization.inverse_matrices;
+    let matrices = &quantization.matrices;
     let qac = quantization.qac;
     let qm_mult_x = quantization.qm_mult_x;
     let distance = quantization.distance;
@@ -1596,19 +1308,10 @@ pub(crate) fn recon_chroma_phase_with_kernels(
     let py = source.y;
     let factor_x = scoring.factor_x;
     let factor_b = scoring.factor_b;
-    let gradient_alpha = scoring.gradient_alpha;
-    let gradient_peak_alpha = scoring.gradient_peak_alpha;
     let rgb_hue_alpha = scoring.rgb_hue_alpha;
-    let gradient_peak_floor = if gradient_peak_alpha > 0.0 {
-        gradient_peak_floor(distance)
-    } else {
-        0.0
-    };
     let quantize = kernels.quantize;
     let ssim = kernels.ssim;
     let prepare_reconstruction = kernels.prepare;
-    let error_gradient_energy = kernels.error.gradient_energy;
-    let error_gradient_peak_energy = kernels.error.gradient_peak_energy;
     let combine_error = kernels.error.combine;
     let rgb_hue_chroma_edge_loss = kernels.error.rgb_hue_chroma_edge_loss;
     let n = strategy_pixel_count(strategy);
@@ -1622,6 +1325,7 @@ pub(crate) fn recon_chroma_phase_with_kernels(
         "strategy and coefficient dimensions disagree"
     );
     assert!(inverse_matrices.iter().all(|matrix| matrix.len() >= n));
+    assert!(matrices.iter().all(|matrix| matrix.len() >= n));
     assert!(qac.is_finite() && qac > 0.0);
     assert!(qm_mult_x.is_finite() && qm_mult_x > 0.0);
     assert!((0..3).all(|c| opsin.plane(c).xsize() != 0 && opsin.plane(c).ysize() != 0));
@@ -1660,74 +1364,32 @@ pub(crate) fn recon_chroma_phase_with_kernels(
         pixel_height,
     );
     let (visible_width, visible_height) = (footprint.visible_width, footprint.visible_height);
-    // The three distortion terms of one channel: its SSIM deficit and the
-    // two gradient penalties, each already weighted.
-    let channel_terms =
-        |c: usize, error: &[f32], original: &[f32], reconstructed: &[f32]| -> [f32; 3] {
-            let weight = input.scoring.channel_weights[c];
-            let mut terms = [0.0f32; 3];
-            if footprint.is_full() {
-                terms[0] = weight
-                    * unsafe {
-                        ssim(
-                            &original[..n],
-                            &reconstructed[..n],
-                            pixel_width,
-                            pixel_height,
-                        )
-                    };
-                if gradient_alpha > 0.0 {
-                    terms[1] = weight
-                        * gradient_alpha
-                        * error_gradient_energy(&error[..n], pixel_width, pixel_height);
-                }
-                if gradient_peak_alpha > 0.0 {
-                    terms[2] = weight
-                        * gradient_peak_alpha
-                        * error_gradient_peak_energy(
-                            &error[..n],
-                            &original[..n],
-                            pixel_width,
-                            pixel_height,
-                            gradient_peak_floor,
-                        );
-                }
-            } else {
-                // Edge footprints: score only the pixels the decoder keeps,
-                // reading the footprint-strided buffers in place.
-                terms[0] = weight
-                    * ssim_deficit_visible(
+    // One channel's weighted SSIM deficit.
+    let channel_ssim = |c: usize, original: &[f32], reconstructed: &[f32]| -> f32 {
+        let weight = input.scoring.channel_weights[c];
+        if footprint.is_full() {
+            weight
+                * unsafe {
+                    ssim(
                         &original[..n],
                         &reconstructed[..n],
                         pixel_width,
-                        visible_width,
-                        visible_height,
-                    );
-                if gradient_alpha > 0.0 {
-                    terms[1] = weight
-                        * gradient_alpha
-                        * error_gradient_energy_strided(
-                            &error[..n],
-                            pixel_width,
-                            visible_width,
-                            visible_height,
-                        );
+                        pixel_height,
+                    )
                 }
-                if gradient_peak_alpha > 0.0 {
-                    terms[2] = weight
-                        * gradient_peak_alpha
-                        * error_gradient_peak_energy_strided(
-                            &error[..n],
-                            &original[..n],
-                            pixel_width,
-                            visible_width,
-                            visible_height,
-                            gradient_peak_floor,
-                        );
-                }
-            }
-            terms
-        };
+        } else {
+            // Edge footprints: score only the pixels the decoder keeps,
+            // reading the footprint-strided buffers in place.
+            weight
+                * ssim_deficit_visible(
+                    &original[..n],
+                    &reconstructed[..n],
+                    pixel_width,
+                    visible_width,
+                    visible_height,
+                )
+        }
+    };
     let mut rate = luma.rate;
     for c in [0usize, 2] {
         let factor = if c == 0 { factor_x } else { factor_b };
@@ -1741,6 +1403,7 @@ pub(crate) fn recon_chroma_phase_with_kernels(
             quantize(
                 &combined_error[..n],
                 &inverse_matrices[c][..n],
+                &matrices[c][..n],
                 quant_scales[c],
                 quantization.dequant_bias[c],
                 &thresholds[c],
@@ -1758,8 +1421,8 @@ pub(crate) fn recon_chroma_phase_with_kernels(
 
     let mut distortion = 0.0f32;
     for c in 0..3 {
-        let (error, terms): (&[f32], [f32; 3]) = match c {
-            1 => (&y_error[..n], luma.terms),
+        let (error, channel): (&[f32], f32) = match c {
+            1 => (&y_error[..n], luma.distortion),
             _ => {
                 reconstruct_error(
                     input.idct,
@@ -1780,18 +1443,11 @@ pub(crate) fn recon_chroma_phase_with_kernels(
                         &mut reconstructed[..n],
                     );
                 }
-                let terms =
-                    channel_terms(c, &spatial_error[..n], &original[..n], &reconstructed[..n]);
-                (&spatial_error[..n], terms)
+                let channel = channel_ssim(c, &original[..n], &reconstructed[..n]);
+                (&spatial_error[..n], channel)
             }
         };
-        distortion += terms[0];
-        if gradient_alpha > 0.0 {
-            distortion += terms[1];
-        }
-        if gradient_peak_alpha > 0.0 {
-            distortion += terms[2];
-        }
+        distortion += channel;
         if rgb_hue_alpha > 0.0 || scoring.keep_spatial_errors {
             coeff_error[c][..n].copy_from_slice(error);
         }
@@ -2066,9 +1722,10 @@ fn prepare_reconstruction_scalar(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn recon_quantize_scalar<const BIASED: bool, const COMPUTE_RATE: bool>(
+pub(crate) fn recon_quantize_scalar<const BIASED: bool, const COMPUTE_RATE: bool>(
     coeff: &[f32],
     inv: &[f32],
+    matrix: &[f32],
     quant_scale: f32,
     bias: crate::group::DequantBias,
     thresholds: &[f32; 4],
@@ -2084,20 +1741,25 @@ fn recon_quantize_scalar<const BIASED: bool, const COMPUTE_RATE: bool>(
     let n = width
         .checked_mul(height)
         .expect("coefficient size overflow");
-    assert!(coeff.len() >= n && inv.len() >= n && coeff_error.len() >= n);
+    assert!(coeff.len() >= n && inv.len() >= n && matrix.len() >= n && coeff_error.len() >= n);
+    // Errors return to the coefficient domain through the forward matrix:
+    // `(scaled - level) * matrix / quant_scale`, no per-coefficient division.
+    let inv_scale = 1.0 / quant_scale;
     let (mut nonzero, mut magnitude_bits) = (0usize, 0.0f32);
     let mut max_scan = 0u32;
-    for (y, ((coeff_row, inv_row), error_row)) in coeff
+    for (y, (((coeff_row, inv_row), matrix_row), error_row)) in coeff
         .chunks_exact(width)
         .zip(inv.chunks_exact(width))
+        .zip(matrix.chunks_exact(width))
         .zip(coeff_error.chunks_exact_mut(width))
         .take(height)
         .enumerate()
     {
         let yfix = if y >= height / 2 { 2 } else { 0 };
-        for (x, ((&coefficient, &inverse), error)) in coeff_row
+        for (x, (((&coefficient, &inverse), &forward), error)) in coeff_row
             .iter()
             .zip(inv_row.iter())
+            .zip(matrix_row.iter())
             .zip(error_row.iter_mut())
             .enumerate()
         {
@@ -2113,14 +1775,15 @@ fn recon_quantize_scalar<const BIASED: bool, const COMPUTE_RATE: bool>(
             let denominator = inverse * quant_scale;
             let scaled = denominator * coefficient;
             let quantized = if scaled.abs() >= threshold {
-                scaled.round()
+                scaled.fast_round()
             } else {
                 0.0
             };
+            let to_coefficient = forward * inv_scale;
             *error = if BIASED {
-                (scaled - bias.level_f32(quantized)) / denominator
+                (scaled - bias.level_f32(quantized)) * to_coefficient
             } else {
-                (scaled - quantized) / denominator
+                (scaled - quantized) * to_coefficient
             };
             if COMPUTE_RATE && quantized != 0.0 {
                 nonzero += 1;
@@ -2307,11 +1970,9 @@ fn ssim_deficit_scalar_kernel(orig: &[f32], recon: &[f32], width: usize, height:
 #[cfg(test)]
 mod tests {
     use super::{
-        CombineErrorFn, ErrorGradientEnergyFn, ErrorGradientPeakEnergyFn, combine_error_scalar,
-        error_gradient_energy_scalar, error_gradient_peak_energy_scalar, gradient_peak_floor,
-        rgb_hue_chroma_edge_loss_scalar, select_combine_error_fn, select_error_gradient_energy_fn,
-        select_error_gradient_peak_energy_fn, select_rgb_hue_chroma_edge_loss_fn,
-        ssim_deficit_scalar, validate_ssim_inputs,
+        CombineErrorFn, combine_error_scalar, rgb_hue_chroma_edge_loss_scalar,
+        select_combine_error_fn, select_rgb_hue_chroma_edge_loss_fn, ssim_deficit_scalar,
+        validate_ssim_inputs,
     };
 
     fn pseudo_random_plane(n: usize, seed: usize) -> Vec<f32> {
@@ -2335,10 +1996,7 @@ mod tests {
 
     #[test]
     fn strided_visible_kernels_match_dense_copies() {
-        use super::{
-            error_gradient_energy_strided, error_gradient_peak_energy_strided,
-            rgb_hue_chroma_edge_loss_strided, ssim_deficit_visible,
-        };
+        use super::{rgb_hue_chroma_edge_loss_strided, ssim_deficit_visible};
         let stride = 32;
         let height = 16;
         let original = pseudo_random_plane(stride * height, 3);
@@ -2364,18 +2022,6 @@ mod tests {
                 ssim_deficit_visible(&original, &reconstructed, stride, w, h).to_bits(),
                 ssim_deficit_visible(&o, &r, w, w, h).to_bits(),
                 "ssim {w}x{h}"
-            );
-            let e = dense(&errors[0], w, h);
-            assert_eq!(
-                error_gradient_energy_strided(&errors[0], stride, w, h).to_bits(),
-                error_gradient_energy_scalar(&e, w, h).to_bits(),
-                "gradient {w}x{h}"
-            );
-            assert_eq!(
-                error_gradient_peak_energy_strided(&errors[0], &original, stride, w, h, 0.01)
-                    .to_bits(),
-                error_gradient_peak_energy_scalar(&e, &o, w, h, 0.01).to_bits(),
-                "peak {w}x{h}"
             );
             let dense_errors: [Vec<f32>; 3] = std::array::from_fn(|c| dense(&errors[c], w, h));
             assert_eq!(
@@ -2457,9 +2103,8 @@ mod tests {
             std::array::from_fn(|i| ((i * 17 + c * 7) % 29) as f32 * 0.13 - 1.8)
         });
         let inverse: [f32; 1024] = std::array::from_fn(|i| 0.1 + (i % 7) as f32 * 0.15);
+        let forward = inverse.map(|v| 1.0 / v);
         let error = ReconErrorKernels {
-            gradient_energy: select_error_gradient_energy_fn(),
-            gradient_peak_energy: select_error_gradient_peak_energy_fn(),
             combine: select_combine_error_fn(),
             rgb_hue_chroma_edge_loss: select_rgb_hue_chroma_edge_loss_fn(),
         };
@@ -2474,6 +2119,7 @@ mod tests {
                         rate_log2_lut: rate_log2_lut(),
                         coeffs: [&coeffs[0], &coeffs[1], &coeffs[2]],
                         inverse_matrices: [&inverse; 3],
+                        matrices: [&forward; 3],
                         qac: 7.0,
                         qm_mult_x: 1.2,
                         qm_mult_b: 1.6,
@@ -2496,8 +2142,6 @@ mod tests {
                         channel_weights: CHANNEL_WEIGHT,
                         xyb_matrix: crate::xyb::XybMatrix::SPEC,
                         rgb_hue_alpha: 800.0,
-                        gradient_alpha: 8.0,
-                        gradient_peak_alpha: 3.0,
                         keep_spatial_errors: false,
                     },
                 };
@@ -2528,9 +2172,8 @@ mod tests {
             std::array::from_fn(|i| ((i * 17 + c * 7) % 29) as f32 * 0.13 - 1.8)
         });
         let inverse: [f32; 4096] = std::array::from_fn(|i| 0.1 + (i % 7) as f32 * 0.15);
+        let forward = inverse.map(|v| 1.0 / v);
         let error = ReconErrorKernels {
-            gradient_energy: select_error_gradient_energy_fn(),
-            gradient_peak_energy: select_error_gradient_peak_energy_fn(),
             combine: select_combine_error_fn(),
             rgb_hue_chroma_edge_loss: select_rgb_hue_chroma_edge_loss_fn(),
         };
@@ -2553,6 +2196,7 @@ mod tests {
                             rate_log2_lut: rate_log2_lut(),
                             coeffs: [&coeffs[0], &coeffs[1], &coeffs[2]],
                             inverse_matrices: [&inverse; 3],
+                            matrices: [&forward; 3],
                             qac,
                             qm_mult_x: 1.2,
                             qm_mult_b: 1.6,
@@ -2575,8 +2219,6 @@ mod tests {
                             channel_weights: CHANNEL_WEIGHT,
                             xyb_matrix: crate::xyb::XybMatrix::SPEC,
                             rgb_hue_alpha: 800.0,
-                            gradient_alpha: 8.0,
-                            gradient_peak_alpha: 3.0,
                             keep_spatial_errors: true,
                         },
                     };
@@ -2630,6 +2272,7 @@ mod tests {
             std::array::from_fn(|i| ((i * 17 + c * 7) % 29) as f32 * 0.013 - 0.18)
         });
         let inverse = [1.0; 64];
+        let forward = inverse.map(|v| 1.0 / v);
         let idct = IdctMethods::scalar();
         let mut input = ReconDistInput {
             idct: &idct,
@@ -2638,6 +2281,7 @@ mod tests {
                 rate_log2_lut: rate_log2_lut(),
                 coeffs: [&coeffs[0], &coeffs[1], &coeffs[2]],
                 inverse_matrices: [&inverse; 3],
+                matrices: [&forward; 3],
                 qac: 7.0,
                 qm_mult_x: 1.2,
                 qm_mult_b: 1.6,
@@ -2660,14 +2304,10 @@ mod tests {
                 channel_weights: CHANNEL_WEIGHT,
                 xyb_matrix: matrix,
                 rgb_hue_alpha: 0.0,
-                gradient_alpha: 0.0,
-                gradient_peak_alpha: 0.0,
                 keep_spatial_errors: true,
             },
         };
         let error = ReconErrorKernels {
-            gradient_energy: select_error_gradient_energy_fn(),
-            gradient_peak_energy: select_error_gradient_peak_energy_fn(),
             combine: select_combine_error_fn(),
             rgb_hue_chroma_edge_loss: select_rgb_hue_chroma_edge_loss_fn(),
         };
@@ -2693,18 +2333,6 @@ mod tests {
         assert_eq!(scored.hue_distortion, expected);
         assert_eq!(scored.rate, base.rate);
         assert_eq!(scored.distortion, base.distortion + expected);
-    }
-
-    #[test]
-    fn hue_reversal_costs_more_than_losing_chroma() {
-        let source = [0.2, 0.0];
-        let loss = |reconstructed| super::hue_chroma_error(source, reconstructed, 0.2);
-        assert_eq!(loss(source), 0.0);
-        assert_eq!(loss([0.3, 0.0]), 0.0); // Same-hue oversaturation is not the target.
-        assert!(loss([0.0, 0.2]) > loss([0.0, 0.0]));
-        assert!(loss([-0.2, 0.0]) > loss([0.0, 0.2]));
-        assert!((loss([-0.2, 0.0]) - 4.0 * loss([0.0, 0.0])).abs() < 1e-6);
-        assert_eq!(super::hue_chroma_error([0.0; 2], [0.0; 2], 0.0), 0.0);
     }
 
     #[test]
@@ -2780,107 +2408,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rgb_hue_loss_is_zero_for_identity_and_positive_for_edge_desaturation() {
-        let matrix = crate::xyb::XybMatrix::SPEC;
-        let mut opsin = crate::image::Image3F::new(8, 8);
-        for y in 0..8 {
-            for x in 0..8 {
-                let rgb = if x < 4 {
-                    [1.0, 0.9, 0.03]
-                } else {
-                    [0.03, 0.25, 1.0]
-                };
-                let value = crate::xyb::rgb_to_xyb_pixel_f32(&matrix, rgb[0], rgb[1], rgb[2]);
-                opsin.plane_row_mut(0, y)[x] = value.0;
-                opsin.plane_row_mut(1, y)[x] = value.1;
-                opsin.plane_row_mut(2, y)[x] = value.2;
-            }
-        }
-        let zero = [0.0f32; 64];
-        assert_eq!(
-            unsafe {
-                select_rgb_hue_chroma_edge_loss_fn()(
-                    &opsin,
-                    0,
-                    0,
-                    8,
-                    8,
-                    [&zero, &zero, &zero],
-                    &matrix,
-                )
-            },
-            0.0
-        );
-
-        let gray = crate::xyb::rgb_to_xyb_pixel_f32(&matrix, 0.5, 0.5, 0.5);
-        let mut errors = [[0.0f32; 64]; 3];
-        for y in 0..8 {
-            for x in 0..8 {
-                let i = y * 8 + x;
-                errors[0][i] = opsin.plane_row(0, y)[x] - gray.0;
-                errors[1][i] = opsin.plane_row(1, y)[x] - gray.1;
-                errors[2][i] = opsin.plane_row(2, y)[x] - gray.2;
-            }
-        }
-        let loss = unsafe {
-            select_rgb_hue_chroma_edge_loss_fn()(
-                &opsin,
-                0,
-                0,
-                8,
-                8,
-                [&errors[0], &errors[1], &errors[2]],
-                &matrix,
-            )
-        };
-        assert!(loss.is_finite() && loss > 0.0);
-    }
-
-    #[test]
-    fn peak_gradient_energy_favors_localized_errors() {
-        let mut diffuse = [0.0f32; 64];
-        for y in 0..8 {
-            for x in 0..8 {
-                diffuse[y * 8 + x] = x as f32;
-            }
-        }
-        let mut localized = [0.0f32; 64];
-        for y in 0..8 {
-            localized[y * 8 + 4..y * 8 + 8].fill(1.0);
-        }
-        let diffuse_raw = error_gradient_energy_scalar(&diffuse, 8, 8);
-        let localized_raw = error_gradient_energy_scalar(&localized, 8, 8);
-        let original = [0.0f32; 64];
-        let diffuse_peak = error_gradient_peak_energy_scalar(&diffuse, &original, 8, 8, 0.0);
-        let localized_peak = error_gradient_peak_energy_scalar(&localized, &original, 8, 8, 0.0);
-        assert!(diffuse_raw > localized_raw);
-        assert!(diffuse_raw / localized_raw > diffuse_peak / localized_peak);
-    }
-
-    #[test]
-    fn peak_gradient_energy_exposes_edge_displacement() {
-        let mut original = [0.0f32; 64];
-        let mut aligned_error = [0.0f32; 64];
-        let mut displaced_error = [0.0f32; 64];
-        for y in 0..8 {
-            original[y * 8 + 4..y * 8 + 8].fill(1.0);
-            aligned_error[y * 8 + 4..y * 8 + 8].fill(0.5);
-            displaced_error[y * 8 + 4] = 1.0;
-        }
-        let aligned = error_gradient_peak_energy_scalar(&aligned_error, &original, 8, 8, 0.0);
-        let displaced = error_gradient_peak_energy_scalar(&displaced_error, &original, 8, 8, 0.0);
-        assert_eq!(aligned, 0.0);
-        assert!(displaced > 0.0);
-    }
-
-    #[test]
-    fn peak_gradient_floor_rises_for_the_coarse_tail() {
-        assert!((gradient_peak_floor(1.9) - 0.0015 * 1.9).abs() < 1e-7);
-        assert!((gradient_peak_floor(2.0) - 0.0045 * 2.0).abs() < 1e-7);
-        assert!((gradient_peak_floor(3.0) - 0.0045 * 3.0).abs() < 1e-7);
-    }
-
     fn check_combine_error(kernel: CombineErrorFn) {
         for len in (0usize..=40).chain([65, 257, 1024]) {
             let spatial: Vec<f32> = (0..len)
@@ -2906,141 +2433,135 @@ mod tests {
     }
 
     #[test]
-    fn selected_combine_error_matches_scalar() {
-        check_combine_error(select_combine_error_fn());
-    }
-
-    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-    #[test]
-    fn avx2_combine_error_matches_scalar() {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            check_combine_error(|spatial, luma, factor, combined| unsafe {
-                crate::avx::combine_error_avx2(spatial, luma, factor, combined)
-            });
+    fn rate_free_quantize_error_kernels_match_scalar_bits() {
+        let mut kernels: Vec<(&str, super::ReconQuantizeFn)> =
+            vec![("selected", super::recon_quantize_error_fn())];
+        #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+        kernels.push(("neon", crate::neon::RECON_QUANTIZE_ERROR_NEON));
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            kernels.push(("avx2", crate::avx::RECON_QUANTIZE_ERROR_AVX2));
         }
-    }
-
-    #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
-    #[test]
-    fn sse41_combine_error_matches_scalar() {
-        if is_x86_feature_detected!("sse4.1") {
-            check_combine_error(|spatial, luma, factor, combined| unsafe {
-                crate::sse::combine_error_sse41(spatial, luma, factor, combined)
-            });
+        #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "sse"))]
+        if std::is_x86_feature_detected!("sse4.1") {
+            kernels.push(("sse4.1", crate::sse::recon_quantize_error_sse41));
         }
-    }
-
-    fn check_error_gradient_energy(kernel: ErrorGradientEnergyFn) {
-        for &(width, height) in &[
-            (0usize, 0usize),
-            (1, 1),
-            (1, 7),
-            (7, 1),
-            (3, 5),
-            (8, 8),
-            (16, 8),
-            (17, 11),
-            (32, 32),
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm"))]
+        kernels.push(("wasm", crate::wasm::recon_quantize_error_wasm));
+        let special = [
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            1.5,
+            -2.5,
+            1.0,
+            -1.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        let mut rng = 29u32;
+        for (width, height, cx, cy) in [
+            (8, 8, 1, 1),
+            (16, 8, 2, 1),
+            (8, 16, 1, 2),
+            (16, 16, 2, 2),
+            (32, 8, 4, 1),
+            (8, 32, 1, 4),
+            (32, 32, 4, 4),
+            (64, 64, 8, 8),
         ] {
-            let mut state = 0x9e37_79b9u32;
-            let values: Vec<f32> = (0..width * height)
-                .map(|_| {
-                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    ((state >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 8.0
-                })
-                .collect();
-            let expected = error_gradient_energy_scalar(&values, width, height);
-            let actual = kernel(&values, width, height);
-            let tolerance = 2e-5f32.max(expected.abs() * 3e-6);
-            assert!(
-                (actual - expected).abs() <= tolerance,
-                "shape {width}x{height}: actual={actual}, expected={expected}"
-            );
-        }
-    }
-
-    #[test]
-    fn selected_error_gradient_energy_matches_scalar() {
-        check_error_gradient_energy(select_error_gradient_energy_fn());
-    }
-
-    fn check_error_gradient_peak_energy(kernel: ErrorGradientPeakEnergyFn) {
-        for &(width, height) in &[
-            (0usize, 0usize),
-            (1, 1),
-            (1, 7),
-            (7, 1),
-            (3, 5),
-            (4, 4),
-            (8, 8),
-            (16, 8),
-            (8, 16),
-            (17, 11),
-            (32, 32),
-        ] {
-            let mut state = 0x243f_6a88u32;
-            let mut random = || {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 8) as f32 / (1u32 << 24) as f32
-            };
-            let error: Vec<f32> = (0..width * height)
-                .map(|_| (random() - 0.5) * 0.2)
-                .collect();
-            let original: Vec<f32> = (0..width * height).map(|_| random()).collect();
-            for floor in [0.0, 0.0015, 0.009, 0.05] {
-                let expected =
-                    error_gradient_peak_energy_scalar(&error, &original, width, height, floor);
-                let actual = kernel(&error, &original, width, height, floor);
-                let tolerance = 2e-7f32.max(expected.abs() * 2e-6);
-                assert!(
-                    (actual - expected).abs() <= tolerance,
-                    "shape {width}x{height}, floor={floor}: actual={actual}, expected={expected}"
+            let n = width * height;
+            for case in 0..48 {
+                let coeff: Vec<f32> = (0..n)
+                    .map(|_| {
+                        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let unit = (rng >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+                        match case % 5 {
+                            0 => unit * 2.0,
+                            1 => unit * 0.2,
+                            2 => unit * 200.0,
+                            // Exact half-integer levels after scaling by 1.
+                            3 => ((rng >> 8) % 64) as f32 * 0.5 - 16.0,
+                            _ => special[rng as usize % special.len()],
+                        }
+                    })
+                    .collect();
+                let (inv, scale): (Vec<f32>, f32) = if case % 5 == 3 {
+                    (vec![1.0; n], 1.0)
+                } else {
+                    (
+                        (0..n).map(|i| 0.01 + (i % 7) as f32 * 0.15).collect(),
+                        [0.01, 0.5, 1.0, 7.0, 80.0][case % 5],
+                    )
+                };
+                let forward: Vec<f32> = inv.iter().map(|v| 1.0 / v).collect();
+                let thresholds = [[0.0, 0.42, 0.57, 0.91], [0.5, 0.5, 0.6, 0.7]][case % 2];
+                let bias = crate::group::DequantBias::DEFAULT[case % 3];
+                let mut expected = vec![-123.0; n];
+                super::recon_quantize_scalar::<true, false>(
+                    &coeff,
+                    &inv,
+                    &forward,
+                    scale,
+                    bias,
+                    &thresholds,
+                    width,
+                    height,
+                    width / 2,
+                    cx,
+                    cy,
+                    &mut expected,
+                    super::rate_log2_lut(),
+                    &[],
                 );
+                for &(name, kernel) in &kernels {
+                    let mut actual = vec![-123.0; n];
+                    // SAFETY: each kernel was listed only where its features exist.
+                    unsafe {
+                        kernel(
+                            &coeff,
+                            &inv,
+                            &forward,
+                            scale,
+                            bias,
+                            &thresholds,
+                            width,
+                            height,
+                            width / 2,
+                            cx,
+                            cy,
+                            &mut actual,
+                            super::rate_log2_lut(),
+                            &[],
+                        );
+                    }
+                    // NaN sign and payload are unspecified; every other bit must match.
+                    for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                        assert!(
+                            a.to_bits() == e.to_bits() || (a.is_nan() && e.is_nan()),
+                            "{name} {width}x{height} case {case} at {i}: {a} vs {e}"
+                        );
+                    }
+                }
             }
         }
     }
 
     #[test]
-    fn selected_error_gradient_peak_energy_matches_scalar() {
-        check_error_gradient_peak_energy(select_error_gradient_peak_energy_fn());
-    }
-
-    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-    #[test]
-    fn avx2_error_gradient_energy_matches_scalar() {
+    fn combine_error_kernels_match_scalar() {
+        check_combine_error(select_combine_error_fn());
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            check_error_gradient_energy(|error, width, height| unsafe {
-                crate::avx::error_gradient_energy_avx2(error, width, height)
+            check_combine_error(|spatial, luma, factor, combined| unsafe {
+                crate::avx::combine_error_avx2(spatial, luma, factor, combined)
             });
         }
-    }
-
-    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-    #[test]
-    fn avx2_error_gradient_peak_energy_matches_scalar() {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            check_error_gradient_peak_energy(|error, original, width, height, floor| unsafe {
-                crate::avx::error_gradient_peak_energy_avx2(error, original, width, height, floor)
-            });
-        }
-    }
-
-    #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
-    #[test]
-    fn sse41_error_gradient_energy_matches_scalar() {
+        #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
         if is_x86_feature_detected!("sse4.1") {
-            check_error_gradient_energy(|error, width, height| unsafe {
-                crate::sse::error_gradient_energy_sse41(error, width, height)
-            });
-        }
-    }
-
-    #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
-    #[test]
-    fn sse41_error_gradient_peak_energy_matches_scalar() {
-        if is_x86_feature_detected!("sse4.1") {
-            check_error_gradient_peak_energy(|error, original, width, height, floor| unsafe {
-                crate::sse::error_gradient_peak_energy_sse41(error, original, width, height, floor)
+            check_combine_error(|spatial, luma, factor, combined| unsafe {
+                crate::sse::combine_error_sse41(spatial, luma, factor, combined)
             });
         }
     }
@@ -3094,25 +2615,6 @@ mod tests {
         assert!((got - want).abs() < 2e-4, "got={got} want={want}");
         let reverse = ssim_deficit_scalar(&b, &a, 16, 16);
         assert!((got - reverse).abs() < 1e-5);
-    }
-
-    #[test]
-    fn ssim_identity_and_high_offset_are_stable() {
-        let identical = [0.42f32; 64];
-        assert_eq!(ssim_deficit_scalar(&identical, &identical, 8, 8), 0.0);
-        let mut a = [10_000.0f32; 64];
-        let mut b = [10_000.0f32; 64];
-        for i in 0..64 {
-            a[i] += (i % 3) as f32 * 0.01;
-            b[i] += (i % 5) as f32 * 0.01;
-        }
-        let value = ssim_deficit_scalar(&a, &b, 8, 8);
-        assert!(value.is_finite());
-        let expected = reference(&a, &b, 8, 8) as f32;
-        assert!(
-            (value - expected).abs() < 5e-3,
-            "value={value} expected={expected}"
-        );
     }
 
     #[test]

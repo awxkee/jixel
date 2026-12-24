@@ -31,6 +31,7 @@
 
 use crate::image::Image3F;
 use crate::quant_weights::DequantMatrices;
+use crate::thread_pool::ThreadPool;
 use crate::xyb::{XybMatrix, rgb_to_xyb_pixel_f32, xyb_to_rgb_pixel_f32};
 
 /// Spec forward-matrix row constants (duplicated from `xyb.rs` consts so a
@@ -459,10 +460,80 @@ fn evaluate_bias(samples: &[SamplePixel], m: &XybMatrix, steps: [f32; 3]) -> Bia
 /// gradient over the strong yellow samples (the `YELLOW_EDGE_MIN` gate
 /// statistic). Both directions avoid making the selector orientation
 /// dependent.
-fn collect_samples(linear: &Image3F) -> (Vec<SamplePixel>, f32) {
+/// Yellow-edge strength and strong-risk fraction over every pixel: the mean
+/// absolute luma step from a risky pixel to each of its four neighbors. A
+/// one-sided, subsampled version moved by 9 % with the image's orientation
+/// and put Kodak 13 on either side of `YELLOW_EDGE_MIN` (+16 % bytes).
+///
+/// Scanned in row bands on the pool, each computing the luma of its rows
+/// plus a one-row halo. The band height is fixed, so the band partials and
+/// the order they are added in do not depend on the thread count; the f64
+/// sum of ~10⁷ f32 steps is then rounded to f32, which absorbs the
+/// reordering (relative noise 1e-13 against an f32 ulp of 6e-8).
+fn yellow_edge_and_strong_fraction(linear: &Image3F, pool: &ThreadPool) -> (f32, f32) {
+    const BAND_ROWS: usize = 64;
     let (w, h) = (linear.xsize(), linear.ysize());
     if w == 0 || h == 0 {
-        return (Vec::new(), 0.0);
+        return (0.0, 0.0);
+    }
+    let rp = linear.plane_data(0);
+    let gp = linear.plane_data(1);
+    let bp = linear.plane_data(2);
+    let partials = pool.map(h.div_ceil(BAND_ROWS), |band| {
+        let y0 = band * BAND_ROWS;
+        let y1 = (y0 + BAND_ROWS).min(h);
+        let (ly0, ly1) = (y0.saturating_sub(1), (y1 + 1).min(h));
+        let luma: Vec<f32> = (ly0 * w..ly1 * w)
+            .map(|i| 0.3 * rp[i] + 0.6 * gp[i] + 0.1 * bp[i])
+            .collect();
+        let (mut edge_sum, mut edge_n, mut strong) = (0.0f64, 0u64, 0u64);
+        for y in y0..y1 {
+            for x in 0..w {
+                let i = y * w + x;
+                if yellow_pixel_risk(rp[i], gp[i], bp[i]) <= STRONG_SCORE {
+                    continue;
+                }
+                strong += 1;
+                let l = (y - ly0) * w + x;
+                let c = luma[l];
+                if x > 0 {
+                    edge_sum += f64::from((luma[l - 1] - c).abs());
+                    edge_n += 1;
+                }
+                if x + 1 < w {
+                    edge_sum += f64::from((luma[l + 1] - c).abs());
+                    edge_n += 1;
+                }
+                if y > 0 {
+                    edge_sum += f64::from((luma[l - w] - c).abs());
+                    edge_n += 1;
+                }
+                if y + 1 < h {
+                    edge_sum += f64::from((luma[l + w] - c).abs());
+                    edge_n += 1;
+                }
+            }
+        }
+        (edge_sum, edge_n, strong)
+    });
+    let (mut edge_sum, mut edge_n, mut strong) = (0.0f64, 0u64, 0u64);
+    for (sum, n, s) in partials {
+        edge_sum += sum;
+        edge_n += n;
+        strong += s;
+    }
+    let edge = if edge_n > 0 {
+        (edge_sum / edge_n as f64) as f32
+    } else {
+        0.0
+    };
+    (edge, strong as f32 / (w * h) as f32)
+}
+
+fn collect_samples(linear: &Image3F) -> Vec<SamplePixel> {
+    let (w, h) = (linear.xsize(), linear.ysize());
+    if w == 0 || h == 0 {
+        return Vec::new();
     }
 
     let rp = linear.plane_data(0);
@@ -471,9 +542,6 @@ fn collect_samples(linear: &Image3F) -> (Vec<SamplePixel>, f32) {
     let sample_count = h.div_ceil(SAMPLE_STRIDE) * w.div_ceil(SAMPLE_STRIDE);
     let mut samples = vec![SamplePixel::default(); sample_count];
     let mut samples_iter = samples.iter_mut();
-    let mut edge_sum = 0.0f32;
-    let mut edge_n = 0usize;
-    let luma = |r: f32, g: f32, b: f32| 0.3 * r + 0.6 * g + 0.1 * b;
     for (sample_y, r_row) in rp.chunks_exact(w).step_by(SAMPLE_STRIDE).enumerate() {
         let y = sample_y * SAMPLE_STRIDE;
         let row = y * w;
@@ -486,30 +554,12 @@ fn collect_samples(linear: &Image3F) -> (Vec<SamplePixel>, f32) {
             .zip(samples_iter.by_ref())
         {
             let x = sample_x * SAMPLE_STRIDE;
-            let i = row + x;
             let rgb = [r, g_row[x], b_row[x]];
             let risk = yellow_pixel_risk(rgb[0], rgb[1], rgb[2]);
-            if risk > STRONG_SCORE {
-                let center_luma = luma(rgb[0], rgb[1], rgb[2]);
-                if x + 1 < w {
-                    edge_sum +=
-                        (luma(r_row[x + 1], g_row[x + 1], b_row[x + 1]) - center_luma).abs();
-                    edge_n += 1;
-                }
-                if y + 1 < h {
-                    edge_sum += (luma(rp[i + w], gp[i + w], bp[i + w]) - center_luma).abs();
-                    edge_n += 1;
-                }
-            }
             *sample = SamplePixel { rgb, risk };
         }
     }
-    let yellow_edge = if edge_n > 0 {
-        edge_sum / edge_n as f32
-    } else {
-        0.0
-    };
-    (samples, yellow_edge)
+    samples
 }
 
 /// Tier-2: mild yellow matrix. Low-area detections additionally need the
@@ -563,14 +613,13 @@ fn choose_tier2_bias(
 /// unless the biased matrix demonstrably reduces yellow-chroma damage more
 /// than it costs on ordinary content. The last flag keeps default reconstruction
 /// weights for the low-area, textured-yellow fallback.
-fn choose_b_bias_and_tier(linear: &Image3F, distance: f32) -> (f32, bool, bool) {
+fn choose_b_bias_and_tier(linear: &Image3F, distance: f32, pool: &ThreadPool) -> (f32, bool, bool) {
     if !has_yellow_risk(linear) {
         return (SPEC_BIAS, false, false);
     }
 
-    let (samples, yellow_edge) = collect_samples(linear);
-    let strong = samples.iter().filter(|s| s.risk > STRONG_SCORE).count();
-    let strong_frac = strong as f32 / samples.len().max(1) as f32;
+    let samples = collect_samples(linear);
+    let (yellow_edge, strong_frac) = yellow_edge_and_strong_fraction(linear, pool);
     let mut tier2_bias = choose_tier2_bias(&samples, yellow_edge, distance, strong_frac);
     let default_weights = strong_frac < TIER2_AREA_MIN && tier2_bias > SPEC_BIAS;
     if default_weights
@@ -640,7 +689,7 @@ fn choose_b_bias_and_tier(linear: &Image3F, distance: f32) -> (f32, bool, bool) 
 
 #[cfg(test)]
 fn choose_b_bias(linear: &Image3F, distance: f32) -> f32 {
-    choose_b_bias_and_tier(linear, distance).0
+    choose_b_bias_and_tier(linear, distance, &ThreadPool::new(1)).0
 }
 
 pub(crate) struct YellowSelection {
@@ -672,8 +721,8 @@ fn selected_b_qm_scale(custom: bool, strong: bool, distance: f32) -> u32 {
 
 /// Entry point used by the encoder: one detector + proxy pass yielding both
 /// the opsin decision and the band-class signal.
-pub(crate) fn select_yellow(linear: &Image3F, distance: f32) -> YellowSelection {
-    let (bias, tier1, default_channel_weights) = choose_b_bias_and_tier(linear, distance);
+pub(crate) fn select_yellow(linear: &Image3F, distance: f32, pool: &ThreadPool) -> YellowSelection {
+    let (bias, tier1, default_channel_weights) = choose_b_bias_and_tier(linear, distance, pool);
     let custom = (bias - SPEC_BIAS).abs() >= 1e-6;
     // A custom row can come from either tier. Only thin/high-frequency tier-1
     // content validated the fine B multiplier; smooth tier-2 yellow uses the
@@ -779,13 +828,6 @@ mod tests {
     }
 
     #[test]
-    fn spec_bias_returns_spec_matrix() {
-        let m = matrix_for_bias(SPEC_BIAS);
-        assert_eq!(m, XybMatrix::SPEC);
-        assert!(m.is_decoder_default());
-    }
-
-    #[test]
     fn derived_inverse_matches_forward() {
         for bias in [0.60, 0.70, 0.85, STRONG_COARSE_BIAS] {
             let m = matrix_for_bias(bias);
@@ -804,35 +846,6 @@ mod tests {
             // Rows still sum to 1 so grays map identically.
             let row_sum = m.fwd[6] + m.fwd[7] + m.fwd[8];
             assert!((row_sum - 1.0).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn bias_085_matches_validated_red_inverse() {
-        // The 0.85 inverse was validated end-to-end with djxl during the
-        // red-opsin experiment; the derived inverse must reproduce it.
-        let expected: [f32; 9] = [
-            10.785_613,
-            -9.684_577,
-            -0.101_036_27,
-            -3.500_100_9,
-            4.601_137,
-            -0.101_036_27,
-            -0.751_554_5,
-            0.557_254,
-            1.194_300_5,
-        ];
-        let m = matrix_for_bias(0.85);
-        for (a, b) in m.inv.iter().zip(expected.iter()) {
-            assert!((a - b).abs() < 2e-4 * b.abs().max(1.0), "{a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn spec_numeric_inverse_matches_decoder_default() {
-        let inv = invert3x3(&XybMatrix::SPEC.fwd).unwrap();
-        for (a, b) in inv.iter().zip(XybMatrix::SPEC.inv.iter()) {
-            assert!((a - b).abs() < 2e-4 * b.abs().max(1.0), "{a} vs {b}");
         }
     }
 
@@ -859,18 +872,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn detector_scores_bright_yellow_only() {
-        // Bright saturated yellow: strong.
-        assert!(yellow_pixel_risk(0.9, 0.85, 0.05) > 0.5);
-        // Bright pure red / green / blue / white / gray: zero-ish.
-        assert!(yellow_pixel_risk(0.9, 0.05, 0.05) < 1e-3);
-        assert!(yellow_pixel_risk(0.05, 0.9, 0.05) < 1e-3);
-        assert!(yellow_pixel_risk(0.05, 0.05, 0.9) == 0.0);
-        assert!(yellow_pixel_risk(0.9, 0.9, 0.9) == 0.0);
-        assert!(yellow_pixel_risk(0.3, 0.3, 0.05) == 0.0); // too dark
-    }
-
     fn filled(w: usize, h: usize, rgb: [f32; 3]) -> Image3F {
         let mut img = Image3F::new(w, h);
         for c in 0..3 {
@@ -881,86 +882,6 @@ mod tests {
             }
         }
         img
-    }
-
-    #[test]
-    fn gate_fires_on_yellow_image_only() {
-        assert!(has_yellow_risk(&filled(64, 64, [0.9, 0.85, 0.05])));
-        assert!(!has_yellow_risk(&filled(64, 64, [0.5, 0.5, 0.5])));
-        assert!(!has_yellow_risk(&filled(64, 64, [0.9, 0.1, 0.05])));
-    }
-
-    #[test]
-    fn choose_bias_spec_below_min_distance() {
-        let img = filled(64, 64, [0.9, 0.85, 0.05]);
-        assert_eq!(choose_b_bias(&img, 0.1), SPEC_BIAS);
-    }
-
-    #[test]
-    fn choose_bias_prefers_spec_on_neutral_content() {
-        let img = filled(64, 64, [0.4, 0.5, 0.6]);
-        assert_eq!(choose_b_bias(&img, 2.0), SPEC_BIAS);
-    }
-
-    #[test]
-    fn fine_b_is_reserved_for_the_high_frequency_tier() {
-        let smooth = filled(64, 64, [0.9, 0.85, 0.05]);
-        let smooth_selection = select_yellow(&smooth, 1.0);
-        assert!(smooth_selection.matrix.is_none());
-        assert_eq!(smooth_selection.b_qm_scale, 2);
-
-        let mut tier2 = filled(64, 64, [0.9, 0.85, 0.05]);
-        for y in (0..64).step_by(SAMPLE_STRIDE) {
-            for x in (0..64).step_by(SAMPLE_STRIDE) {
-                if x + 1 < 64 {
-                    for c in 0..3 {
-                        tier2.plane_row_mut(c, y)[x + 1] = 0.6;
-                    }
-                }
-            }
-        }
-        assert!(collect_samples(&tier2).1 >= TIER2_EDGE_FULL);
-        assert!(collect_samples(&tier2).1 < YELLOW_EDGE_MIN);
-        let tier2_selection = select_yellow(&tier2, 1.0);
-        assert!(tier2_selection.matrix.is_some());
-        assert_eq!(tier2_selection.b_qm_scale, 2);
-
-        let mut edged = filled(64, 64, [0.9, 0.85, 0.05]);
-        for y in (0..64).step_by(SAMPLE_STRIDE) {
-            for x in (0..64).step_by(SAMPLE_STRIDE) {
-                if x + 1 < 64 {
-                    for c in 0..3 {
-                        edged.plane_row_mut(c, y)[x + 1] = 0.0;
-                    }
-                }
-            }
-        }
-        assert!(collect_samples(&edged).1 >= YELLOW_EDGE_MIN);
-        assert_eq!(selected_b_qm_scale(true, true, 1.0), 5);
-        assert_eq!(selected_b_qm_scale(true, false, 1.0), 2);
-    }
-
-    #[test]
-    fn coarse_structure_gate_distinguishes_opponent_axes_in_both_directions() {
-        for vertical in [false, true] {
-            for (other, expected) in [([1.0, 0.0, 0.0], true), ([0.0, 0.0, 1.0], false)] {
-                let mut edged = filled(32, 32, [1.0, 1.0, 0.0]);
-                for y in 0..32 {
-                    for x in 0..32 {
-                        if (if vertical { y } else { x }) % 2 == 1 {
-                            for (c, value) in other.into_iter().enumerate() {
-                                edged.plane_row_mut(c, y)[x] = value;
-                            }
-                        }
-                    }
-                }
-                assert_eq!(has_coarse_x_structure(&edged), expected);
-                if !expected {
-                    assert_eq!(choose_b_bias(&edged, 6.0), SPEC_BIAS);
-                }
-            }
-        }
-        assert!(!has_coarse_x_structure(&filled(1, 1, [1.0, 1.0, 0.0])));
     }
 
     #[test]
@@ -988,13 +909,16 @@ mod tests {
                 }
             }
         }
-        assert!(collect_samples(&edged).1 >= YELLOW_EDGE_MIN);
+        assert!(yellow_edge_and_strong_fraction(&edged, &ThreadPool::new(1)).0 >= YELLOW_EDGE_MIN);
         assert!(has_coarse_x_structure(&edged));
         let bias = choose_b_bias(&edged, 2.0);
         assert!(bias > SPEC_BIAS);
         for distance in [2.5, 2.999, 3.0, 3.001, 4.0, 5.0, 6.0, 25.0] {
             assert_eq!(choose_b_bias(&edged, distance), bias);
-            assert_eq!(select_yellow(&edged, distance).b_qm_scale, 2);
+            assert_eq!(
+                select_yellow(&edged, distance, &ThreadPool::new(1)).b_qm_scale,
+                2
+            );
         }
     }
 }

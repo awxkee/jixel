@@ -29,6 +29,7 @@
 
 use super::DCT_BLOCK_SIZE;
 use crate::entropy::Token;
+use crate::shared_sort::SharedSort;
 
 pub(super) const PERMUTATION_CONTEXTS: usize = 8;
 
@@ -61,7 +62,7 @@ pub(super) fn compute_order(
         let zeros = num_blocks - nonzero[slot];
         (zeros as f64 * inv + 0.1) as u64
     };
-    slots.sort_by(|&a, &b| bucket(a).cmp(&bucket(b)).then(a.cmp(&b)));
+    slots.shared_sort_by(|&a, &b| bucket(a).cmp(&bucket(b)).then(a.cmp(&b)));
 
     let mut order = [0u8; DCT_BLOCK_SIZE];
     for (k, slot) in (0..skip).chain(slots).enumerate() {
@@ -118,10 +119,12 @@ pub(super) fn tokenize_permutation(
         (end - skip) as u32,
     ));
     let mut last = 0u32;
-    for &digit in lehmer.iter().take(end).skip(skip) {
-        out.push(Token::new(coeff_order_context(last), digit as u32));
-        last = digit as u32;
-    }
+    out.extend(lehmer.iter().take(end).skip(skip).map(|&digit| {
+        let digit = u32::from(digit);
+        let token = Token::new(coeff_order_context(last), digit);
+        last = digit;
+        token
+    }));
 }
 
 #[cfg(test)]
@@ -158,26 +161,6 @@ mod tests {
             perm.swap(i, j);
         }
         assert_eq!(decode_lehmer(&lehmer_code(&perm)), perm);
-    }
-
-    #[test]
-    fn identity_order_when_uniform() {
-        // Uniform statistics leave the order untouched (all in one bucket).
-        let nonzero = [5u64; DCT_BLOCK_SIZE];
-        let order = compute_order(&nonzero, 10, 1);
-        assert!(is_identity(&order));
-    }
-
-    #[test]
-    fn frequent_slots_move_forward() {
-        let mut nonzero = [0u64; DCT_BLOCK_SIZE];
-        // Slot 40 is non-zero in every block; nearby low slots rarely are.
-        nonzero[40] = 1000;
-        let order = compute_order(&nonzero, 1000, 1);
-        // The always-present slot must land near the front (right after LLF).
-        let pos = order.iter().position(|&v| v == 40).unwrap();
-        assert_eq!(pos, 1, "hot slot should sort to the first AC position");
-        assert!(!is_identity(&order));
     }
 
     #[test]

@@ -254,179 +254,9 @@ pub(crate) fn rgb_hue_chroma_edge_loss_sse41(
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-fn accumulate_gradient_vectors_x4(left: __m128, right: __m128, sum: __m128) -> __m128 {
-    let difference = _mm_sub_ps(right, left);
-    _mm_add_ps(sum, _mm_mul_ps(difference, difference))
-}
-
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn accumulate_gradient_x4(left: &[f32; 4], right: &[f32; 4], sum: __m128) -> __m128 {
-    let left = unsafe { _mm_loadu_ps(left.as_ptr()) };
-    let right = unsafe { _mm_loadu_ps(right.as_ptr()) };
-    accumulate_gradient_vectors_x4(left, right, sum)
-}
-
-#[inline]
-#[target_feature(enable = "sse4.1")]
 fn horizontal_sum_x4(value: __m128) -> f32 {
     let sum = _mm_hadd_ps(value, value);
     _mm_cvtss_f32(_mm_hadd_ps(sum, sum))
-}
-
-/// # Safety
-/// The caller must ensure SSE4.1 is available.
-#[target_feature(enable = "sse4.1")]
-pub(crate) fn error_gradient_energy_sse41(error: &[f32], width: usize, height: usize) -> f32 {
-    let n = width
-        .checked_mul(height)
-        .expect("gradient plane size overflow");
-    assert!(error.len() >= n);
-    if width == 0 || height == 0 {
-        return 0.0;
-    }
-    let rows = error[..n].chunks_exact(width);
-    let mut sum = _mm_setzero_ps();
-
-    for row in rows.clone() {
-        let (row4, row_tail) = row.as_chunks::<4>();
-        if row_tail.is_empty() {
-            let (right4, _) = row[1..].as_chunks::<4>();
-            for (left, right) in row4.iter().zip(right4) {
-                sum = accumulate_gradient_x4(left, right, sum);
-            }
-            let left = unsafe { _mm_loadu_ps(row4.last().unwrap().as_ptr()) };
-            sum = accumulate_gradient_vectors_x4(left, _mm_shuffle_ps::<249>(left, left), sum);
-            continue;
-        }
-        let (left4, tail) = row[..width - 1].as_chunks::<4>();
-        let (right4, right_tail) = row[1..].as_chunks::<4>();
-        for (left, right) in left4.iter().zip(right4) {
-            sum = accumulate_gradient_x4(left, right, sum);
-        }
-        if !tail.is_empty() {
-            let mut left = [0.0; 4];
-            let mut right = [0.0; 4];
-            left[..tail.len()].copy_from_slice(tail);
-            right[..right_tail.len()].copy_from_slice(right_tail);
-            sum = accumulate_gradient_x4(&left, &right, sum);
-        }
-    }
-
-    for (top, bottom) in rows.clone().zip(rows.skip(1)) {
-        let (top4, top_tail) = top.as_chunks::<4>();
-        let (bottom4, bottom_tail) = bottom.as_chunks::<4>();
-        for (top, bottom) in top4.iter().zip(bottom4) {
-            sum = accumulate_gradient_x4(top, bottom, sum);
-        }
-        if !top_tail.is_empty() {
-            let mut top = [0.0; 4];
-            let mut bottom = [0.0; 4];
-            top[..top_tail.len()].copy_from_slice(top_tail);
-            bottom[..bottom_tail.len()].copy_from_slice(bottom_tail);
-            sum = accumulate_gradient_x4(&top, &bottom, sum);
-        }
-    }
-    horizontal_sum_x4(sum)
-}
-
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn peak_excess_x4(
-    a: __m128,
-    b: __m128,
-    source_a: __m128,
-    source_b: __m128,
-    floor: __m128,
-) -> __m128 {
-    let sign = _mm_set1_ps(-0.0);
-    let error_gradient = _mm_andnot_ps(sign, _mm_sub_ps(b, a));
-    let source_gradient = _mm_andnot_ps(sign, _mm_sub_ps(source_b, source_a));
-    let excess = _mm_max_ps(
-        _mm_setzero_ps(),
-        _mm_sub_ps(
-            _mm_sub_ps(
-                error_gradient,
-                _mm_mul_ps(source_gradient, _mm_set1_ps(0.5)),
-            ),
-            floor,
-        ),
-    );
-    _mm_mul_ps(excess, excess)
-}
-
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn horizontal_max_x4(value: __m128) -> f32 {
-    let pair_max = _mm_max_ps(value, _mm_shuffle_ps::<0x4e>(value, value));
-    _mm_cvtss_f32(_mm_max_ps(
-        pair_max,
-        _mm_shuffle_ps::<0xb1>(pair_max, pair_max),
-    ))
-}
-
-/// # Safety
-/// The caller must ensure SSE4.1 is available.
-#[target_feature(enable = "sse4.1")]
-pub(crate) fn error_gradient_peak_energy_sse41(
-    error: &[f32],
-    original: &[f32],
-    width: usize,
-    height: usize,
-    floor: f32,
-) -> f32 {
-    let n = width
-        .checked_mul(height)
-        .expect("gradient plane size overflow");
-    assert!(error.len() >= n && original.len() >= n);
-    assert!(floor.is_finite() && floor >= 0.0);
-    if width == 0 || height == 0 {
-        return 0.0;
-    }
-    if !width.is_multiple_of(4) {
-        return crate::inflated_cost::error_gradient_peak_energy_scalar(
-            error, original, width, height, floor,
-        );
-    }
-
-    let floor = _mm_set1_ps(floor);
-    let zero = _mm_setzero_ps();
-    let mut total = 0.0f32;
-    for cell_y in (0..height).step_by(4) {
-        for cell_x in (0..width).step_by(4) {
-            let mut max_x = zero;
-            let mut max_y = zero;
-            for y in cell_y..(cell_y + 4).min(height) {
-                let p = y * width + cell_x;
-                let current = unsafe { _mm_loadu_ps(error.as_ptr().add(p)) };
-                let source = unsafe { _mm_loadu_ps(original.as_ptr().add(p)) };
-                let (right, source_right) = if cell_x + 4 < width {
-                    (unsafe { _mm_loadu_ps(error.as_ptr().add(p + 1)) }, unsafe {
-                        _mm_loadu_ps(original.as_ptr().add(p + 1))
-                    })
-                } else {
-                    (
-                        _mm_shuffle_ps::<249>(current, current),
-                        _mm_shuffle_ps::<249>(source, source),
-                    )
-                };
-                max_x = _mm_max_ps(
-                    max_x,
-                    peak_excess_x4(current, right, source, source_right, floor),
-                );
-                if y + 1 < height {
-                    let below = unsafe { _mm_loadu_ps(error.as_ptr().add(p + width)) };
-                    let source_below = unsafe { _mm_loadu_ps(original.as_ptr().add(p + width)) };
-                    max_y = _mm_max_ps(
-                        max_y,
-                        peak_excess_x4(current, below, source, source_below, floor),
-                    );
-                }
-            }
-            total += horizontal_max_x4(max_x) + horizontal_max_x4(max_y);
-        }
-    }
-    total
 }
 
 #[inline]
@@ -485,4 +315,94 @@ pub(crate) fn combine_error_sse41(
         combine_error_x4(&spatial, &luma, factor, &mut combined);
         combined_remainder.copy_from_slice(&combined[..combined_remainder.len()]);
     }
+}
+
+/// `f32::round` (ties away from zero) on every lane, signed zeros included.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+pub(super) fn round_ties_away(x: __m128) -> __m128 {
+    let sign = _mm_and_ps(x, _mm_set1_ps(-0.0));
+    let truncated = _mm_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(x);
+    let fraction = _mm_andnot_ps(_mm_set1_ps(-0.0), _mm_sub_ps(x, truncated));
+    let adjust = _mm_cmpge_ps(fraction, _mm_set1_ps(0.5));
+    let signed_one = _mm_or_ps(_mm_set1_ps(1.0), sign);
+    _mm_or_ps(_mm_add_ps(truncated, _mm_and_ps(signed_one, adjust)), sign)
+}
+
+/// The biased, rate-free coefficient error of `recon_quantize_scalar`, bit
+/// for bit: levels round ties away from zero as the scalar quantizer does.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "sse4.1")]
+pub(crate) fn recon_quantize_error_sse41(
+    coeff: &[f32],
+    inv: &[f32],
+    matrix: &[f32],
+    quant_scale: f32,
+    bias: crate::group::DequantBias,
+    thresholds: &[f32; 4],
+    width: usize,
+    height: usize,
+    half: usize,
+    cx: usize,
+    cy: usize,
+    coeff_error: &mut [f32],
+    _rate_log2_lut: &crate::inflated_cost::RateLog2Lut,
+    _scan_pos: &[u32],
+) -> f32 {
+    let n = width
+        .checked_mul(height)
+        .expect("coefficient size overflow");
+    assert!(width.is_multiple_of(4) && half.is_multiple_of(4));
+    assert!(coeff.len() >= n && inv.len() >= n && matrix.len() >= n && coeff_error.len() >= n);
+    let scale = _mm_set1_ps(quant_scale);
+    let inv_scale = _mm_set1_ps(1.0 / quant_scale);
+    let sign = _mm_set1_ps(-0.0);
+    let lane_ids = _mm_setr_epi32(0, 1, 2, 3);
+    for (y, (((coeff_row, inv_row), matrix_row), error_row)) in coeff
+        .chunks_exact(width)
+        .zip(inv.chunks_exact(width))
+        .zip(matrix.chunks_exact(width))
+        .zip(coeff_error.chunks_exact_mut(width))
+        .take(height)
+        .enumerate()
+    {
+        let yfix = if y >= height / 2 { 2 } else { 0 };
+        for (chunk_x, (((coeff4, inv4), matrix4), error4)) in coeff_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(inv_row.as_chunks::<4>().0.iter())
+            .zip(matrix_row.as_chunks::<4>().0.iter())
+            .zip(error_row.as_chunks_mut::<4>().0.iter_mut())
+            .enumerate()
+        {
+            let x = chunk_x * 4;
+            let threshold = _mm_set1_ps(if x >= half {
+                thresholds[yfix + 1]
+            } else {
+                thresholds[yfix]
+            });
+            let coeff_v = unsafe { _mm_loadu_ps(coeff4.as_ptr()) };
+            let inv_v = unsafe { _mm_loadu_ps(inv4.as_ptr()) };
+            let scaled = _mm_mul_ps(_mm_mul_ps(inv_v, scale), coeff_v);
+            let keep = _mm_cmpge_ps(_mm_andnot_ps(sign, scaled), threshold);
+            let quantized = _mm_and_ps(round_ties_away(scaled), keep);
+            let dequantized = super::ac_strategy::sse_dequantized_level_f32(quantized, bias);
+            let matrix_v = unsafe { _mm_loadu_ps(matrix4.as_ptr()) };
+            let error = _mm_mul_ps(
+                _mm_sub_ps(scaled, dequantized),
+                _mm_mul_ps(matrix_v, inv_scale),
+            );
+            let active = if y < cy && x < cx {
+                _mm_castsi128_ps(_mm_cmpgt_epi32(
+                    _mm_add_epi32(_mm_set1_epi32(x as i32), lane_ids),
+                    _mm_set1_epi32(cx as i32 - 1),
+                ))
+            } else {
+                _mm_castsi128_ps(_mm_set1_epi32(-1))
+            };
+            unsafe { _mm_storeu_ps(error4.as_mut_ptr(), _mm_and_ps(error, active)) };
+        }
+    }
+    0.0
 }

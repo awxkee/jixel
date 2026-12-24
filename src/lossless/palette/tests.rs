@@ -31,39 +31,15 @@
 
 use super::super::rct::inverse_ycocg;
 use super::global::{
-    ColorHasher, build_global_palette, cooccurrence_chain, estimate_index_plane_cost,
-    index_cooccurrence, index_cost_rows,
+    Cooccurrence, PackedPalette, SCREEN_MIN_SHARE, bilevel_screen_share, build_global_palette,
+    cooccurrence, cooccurrence_chain_path, estimate_index_plane_cost, improve_chain_tour,
+    index_cost_rows, path_cooccurrence, ramp_path, screen_share,
 };
-use super::visit_palette_colors;
+use super::{LOCAL_PALETTE_MAX_COLORS, build_local_palette_group_limited, visit_palette_colors};
 use crate::coder_scratch::CoderScratch;
 use crate::encode_image::AlphaPlane;
 use crate::image::Image3Si;
 use crate::thread_pool::ThreadPool;
-
-#[test]
-fn color_hasher_accepts_array_hashing_and_uses_every_channel() {
-    use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
-
-    let builder = BuildHasherDefault::<ColorHasher>::default();
-    let mut hashes = std::collections::HashSet::new();
-    for channel in 0..4 {
-        for value in [i32::MIN, -65535, -1, 1, 255, 65535, i32::MAX] {
-            let mut color = [0i32; 4];
-            color[channel] = value;
-            let mut bytes = [0; 16];
-            for (part, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(color) {
-                *part = value.to_ne_bytes();
-            }
-            let mut raw = ColorHasher::default();
-            raw.write(&bytes);
-            let hash = builder.hash_one(color);
-            // Exercise the standard library's actual array Hash protocol,
-            // including its constant length prefix, against a raw payload.
-            assert_eq!(hash, raw.finish());
-            assert!(hashes.insert(hash), "channel={channel}, value={value}");
-        }
-    }
-}
 
 #[test]
 fn global_palette_reconstructs_rgb_and_alpha_from_input_tuple_ids() {
@@ -152,28 +128,42 @@ fn pooled_index_cost_matches_serial_histograms() {
 }
 
 #[test]
-fn cooccurrence_chain_recovers_a_scrambled_ramp() {
-    // A horizontal ramp of 40 levels whose canonical ids are a random
-    // permutation of the ramp position: the chain must put the levels
-    // back in ramp order (either direction), which luma order cannot.
-    let (w, h, n) = (200usize, 8usize, 40usize);
-    let mut perm: Vec<u16> = (0..n as u16).collect();
-    let mut state = 0x2545_F491u32;
-    for i in (1..n).rev() {
+fn chain_tour_never_lowers_the_path_cooccurrence() {
+    let mut state = 0x9e37_79b9u32;
+    let mut next = || {
         state ^= state << 13;
         state ^= state >> 17;
         state ^= state << 5;
-        perm.swap(i, state as usize % (i + 1));
+        state
+    };
+    let mut strictly_better = 0usize;
+    for &n in &[1usize, 2, 3, 5, 17, 64] {
+        for _ in 0..8 {
+            // Sparse symmetric weights: most pairs never meet.
+            let mut cooc = vec![0u32; n * n];
+            for a in 0..n {
+                for b in a + 1..n {
+                    let v = next();
+                    let weight = if v % 3 == 0 { (v >> 8) % 1000 } else { 0 };
+                    cooc[a * n + b] = weight;
+                    cooc[b * n + a] = weight;
+                }
+            }
+            let cooc = Cooccurrence::from_dense(n, cooc);
+            let chain = cooccurrence_chain_path(&cooc);
+            let tour = improve_chain_tour(&cooc, chain.clone());
+            let mut sorted = tour.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..n).collect::<Vec<_>>());
+            let (before, after) = (
+                path_cooccurrence(&cooc, &chain),
+                path_cooccurrence(&cooc, &tour),
+            );
+            assert!(after >= before, "{after} < {before} at n={n}");
+            strictly_better += usize::from(after > before);
+        }
     }
-    let indices: Vec<u16> = (0..h)
-        .flat_map(|_| (0..w).map(|x| perm[x * n / w]))
-        .collect();
-    let cooc = index_cooccurrence(&indices, w, h, n);
-    let order = cooccurrence_chain(n, &cooc);
-    let ramp: Vec<i32> = (0..n).map(|level| order[perm[level] as usize]).collect();
-    let ascending = ramp.array_windows::<2>().all(|p| p[1] == p[0] + 1);
-    let descending = ramp.array_windows::<2>().all(|p| p[1] == p[0] - 1);
-    assert!(ascending || descending, "chain order {ramp:?}");
+    assert!(strictly_better > 0);
 }
 
 #[test]
@@ -259,4 +249,327 @@ fn palette_scan_matches_indexed_crops_and_early_rejection() {
             }
         }
     }
+}
+
+/// A gray plane of `levels` values chosen by `level_at`.
+fn gray_plane(w: usize, h: usize, level_at: impl Fn(usize, usize) -> i32) -> Image3Si {
+    let mut linear = Image3Si::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            linear.plane_row_mut(0, y)[x] = level_at(x, y);
+        }
+    }
+    linear
+}
+
+#[test]
+fn packed_palette_inverts_through_the_decoder_squeeze() {
+    let pool = ThreadPool::new_lossless(2);
+    let mut scratch = CoderScratch::lossless();
+    let (w, h) = (38, 11);
+    let bilevel = |x: usize, y: usize| 255 * i32::from((x * x + 3 * y + x / 5) % 3 == 0);
+    let linear = gray_plane(w, h, bilevel);
+    let palette = build_global_palette(&linear, None, 1, w, h, &pool, &mut scratch).unwrap();
+    assert_eq!(palette.nb_colors, 2);
+    let packed = PackedPalette::new(&palette, w, h, false).unwrap();
+    assert_eq!(packed.packed_colors, 4);
+    assert_eq!(packed.indices.len(), w / 2 * h);
+    // The decoder's inverse horizontal Squeeze with a zero smoothing term.
+    let unpacked: Vec<u16> = packed
+        .indices
+        .iter()
+        .flat_map(|&index| {
+            let average = packed.tuples[usize::from(index)];
+            let residual = packed.tuples[packed.packed_colors + usize::from(index)];
+            let parity = if residual > 0 {
+                -(residual & 1)
+            } else {
+                residual & 1
+            };
+            let left = (2 * average + residual + parity) >> 1;
+            [left as u16, (left - residual) as u16]
+        })
+        .collect();
+    assert_eq!(unpacked, palette.indices);
+    let source = packed.source();
+    assert!(packed.horizontal);
+    assert_eq!((source.hshift, source.vshift), (1, 0));
+    assert_eq!(
+        source
+            .channels
+            .iter()
+            .map(|c| (c.w, c.h, c.meta))
+            .collect::<Vec<_>>(),
+        [(4, 2, true), (2, 1, true), (w / 2, h, false)]
+    );
+
+    // An odd width pairs along columns when the height is even.
+    let (w, h) = (37, 12);
+    let linear = gray_plane(w, h, bilevel);
+    let palette = build_global_palette(&linear, None, 1, w, h, &pool, &mut scratch).unwrap();
+    let packed = PackedPalette::new(&palette, w, h, false).unwrap();
+    assert!(!packed.horizontal);
+    let source = packed.source();
+    assert_eq!((source.hshift, source.vshift), (0, 1));
+    assert_eq!((source.channels[2].w, source.channels[2].h), (w, h / 2));
+    for (i, &index) in packed.indices.iter().enumerate() {
+        let (x, y) = (i % w, i / w);
+        let average = packed.tuples[usize::from(index)];
+        let residual = packed.tuples[packed.packed_colors + usize::from(index)];
+        let top = (2 * average
+            + residual
+            + if residual > 0 {
+                -(residual & 1)
+            } else {
+                residual & 1
+            })
+            >> 1;
+        assert_eq!(top as u16, palette.indices[2 * y * w + x]);
+        assert_eq!(
+            (top - residual) as u16,
+            palette.indices[(2 * y + 1) * w + x]
+        );
+    }
+
+    // Sizes odd both ways, and palettes of another size, stay unpacked.
+    let (w, h) = (38, 11);
+    let odd = gray_plane(w - 1, h, bilevel);
+    let odd_palette = build_global_palette(&odd, None, 1, w - 1, h, &pool, &mut scratch).unwrap();
+    assert!(PackedPalette::new(&odd_palette, w - 1, h, false).is_none());
+    // Allowed a wider frame, they pair up along rows with the last column
+    // repeated: the last pair of every row holds one color twice.
+    let padded = PackedPalette::new(&odd_palette, w - 1, h, true).unwrap();
+    assert_eq!(padded.padded_xsize(), Some(w));
+    assert!(padded.horizontal);
+    assert_eq!(padded.indices.len(), w / 2 * h);
+    for (y, row) in padded.indices.chunks_exact(w / 2).enumerate() {
+        let last = usize::from(*row.last().unwrap());
+        let (average, residual) = (
+            padded.tuples[last],
+            padded.tuples[padded.packed_colors + last],
+        );
+        assert_eq!(residual, 0);
+        assert_eq!(average as u16, odd_palette.indices[y * (w - 1) + w - 2]);
+    }
+    let even = PackedPalette::new(&palette, w, h, true).unwrap();
+    assert_eq!(even.padded_xsize(), None);
+    let nine = gray_plane(w, h, |x, y| 30 * ((x + 2 * y) % 9) as i32);
+    let nine_palette = build_global_palette(&nine, None, 1, w, h, &pool, &mut scratch).unwrap();
+    assert_eq!(nine_palette.nb_colors, 9);
+    assert!(PackedPalette::new(&nine_palette, w, h, false).is_none());
+
+    // A plane without one of the four pairs keeps a shorter second palette.
+    let stripes = gray_plane(w, h, |x, _| 255 * (x % 2) as i32);
+    let stripes_palette =
+        build_global_palette(&stripes, None, 1, w, h, &pool, &mut scratch).unwrap();
+    let packed = PackedPalette::new(&stripes_palette, w, h, false).unwrap();
+    assert_eq!(packed.packed_colors, 1);
+    assert!(packed.indices.iter().all(|&index| index == 0));
+}
+
+#[test]
+fn packed_few_color_palette_inverts_through_the_decoder_squeeze() {
+    let pool = ThreadPool::new_lossless(2);
+    let mut scratch = CoderScratch::lossless();
+    // Ramps of three to eight colors: the smoothing term is nonzero on them.
+    for (colors, (w, h)) in [
+        (3usize, (40, 13)),
+        (4, (40, 13)),
+        (3, (37, 14)),
+        (4, (37, 14)),
+        (5, (40, 13)),
+        (8, (40, 13)),
+        (8, (37, 14)),
+    ] {
+        let plane = gray_plane(w, h, |x, y| {
+            30 * (((x / 3 + y / 2) + (x * y) % 7 / 6) % colors) as i32
+        });
+        let palette = build_global_palette(&plane, None, 1, w, h, &pool, &mut scratch).unwrap();
+        assert_eq!(palette.nb_colors, colors);
+        let packed = PackedPalette::new(&palette, w, h, false).unwrap();
+        assert_eq!(packed.horizontal, w % 2 == 0);
+        let n = packed.packed_colors;
+        assert!(n >= colors && packed.indices.iter().all(|&i| usize::from(i) < n));
+        let (aw, ah) = if packed.horizontal {
+            (w / 2, h)
+        } else {
+            (w, h / 2)
+        };
+        assert_eq!(packed.indices.len(), aw * ah);
+        let channel = |pick: usize| crate::squeeze::Channel {
+            data: packed
+                .indices
+                .iter()
+                .map(|&i| packed.tuples[pick * n + usize::from(i)])
+                .collect(),
+            w: aw,
+            h: ah,
+            hshift: i32::from(packed.horizontal),
+            vshift: i32::from(!packed.horizontal),
+        };
+        let (avg, res) = (channel(0), channel(1));
+        let restored = if packed.horizontal {
+            crate::squeeze::inv_h_squeeze(&avg, &res)
+        } else {
+            crate::squeeze::inv_v_squeeze(&avg, &res)
+        };
+        let expected: Vec<i32> = palette.indices.iter().map(|&i| i32::from(i)).collect();
+        assert_eq!(restored.data, expected, "{colors} colors {w}x{h}");
+    }
+}
+
+#[test]
+fn screen_share_tells_a_dot_screen_from_strokes() {
+    let (w, h) = (256, 96);
+    // A 45-degree dot screen of pitch 8: rows repeat eight rows up.
+    let dots = |x: usize, y: usize| (x + y) % 8 < 3 && (x + 8 - y % 8) % 8 < 3;
+    assert!(screen_share(dots, w, h) > 0.9);
+    // Vertical rules and a diagonal stroke repeat from the row above or not
+    // at all.
+    let rules = |x: usize, _: usize| x % 23 < 2;
+    assert_eq!(screen_share(rules, w, h), 0.0);
+    let stroke = |x: usize, y: usize| x.abs_diff(2 * y) < 3;
+    assert!(screen_share(stroke, w, h) < SCREEN_MIN_SHARE);
+    // Blank and narrow images have no busy span.
+    assert_eq!(screen_share(|_, _| false, w, h), 0.0);
+    assert_eq!(screen_share(dots, 63, h), 0.0);
+
+    // Two colors qualify whatever they are; a third does not.
+    let mut linear = Image3Si::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let value = if dots(x, y) { [7, -3, 2] } else { [200, 0, 0] };
+            for (c, v) in value.into_iter().enumerate() {
+                linear.plane_row_mut(c, y)[x] = v;
+            }
+        }
+    }
+    assert!(bilevel_screen_share(&linear).unwrap() > 0.9);
+    linear.plane_row_mut(1, 5)[9] = 77;
+    assert!(bilevel_screen_share(&linear).is_none());
+    let flat = Image3Si::new(w, h);
+    assert!(bilevel_screen_share(&flat).is_none());
+}
+
+/// Two flat colors with a fourteen-step blend between them.
+#[test]
+fn ramp_order_keeps_a_blend_contiguous_and_pair_counts_match_the_dense_matrix() {
+    let (w, h) = (64usize, 48usize);
+    // Canonical colors: 0 and 15 flat, 1..=14 their blend.
+    let colors: Vec<[i32; 4]> = (0..16).map(|i| [i * 16, i * 12, 10, 255]).collect();
+    let mut indices = vec![0u16; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            // The blend crosses the edge on three rows only: rarer than an
+            // anchor.
+            indices[y * w + x] = match x {
+                0..=20 => 0,
+                21..=34 if y < 3 => (x - 20) as u16,
+                21..=27 => 0,
+                _ => 15,
+            };
+        }
+    }
+    let n = colors.len();
+    let path = ramp_path(&colors, &indices, w).expect("two anchors");
+    let mut sorted = path.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, (0..n).collect::<Vec<_>>());
+    let at = |c: usize| path.iter().position(|&p| p == c).unwrap() as i64;
+    let step = at(1) - at(0);
+    assert_eq!(step.abs(), 1);
+    for c in 1..16 {
+        assert_eq!(at(c) - at(c - 1), step, "blend color {c}");
+    }
+
+    let (dense, sparse) = (
+        cooccurrence(&indices, w, h, n, true),
+        cooccurrence(&indices, w, h, n, false),
+    );
+    for a in 0..n {
+        assert_eq!(dense.row(a), sparse.row(a));
+        for b in 0..n {
+            assert_eq!(dense.get(a, b), sparse.get(a, b));
+        }
+    }
+}
+
+/// A gray plane of all 256 levels has a palette only where its histogram is
+/// jagged, tentative where it is mildly so; fewer levels over the same span
+/// have one whatever their histogram.
+#[test]
+fn gray_levels_palette_follows_the_histogram() {
+    let pool = ThreadPool::new_lossless(2);
+    let mut scratch = CoderScratch::lossless();
+    let (w, h) = (256usize, 64usize);
+    // Rows above `even_rows` hold the even levels only: the histogram's
+    // jaggedness is twice their share.
+    let page = |even_rows: usize| {
+        gray_plane(w, h, move |x, y| {
+            let level = x as i32;
+            if y < even_rows { level & !1 } else { level }
+        })
+    };
+    let mut palette =
+        |linear: &Image3Si| build_global_palette(linear, None, 1, w, h, &pool, &mut scratch);
+    assert!(palette(&page(0)).is_none());
+    assert!(palette(&page(4)).is_none());
+    for (even_rows, tentative) in [(8, true), (10, true), (12, false), (32, false)] {
+        let linear = page(even_rows);
+        let palette = palette(&linear).expect("a jagged histogram");
+        assert_eq!(palette.is_tentative(), tentative, "{even_rows} rows");
+        // The order of the values: the index image is the plane.
+        assert_eq!(palette.nb_colors, 256);
+        assert!(palette.palette.iter().copied().eq(0..256));
+        assert!(
+            palette
+                .indices
+                .iter()
+                .zip(linear.plane_data(0))
+                .all(|(&index, &level)| i32::from(index) == level)
+        );
+    }
+    let sparse = gray_plane(w, h, |x, _| (x as i32) & !3);
+    let palette = palette(&sparse).expect("a quarter of the span");
+    assert_eq!(palette.nb_colors, 64);
+    assert!(!palette.is_tentative());
+}
+
+/// A gray group's palette is its levels, ascending, and only where they
+/// leave gaps.
+#[test]
+fn gray_group_palette_holds_the_levels_in_use() {
+    let (w, h) = (96usize, 80usize);
+    let (x0, y0, gw, gh) = (32, 16, 48, 40);
+    let rank = |x: usize, y: usize| ((x + 3 * y) % 40) as i32;
+    let group = |linear: &Image3Si| {
+        let max = LOCAL_PALETTE_MAX_COLORS;
+        build_local_palette_group_limited(linear, None, 1, w, x0, y0, gw, gh, max)
+    };
+    // Every third level from -9 inside the group, every level around it.
+    let comb = gray_plane(w, h, |x, y| {
+        let inside = (x0..x0 + gw).contains(&x) && (y0..y0 + gh).contains(&y);
+        if inside {
+            3 * rank(x, y) - 9
+        } else {
+            rank(x, y)
+        }
+    });
+    let palette = group(&comb).expect("levels with gaps");
+    assert_eq!((palette.nb_colors, palette.w, palette.h), (40, gw, gh));
+    assert!(
+        palette
+            .palette
+            .iter()
+            .copied()
+            .eq((0..40).map(|k| 3 * k - 9))
+    );
+    for y in 0..gh {
+        for x in 0..gw {
+            let index = palette.indices[y * gw + x];
+            assert_eq!(i32::from(index), rank(x0 + x, y0 + y));
+        }
+    }
+    // The same group without gaps keeps its samples.
+    assert!(group(&gray_plane(w, h, rank)).is_none());
 }

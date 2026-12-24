@@ -27,7 +27,6 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-use super::context::{pick_threshold, pick_threshold_grouped};
 use super::ma_learning::{finish_ma_candidate, gate_ma_tree};
 use super::ma_lookup::MaLookup;
 use super::ma_sampling::{tokenize_channel_ma, walk_channel_ma};
@@ -37,7 +36,6 @@ use super::tree::{
     TREE_CTX_MULTIPLIER_BITS, TREE_CTX_MULTIPLIER_LOG, TREE_CTX_OFFSET, TREE_CTX_PREDICTOR,
     TREE_CTX_PROPERTY, TREE_CTX_SPLIT_VAL, emit_learned_tree,
 };
-use crate::coder_scratch::CoderScratch;
 use crate::entropy::pack_signed;
 use crate::ma_tree::{LearnedTree, MaNode, MaSamples, NUM_MA_PREDS, NUM_MA_PROPS};
 use crate::weighted_predictor::WpParams;
@@ -107,14 +105,14 @@ fn gated_tree_keeps_bfs_tokens_with_leaf_offsets() {
     // Keeping only the original fourth rows must preserve the offsets,
     // even if the full sample set is subsequently partitioned in place.
     let retained = MaSamples {
-        props: samples.props.iter().step_by(4).copied().collect(),
+        props: samples.props.sampled(4),
         tok: samples.tok.iter().step_by(4).copied().collect(),
         val: Vec::new(),
     };
     samples.props.reverse();
     samples.tok.reverse();
     let mut retained_candidate = finish_ma_candidate(tree.clone(), 1., None);
-    retained_candidate.set_leaf_offsets(retained.props.iter().zip(&retained.tok));
+    retained_candidate.set_leaf_offsets(&retained, 1);
     assert_eq!(retained_candidate.leaf_offset, [-3, 5, 0]);
 
     // Admission uses only the unchanged token-count estimate.
@@ -134,24 +132,6 @@ fn gated_tree_keeps_bfs_tokens_with_leaf_offsets() {
     }
 }
 
-#[test]
-fn grouped_threshold_scoring_matches_concatenated_reference() {
-    let groups = vec![
-        vec![(vec![0, 3, 7, 3], vec![-20, -4, 12, 80])],
-        vec![(vec![7, 1, 1, 9, 2], vec![-100, -9, 0, 17, 110])],
-    ];
-    let residuals: Vec<u32> = groups
-        .iter()
-        .flat_map(|group| group[0].0.iter().copied())
-        .collect();
-    let properties: Vec<i64> = groups
-        .iter()
-        .flat_map(|group| group[0].1.iter().copied())
-        .collect();
-    let expected = pick_threshold(&residuals, &properties, &mut CoderScratch::default());
-    let actual = pick_threshold_grouped(&groups, 0, &mut CoderScratch::default());
-    assert_eq!(actual, expected);
-}
 #[test]
 fn compiled_ma_tokenization_matches_full_tree_with_and_without_wp() {
     let tree = LearnedTree {
@@ -192,7 +172,13 @@ fn compiled_ma_tokenization_matches_full_tree_with_and_without_wp() {
                     .map(|i| (((i * 7919) ^ (i / 7 * 1237)) % 65536) as i32 - 32768)
                     .collect();
                 let get_row = |y| &values[y * width..][..width];
-                for use_wp in [false, true] {
+                for (use_wp, shifted) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    // Leaf offsets move a residual before it is packed.
+                    let offsets: Vec<i32> = (0..contexts.len() as i32)
+                        .map(|i| if shifted { i % 5 - 2 } else { 0 })
+                        .collect();
                     let mut expected = Vec::new();
                     walk_channel_ma(
                         get_row,
@@ -205,9 +191,13 @@ fn compiled_ma_tokenization_matches_full_tree_with_and_without_wp() {
                         use_wp,
                         |_x, _y, value, props, n, wp| {
                             let (node, pred) = tree.lookup(props);
+                            let context = contexts[node as usize];
+                            let residual = (value - predictor_value(pred, n, wp)) as i32;
                             expected.push((
-                                contexts[node as usize],
-                                pack_signed((value - predictor_value(pred, n, wp)) as i32),
+                                context,
+                                pack_signed(
+                                    residual - offsets.get(context as usize).map_or(0, |&o| o),
+                                ),
                             ));
                         },
                     );
@@ -222,7 +212,7 @@ fn compiled_ma_tokenization_matches_full_tree_with_and_without_wp() {
                         WpParams::DEFAULT,
                         use_wp,
                         &lookup,
-                        &vec![0; contexts.len()],
+                        &offsets,
                         &mut actual,
                     );
                     let actual: Vec<_> = match RawTokenStreams::new(vec![actual]) {
@@ -242,7 +232,7 @@ fn compiled_ma_tokenization_matches_full_tree_with_and_without_wp() {
                     };
                     assert_eq!(
                         actual, expected,
-                        "channel={channel}, width={width}, height={height}, wp={use_wp}"
+                        "channel={channel}, width={width}, height={height}, wp={use_wp}, shifted={shifted}"
                     );
                 }
             }

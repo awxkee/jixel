@@ -29,7 +29,8 @@
 
 //! Modular XYB atlases and layered lossless frames.
 
-use super::encoder::encode_frame_lossless_core;
+use super::LosslessSettings;
+use super::encoder::{TreeSearch, encode_frame_lossless_core, encode_frame_lossless_core_impl};
 use super::header::{write_frame_header_modular_xyb_reference, write_toc_entry};
 use super::lz77::{
     LZ77_MIN_SYMBOL, build_lz_pixel_code, lz77_compress_for_speed, write_local_tree_lz77,
@@ -37,10 +38,10 @@ use super::lz77::{
 };
 use super::palette::write_palette_transform;
 use super::predictor::{
-    channel_to_context, choose_predictor_for_plane, fixed_predictor,
-    selected_grad_pack_interior_fn, tokenize_plane, tokenize_plane_rows,
+    channel_to_context, choose_predictor_for_rows, fixed_predictor, selected_grad_pack_interior_fn,
+    tokenize_plane, tokenize_plane_rows,
 };
-use super::rct::forward_ycocg;
+use super::rct_simd::forward_ycocg_planes;
 use super::{GROUP_DIM, GroupLayout};
 use crate::bit_writer::BitWriter;
 use crate::coder_scratch::CoderScratch;
@@ -48,6 +49,7 @@ use crate::encode_image::AlphaPlane;
 use crate::entropy::Token;
 use crate::image::Image3Si;
 use crate::patches::ModularFrameKind;
+use crate::shared_sort::SharedSort;
 use crate::thread_pool::ThreadPool;
 use crate::xyb::quantize_xyb_channels;
 
@@ -81,6 +83,7 @@ pub(crate) fn encode_modular_xyb_atlas(
         ysize,
         has_alpha,
         lattice_scale,
+        crate::patches::MODULAR_PATCH_REF_ID,
         speed,
         use_wp,
         scratch,
@@ -89,7 +92,8 @@ pub(crate) fn encode_modular_xyb_atlas(
 }
 
 /// Same as [`encode_modular_xyb_atlas`] for an atlas that is already on the
-/// integer lattice (channels Y, X, B-Y). Accepts up to one 1024-pixel group.
+/// integer lattice (channels Y, X, B-Y), saved to reference `slot`. Accepts
+/// up to one 1024-pixel group.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_modular_xyb_atlas_ints(
     ch: [Vec<i32>; 3],
@@ -97,6 +101,7 @@ pub(crate) fn encode_modular_xyb_atlas_ints(
     ysize: usize,
     has_alpha: bool,
     lattice_scale: u32,
+    slot: u32,
     speed: crate::Speed,
     use_wp: bool,
     scratch: &mut CoderScratch,
@@ -134,14 +139,7 @@ pub(crate) fn encode_modular_xyb_atlas_ints(
     }
     let use_palette = !seen.is_empty() && seen.len() <= 256;
 
-    write_frame_header_modular_xyb_reference(
-        xsize,
-        ysize,
-        crate::patches::MODULAR_PATCH_REF_ID,
-        has_alpha,
-        layout,
-        writer,
-    );
+    write_frame_header_modular_xyb_reference(xsize, ysize, slot, has_alpha, layout, writer);
 
     let mut section = BitWriter::new();
     // LfChannelDequant: the decoder multiplies each channel by these steps.
@@ -170,7 +168,7 @@ pub(crate) fn encode_modular_xyb_atlas_ints(
     let mut tokens: Vec<Token> = Vec::new();
     let (preds, nb_chans): (Vec<u32>, usize) = if use_palette {
         let mut colors: Vec<[i32; 3]> = seen.keys().copied().collect();
-        colors.sort_unstable();
+        colors.shared_sort();
         let nb_colors = colors.len();
         let mut idx_of: HashMap<[i32; 3], u32> = HashMap::with_capacity(nb_colors);
         for (i, c) in colors.iter().enumerate() {
@@ -192,12 +190,20 @@ pub(crate) fn encode_modular_xyb_atlas_ints(
             .collect();
 
         write_palette_transform(num_c as u32, nb_colors as u32, &mut section);
-        let pget = |gx: usize, gy: usize| palette_ch[gy * nb_colors + gx];
-        let iget = |gx: usize, gy: usize| index_img[gy * xsize + gx];
         let preds = if effort.predictor_search {
             vec![
-                choose_predictor_for_plane(pget, nb_colors, num_c, use_wp),
-                choose_predictor_for_plane(iget, xsize, ysize, use_wp),
+                choose_predictor_for_rows(
+                    |y| &palette_ch[y * nb_colors..][..nb_colors],
+                    nb_colors,
+                    num_c,
+                    use_wp,
+                ),
+                choose_predictor_for_rows(
+                    |y| &index_img[y * xsize..][..xsize],
+                    xsize,
+                    ysize,
+                    use_wp,
+                ),
             ]
         } else {
             vec![fixed_predictor(use_wp); 2]
@@ -227,9 +233,8 @@ pub(crate) fn encode_modular_xyb_atlas_ints(
         section.write(2, 0b00); // 0 transforms: Y/X/B-Y are already decorrelated
         let mut preds = Vec::with_capacity(num_c);
         for (c, data) in ch.iter().enumerate() {
-            let get = |gx: usize, gy: usize| data[gy * xsize + gx];
             let pred = if effort.predictor_search {
-                choose_predictor_for_plane(get, xsize, ysize, use_wp)
+                choose_predictor_for_rows(|y| &data[y * xsize..][..xsize], xsize, ysize, use_wp)
             } else {
                 fixed_predictor(use_wp)
             };
@@ -282,7 +287,7 @@ pub(crate) fn encode_modular_xyb_atlas_ints(
     let distance_ctx = nb_chans as u32;
     let lz_tokens = lz77_compress_for_speed(&tokens, distance_ctx, speed, scratch);
     let code = build_lz_pixel_code(
-        speed.effort().lz_exhaustive_entropy,
+        speed.effort().lz_exhaustive_entropy(),
         std::iter::once(lz_tokens.as_slice()),
         nb_chans,
         min_symbol,
@@ -312,6 +317,7 @@ pub(crate) fn encode_modular_xyb_atlas_ints(
 /// Ink frame of the lossy codestream: XYB lattice ints (Y, X, B-Y, run
 /// through YCoCg like RGB so the signaled RCT restores them exactly) and the
 /// coverage alpha, blended over reference slot 0 with the learned-tree coder.
+/// Always writes a complete frame.
 pub(crate) fn encode_frame_lossless_xyb_ink(
     linear: &Image3Si,
     alpha: &AlphaPlane,
@@ -320,21 +326,87 @@ pub(crate) fn encode_frame_lossless_xyb_ink(
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
     writer: &mut BitWriter,
-) -> bool {
+) {
+    // The core's return is whether a learned tree won decisively, not
+    // success: a non-decisive frame (flat or v1-tree coder) is just as valid.
     encode_frame_lossless_core(
         linear,
         Some(alpha),
-        13,
-        false,
-        3,
-        speed,
-        decoding_speed,
-        pool,
-        scratch,
+        LosslessSettings {
+            max_bits: 13 + crate::xyb::CROP_LATTICE_SCALE.ilog2(),
+            lossy_layer: true,
+            ..LosslessSettings::rgb8(speed, decoding_speed)
+        },
         ModularFrameKind::XybBlend { last: true },
         true,
+        pool,
+        scratch,
         writer,
-    )
+    );
+}
+
+/// A crop frame of the lossy codestream (see `crop_frames`): XYB lattice ints
+/// (Y, X, B-Y through YCoCg, as the ink frame) replacing a rectangle of
+/// reference slot 0, coded by the learned-tree coder. Always writes a
+/// complete frame.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_frame_lossless_xyb_crop(
+    linear: &Image3Si,
+    kind: ModularFrameKind<'_>,
+    speed: crate::Speed,
+    decoding_speed: crate::DecodingSpeed,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+    writer: &mut BitWriter,
+) {
+    debug_assert!(matches!(kind, ModularFrameKind::XybCrop { .. }));
+    encode_frame_lossless_core(
+        linear,
+        None,
+        LosslessSettings {
+            max_bits: 13 + crate::xyb::CROP_LATTICE_SCALE.ilog2(),
+            lossy_layer: true,
+            ..LosslessSettings::rgb8(speed, decoding_speed)
+        },
+        kind,
+        true,
+        pool,
+        scratch,
+        writer,
+    );
+}
+
+/// The page of flat art under a lossy frame (see `palette_base`): XYB
+/// lattice ints as a crop frame's, the size of the image, saved to
+/// reference `slot` and never shown; the lossy frame copies from it.
+pub(crate) fn encode_frame_lossless_xyb_page(
+    linear: &Image3Si,
+    slot: u32,
+    speed: crate::Speed,
+    decoding_speed: crate::DecodingSpeed,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+    writer: &mut BitWriter,
+) {
+    encode_frame_lossless_core(
+        linear,
+        None,
+        LosslessSettings {
+            max_bits: 13 + crate::xyb::CROP_LATTICE_SCALE.ilog2(),
+            lossy_layer: true,
+            ..LosslessSettings::rgb8(speed, decoding_speed)
+        },
+        ModularFrameKind::XybReferenceOnly {
+            width: linear.xsize(),
+            height: linear.ysize(),
+            slot,
+            fine: true,
+        },
+        true,
+        pool,
+        scratch,
+        writer,
+    );
 }
 
 /// One lossless 8-bit RGB(+alpha) frame of a layered codestream.
@@ -349,18 +421,23 @@ pub(crate) fn encode_frame_lossless_layer(
     scratch: &mut CoderScratch,
     writer: &mut BitWriter,
 ) {
-    encode_frame_lossless_core(
+    let tree_search = if speed >= crate::Speed::Slow {
+        TreeSearch::Full
+    } else {
+        TreeSearch::Vector
+    };
+    encode_frame_lossless_core_impl(
         linear,
         Some(alpha),
-        8,
-        false,
-        3,
-        speed,
-        decoding_speed,
-        pool,
-        scratch,
+        LosslessSettings {
+            lossy_layer: true,
+            ..LosslessSettings::rgb8(speed, decoding_speed)
+        },
         kind,
         true,
+        tree_search,
+        pool,
+        scratch,
         writer,
     );
 }
@@ -411,31 +488,28 @@ pub(crate) fn encode_modular_xyb_atlas_tree_slot(
     };
     // The core takes YCoCg planes (the lossless front end applies RCT 6) and
     // searches the other transforms from there.
-    for y in 0..ysize {
-        for x in 0..xsize {
-            let i = y * xsize + x;
-            let (a, b, c) = forward_ycocg(ch[0][i], ch[1][i], ch[2][i]);
-            atlas.plane_row_mut(0, y)[x] = a;
-            atlas.plane_row_mut(1, y)[x] = b;
-            atlas.plane_row_mut(2, y)[x] = c;
-        }
-    }
+    let len = xsize * ysize;
+    forward_ycocg_planes(
+        ch.each_ref().map(|plane| &plane[..len]),
+        atlas.all_planes_mut().map(|plane| plane.as_mut_slice()),
+    );
     encode_frame_lossless_core(
         &atlas,
         alpha,
-        14,
-        false,
-        3,
-        speed,
-        crate::DecodingSpeed::Slow,
-        pool,
-        scratch,
+        LosslessSettings {
+            max_bits: 14,
+            lossy_layer: true,
+            ..LosslessSettings::rgb8(speed, crate::DecodingSpeed::Slow)
+        },
         ModularFrameKind::XybReferenceOnly {
             width: xsize,
             height: ysize,
             slot,
+            fine: false,
         },
         false,
+        pool,
+        scratch,
         writer,
     );
     true

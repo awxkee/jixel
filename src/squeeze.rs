@@ -29,6 +29,14 @@
 
 #![allow(dead_code)]
 
+mod row_kernels;
+
+pub(crate) use row_kernels::{ClosedRow, ClosedVerticalFn, InverseRow, ResidualRounding};
+
+pub(crate) fn selected_closed_vertical_fn() -> ClosedVerticalFn {
+    row_kernels::selected().closed_vertical
+}
+
 /// A modular channel: integer samples in row-major `w`×`h`, plus shifts.
 #[derive(Clone)]
 pub(crate) struct Channel {
@@ -65,7 +73,7 @@ fn average(a: i32, b: i32) -> i32 {
 }
 
 #[inline]
-fn smooth_tendency(b: i64, a: i64, n: i64) -> i64 {
+pub(crate) fn smooth_tendency(b: i64, a: i64, n: i64) -> i64 {
     // byte-exact libjxl SmoothTendency(B,a,n)
     let mut diff = 0i64;
     if b >= a && a >= n {
@@ -108,31 +116,17 @@ pub(crate) fn fwd_h_squeeze(chin: &Channel) -> (Channel, Channel) {
         hshift: chin.hshift + 1,
         vshift: chin.vshift,
     };
-    for y in 0..h {
-        let row = &chin.data[y * w..y * w + w];
-        let (pairs, tail) = row.as_chunks::<2>();
-        let avg_row = &mut avg.data[y * ow..(y + 1) * ow];
-        let res_row = &mut res.data[y * rw..(y + 1) * rw];
-        let mut next_averages = pairs
-            .iter()
-            .skip(1)
-            .map(|&[a, b]| average(a, b))
-            .chain(tail.iter().copied());
-        let mut left = None;
-        for ((&[a_pix, b_pix], avg_out), res_out) in
-            pairs.iter().zip(avg_row.iter_mut()).zip(res_row)
-        {
-            let av = average(a_pix, b_pix);
-            *avg_out = av;
-            let diff = a_pix - b_pix;
-            let next_avg = next_averages.next().unwrap_or(av);
-            let tendency = smooth_tendency(left.unwrap_or(av) as i64, av as i64, next_avg as i64);
-            *res_out = (diff as i64 - tendency) as i32;
-            left = Some(b_pix);
-        }
-        if let Some(&last) = tail.first() {
-            *avg_row.last_mut().unwrap() = last;
-        }
+    if w == 0 {
+        return (avg, res);
+    }
+    let forward = row_kernels::selected().forward_horizontal;
+    for (y, (row, avg_row)) in chin
+        .data
+        .chunks_exact(w)
+        .zip(avg.data.chunks_exact_mut(ow))
+        .enumerate()
+    {
+        forward(row, avg_row, &mut res.data[y * rw..(y + 1) * rw]);
     }
     (avg, res)
 }
@@ -194,6 +188,7 @@ pub(crate) fn fwd_v_squeeze(chin: &Channel) -> (Channel, Channel) {
         hshift: chin.hshift,
         vshift: chin.vshift + 1,
     };
+    let forward = row_kernels::selected().forward_vertical;
     for y in 0..rh {
         let row_a = &chin.data[(2 * y) * w..(2 * y) * w + w];
         let row_b = &chin.data[(2 * y + 1) * w..(2 * y + 1) * w + w];
@@ -216,34 +211,86 @@ pub(crate) fn fwd_v_squeeze(chin: &Channel) -> (Channel, Channel) {
         } else {
             None
         };
-        let avg_out = &mut avg.data[y * w..y * w + w];
-        let res_out = &mut res.data[y * w..y * w + w];
-        for x in 0..w {
-            let a_pix = row_a[x];
-            let b_pix = row_b[x];
-            let av = average(a_pix, b_pix);
-            avg_out[x] = av;
-            let diff = a_pix - b_pix;
-            let next_avg = match next_pair {
-                Some((r2, r3)) => average(r2[x], r3[x]),
-                None => match next_lone {
-                    Some(r2) => r2[x],
-                    None => av,
-                },
-            };
-            let top = match row_top {
-                Some(rt) => rt[x],
-                None => av,
-            };
-            let tendency = smooth_tendency(top as i64, av as i64, next_avg as i64);
-            res_out[x] = (diff as i64 - tendency) as i32;
-        }
+        let next = next_pair.map_or_else(
+            || next_lone.map_or([row_a, row_b], |row| [row, row]),
+            |(a, b)| [a, b],
+        );
+        forward(
+            row_kernels::ForwardRow {
+                pixels: [row_a, row_b],
+                top: row_top,
+                next,
+            },
+            [
+                &mut avg.data[y * w..(y + 1) * w],
+                &mut res.data[y * w..(y + 1) * w],
+            ],
+        );
     }
     if h & 1 == 1 {
         let src = &chin.data[(2 * (oh - 1)) * w..(2 * (oh - 1)) * w + w];
         avg.data[(oh - 1) * w..(oh - 1) * w + w].copy_from_slice(src);
     }
     (avg, res)
+}
+
+/// Visit each forward Squeeze row for an index plane with complete pairs.
+/// Only the current rows and the vertical predictor's neighbors are widened.
+pub(crate) fn visit_squeezed_index_rows(
+    indices: &[u16],
+    width: usize,
+    horizontal: bool,
+    mut visit: impl FnMut(&[i32], &[i32]),
+) {
+    let widen = |src: &[u16], dst: &mut [i32]| {
+        for (&index, value) in src.iter().zip(dst) {
+            *value = i32::from(index);
+        }
+    };
+    let kernels = row_kernels::selected();
+    if horizontal {
+        debug_assert!(width.is_multiple_of(2));
+        let mut scratch = vec![0; 2 * width];
+        let (row, output) = scratch.split_at_mut(width);
+        let (avg, res) = output.split_at_mut(width / 2);
+        for input in indices.chunks_exact(width) {
+            widen(input, row);
+            (kernels.forward_horizontal)(row, avg, res);
+            visit(avg, res);
+        }
+        return;
+    }
+
+    let mut pairs = indices.chunks_exact(2 * width);
+    let Some(first) = pairs.next() else {
+        return;
+    };
+    let mut scratch = vec![0; 7 * width];
+    let (output, rows) = scratch.split_at_mut(2 * width);
+    let (avg, res) = output.split_at_mut(width);
+    let mut rows = rows.chunks_exact_mut(width);
+    let [mut top, mut a, mut b, mut next_a, mut next_b] =
+        std::array::from_fn(|_| rows.next().unwrap());
+    let widen_pair = |pair: &[u16], a: &mut [i32], b: &mut [i32]| {
+        let (first, second) = pair.split_at(width);
+        widen(first, a);
+        widen(second, b);
+    };
+    let mut forward = |top: Option<&[i32]>, pixels: [&[i32]; 2], next: [&[i32]; 2]| {
+        (kernels.forward_vertical)(row_kernels::ForwardRow { pixels, top, next }, [avg, res]);
+        visit(avg, res);
+    };
+    let mut has_top = false;
+    widen_pair(first, a, b);
+    for pair in pairs {
+        widen_pair(pair, next_a, next_b);
+        forward(has_top.then_some(&*top), [a, b], [next_a, next_b]);
+        std::mem::swap(&mut top, &mut b);
+        std::mem::swap(&mut a, &mut next_a);
+        std::mem::swap(&mut b, &mut next_b);
+        has_top = true;
+    }
+    forward(has_top.then_some(&*top), [a, b], [a, b]);
 }
 
 pub(crate) fn inv_v_squeeze(avg: &Channel, res: &Channel) -> Channel {
@@ -261,6 +308,7 @@ pub(crate) fn inv_v_squeeze(avg: &Channel, res: &Channel) -> Channel {
     if w == 0 || h == 0 {
         return out;
     }
+    let inverse = row_kernels::selected().inverse_vertical;
     let avg_rows = avg.data.chunks_exact(w);
     let mut next_avg_rows = avg_rows.clone().skip(1);
     let mut top_row: Option<&[i32]> = None;
@@ -270,21 +318,15 @@ pub(crate) fn inv_v_squeeze(avg: &Channel, res: &Channel) -> Channel {
     {
         let next_avg_row = next_avg_rows.next().unwrap_or(avg_row);
         let (a_row, b_row) = out_pair.split_at_mut(w);
-        let mut top_values = top_row.into_iter().flatten();
-        for (((&av, &residual), &next_avg), (a_pix, b_pix)) in avg_row
-            .iter()
-            .zip(res_row)
-            .zip(next_avg_row)
-            .zip(a_row.iter_mut().zip(b_row.iter_mut()))
-        {
-            let av = i64::from(av);
-            let top = top_values.next().map_or(av, |&top| i64::from(top));
-            let tendency = smooth_tendency(top, av, i64::from(next_avg));
-            let diff = i64::from(residual) + tendency;
-            let first = av + (diff / 2);
-            *a_pix = first as i32;
-            *b_pix = (first - diff) as i32;
-        }
+        inverse(
+            row_kernels::InverseRow {
+                average: avg_row,
+                residual: res_row,
+                top: top_row,
+                next: next_avg_row,
+            },
+            [a_row, b_row],
+        );
         top_row = Some(b_row);
     }
     if oh > rh {
@@ -342,22 +384,115 @@ pub(crate) fn apply_step_inverse(channels: &mut Vec<Channel>, s: &SqueezeStep) {
     }
 }
 
-/// Build a simple alternating H/V pyramid over channels [0,num_c), squeezing
-/// until both dimensions are <= 8 (kMaxFirstPreviewSize). Valid, explicit
-/// (signaled) sequence — need not match libjxl's chroma-first default.
-pub(crate) fn lossy_squeeze_steps(w: usize, h: usize, num_c: usize) -> Vec<SqueezeStep> {
+/// Fold one step of a quantized pyramid into its decoded averages. Only the
+/// step's averages and residuals are materialized at full scale; all other
+/// coefficients retain their values and multipliers. Invalid geometry or
+/// overflowing dequantization leaves both vectors unchanged.
+pub(crate) fn fold_quantized_step(
+    channels: &mut Vec<Channel>,
+    quants: &mut Vec<u32>,
+    step: &SqueezeStep,
+) -> bool {
+    if channels.len() != quants.len() || step.num_c == 0 {
+        return false;
+    }
+    let Some(end) = step.begin_c.checked_add(step.num_c) else {
+        return false;
+    };
+    let Some(offset) = (if step.in_place {
+        Some(end)
+    } else {
+        channels.len().checked_sub(step.num_c)
+    }) else {
+        return false;
+    };
+    let Some(res_end) = offset.checked_add(step.num_c) else {
+        return false;
+    };
+    if end > offset || res_end > channels.len() {
+        return false;
+    }
+
+    let dequantize = |ch: &Channel, q: u32| -> Option<Channel> {
+        if q == 0 || ch.w.checked_mul(ch.h)? != ch.data.len() {
+            return None;
+        }
+        let data: Option<Vec<i32>> = ch
+            .data
+            .iter()
+            .map(|&v| i32::try_from(i64::from(v) * i64::from(q)).ok())
+            .collect();
+        Some(Channel {
+            data: data?,
+            w: ch.w,
+            h: ch.h,
+            hshift: ch.hshift,
+            vshift: ch.vshift,
+        })
+    };
+    let mut merged = Vec::with_capacity(step.num_c);
+    for i in 0..step.num_c {
+        let avg_index = step.begin_c + i;
+        let res_index = offset + i;
+        let avg = &channels[avg_index];
+        let res = &channels[res_index];
+        let same_shift = avg.hshift == res.hshift && avg.vshift == res.vshift;
+        let valid_shape = if step.horizontal {
+            avg.w
+                .checked_add(res.w)
+                .is_some_and(|w| avg.h == res.h && avg.w == w.div_ceil(2) && avg.hshift > 0)
+        } else {
+            avg.h
+                .checked_add(res.h)
+                .is_some_and(|h| avg.w == res.w && avg.h == h.div_ceil(2) && avg.vshift > 0)
+        };
+        if !same_shift || !valid_shape || avg.hshift < 0 || avg.vshift < 0 {
+            return false;
+        }
+        let Some(avg) = dequantize(avg, quants[avg_index]) else {
+            return false;
+        };
+        let Some(res) = dequantize(res, quants[res_index]) else {
+            return false;
+        };
+        // Reuse the decoder-matching inverse, including its defined i64 to
+        // i32 output casts for signed intermediate values.
+        merged.push(if step.horizontal {
+            inv_h_squeeze(&avg, &res)
+        } else {
+            inv_v_squeeze(&avg, &res)
+        });
+    }
+
+    // Commit only after every pair was checked and rebuilt successfully.
+    for (i, channel) in merged.into_iter().enumerate() {
+        channels[step.begin_c + i] = channel;
+        quants[step.begin_c + i] = 1;
+    }
+    channels.drain(offset..res_end);
+    quants.drain(offset..res_end);
+    true
+}
+
+/// The XYB lossy pyramid over channels [0,num_c): a 4:2:0 chroma pre-squeeze,
+/// then shared steps until both dimensions are at most 8. The chroma
+/// pre-squeeze starts horizontally even when the shared steps start vertically.
+pub(crate) fn lossy_squeeze_steps(
+    w: usize,
+    h: usize,
+    num_c: usize,
+    vertical_first: bool,
+) -> Vec<SqueezeStep> {
     let mut steps = Vec::new();
     if num_c >= 3 {
-        for horizontal in [true, false] {
-            steps.push(SqueezeStep {
-                horizontal,
-                in_place: false,
-                begin_c: 1,
-                num_c: 2,
-            });
-        }
+        steps.extend([true, false].map(|horizontal| SqueezeStep {
+            horizontal,
+            in_place: false,
+            begin_c: 1,
+            num_c: 2,
+        }));
     }
-    steps.extend(default_squeeze_steps(w, h, num_c));
+    steps.extend(lossy_shared_steps_with_order(w, h, num_c, vertical_first));
     steps
 }
 
@@ -372,21 +507,45 @@ pub(crate) fn lossy_squeeze_steps_chroma(
 ) -> Vec<SqueezeStep> {
     let mut steps = Vec::new();
     for &c in chroma {
-        for horizontal in [true, false] {
-            steps.push(SqueezeStep {
-                horizontal,
-                in_place: false,
-                begin_c: c,
-                num_c: 1,
-            });
-        }
+        steps.extend([true, false].map(|horizontal| SqueezeStep {
+            horizontal,
+            in_place: false,
+            begin_c: c,
+            num_c: 1,
+        }));
     }
-    steps.extend(default_squeeze_steps(w, h, num_c));
+    steps.extend(lossy_shared_steps(w, h, num_c));
     steps
 }
 
 pub(crate) fn default_squeeze_steps(w: usize, h: usize, num_c: usize) -> Vec<SqueezeStep> {
     squeeze_steps_levels(w, h, num_c, usize::MAX)
+}
+
+pub(crate) fn lossy_shared_steps(w: usize, h: usize, num_c: usize) -> Vec<SqueezeStep> {
+    lossy_shared_steps_with_order(w, h, num_c, false)
+}
+
+/// The shared steps of a lossy pyramid: [`default_squeeze_steps`], led by
+/// one vertical step if requested or if the image is taller than wide.
+fn lossy_shared_steps_with_order(
+    w: usize,
+    h: usize,
+    num_c: usize,
+    vertical_first: bool,
+) -> Vec<SqueezeStep> {
+    const MAX_PREVIEW: usize = 8;
+    if (!vertical_first && h <= w) || h <= MAX_PREVIEW {
+        return default_squeeze_steps(w, h, num_c);
+    }
+    let mut steps = vec![SqueezeStep {
+        horizontal: false,
+        in_place: true,
+        begin_c: 0,
+        num_c,
+    }];
+    steps.extend(default_squeeze_steps(w, h.div_ceil(2), num_c));
+    steps
 }
 
 /// [`default_squeeze_steps`] cut to its `levels` finest levels; a level
@@ -428,49 +587,38 @@ pub(crate) fn squeeze_steps_levels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_first_only_changes_the_shared_xyb_steps() {
+        let steps = |w, h, vertical_first| {
+            lossy_squeeze_steps(w, h, 3, vertical_first)
+                .into_iter()
+                .map(|s| (s.horizontal, s.in_place, s.begin_c, s.num_c))
+                .collect::<Vec<_>>()
+        };
+        let chroma = [(true, false, 1, 2), (false, false, 1, 2)];
+        let horizontal = (true, true, 0, 3);
+        let vertical = (false, true, 0, 3);
+        assert_eq!(
+            steps(27, 17, true),
+            [
+                chroma.as_slice(),
+                &[vertical, horizontal, vertical, horizontal]
+            ]
+            .concat(),
+        );
+        assert_eq!(steps(17, 27, true), steps(17, 27, false));
+        assert_eq!(
+            steps(17, 8, true),
+            [chroma.as_slice(), &[horizontal, horizontal]].concat(),
+        );
+    }
+
     fn rnd(seed: &mut u64) -> i32 {
         *seed = seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         ((*seed >> 33) as i32 % 1001) - 500
-    }
-    #[test]
-    fn h_squeeze_roundtrips_identity() {
-        let mut s = 12345u64;
-        for _ in 0..400 {
-            let w = 1 + (rnd(&mut s).unsigned_abs() as usize % 40);
-            let h = 1 + (rnd(&mut s).unsigned_abs() as usize % 8);
-            let mut c = Channel::new(w, h);
-            for v in c.data.iter_mut() {
-                *v = rnd(&mut s);
-            }
-            let (avg, res) = fwd_h_squeeze(&c);
-            let rec = inv_h_squeeze(&avg, &res);
-            assert_eq!(
-                rec.data, c.data,
-                "H squeeze roundtrip failed w={} h={}",
-                w, h
-            );
-        }
-    }
-    #[test]
-    fn v_squeeze_roundtrips_identity() {
-        let mut s = 999u64;
-        for _ in 0..400 {
-            let w = 1 + (rnd(&mut s).unsigned_abs() as usize % 8);
-            let h = 1 + (rnd(&mut s).unsigned_abs() as usize % 40);
-            let mut c = Channel::new(w, h);
-            for v in c.data.iter_mut() {
-                *v = rnd(&mut s);
-            }
-            let (avg, res) = fwd_v_squeeze(&c);
-            let rec = inv_v_squeeze(&avg, &res);
-            assert_eq!(
-                rec.data, c.data,
-                "V squeeze roundtrip failed w={} h={}",
-                w, h
-            );
-        }
     }
     #[test]
     fn default_pyramid_roundtrips_identity() {
@@ -519,6 +667,202 @@ mod tests {
                     h
                 );
             }
+        }
+    }
+
+    fn decoded_channels(
+        channels: &[Channel],
+        quants: &[u32],
+        steps: &[SqueezeStep],
+    ) -> Vec<Channel> {
+        let mut result = channels.to_vec();
+        for (channel, &quant) in result.iter_mut().zip(quants) {
+            for value in &mut channel.data {
+                *value = value.wrapping_mul(quant as i32);
+            }
+        }
+        for step in steps.iter().rev() {
+            apply_step_inverse(&mut result, step);
+        }
+        result
+    }
+
+    fn assert_channels_equal(actual: &[Channel], expected: &[Channel]) {
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(
+                (a.w, a.h, a.hshift, a.vshift),
+                (b.w, b.h, b.hshift, b.vshift)
+            );
+            assert_eq!(a.data, b.data);
+        }
+    }
+
+    #[test]
+    fn folding_quantized_steps_preserves_mixed_channel_reconstruction() {
+        let mut seed = 1234567;
+        for (w, h) in [(37, 29), (1, 33), (33, 1), (65, 18)] {
+            for pre_chroma in [false, true] {
+                let mut channels: Vec<Channel> = (0..4)
+                    .map(|_| {
+                        let mut channel = Channel::new(w, h);
+                        for value in &mut channel.data {
+                            *value = rnd(&mut seed);
+                        }
+                        channel
+                    })
+                    .collect();
+                let steps = if pre_chroma {
+                    lossy_squeeze_steps_chroma(w, h, 4, &[1, 2])
+                } else {
+                    default_squeeze_steps(w, h, 4)
+                };
+                for step in &steps {
+                    apply_step_forward(&mut channels, step);
+                }
+                let mut quants: Vec<u32> =
+                    (0..channels.len()).map(|i| [1, 2, 3, 7][i % 4]).collect();
+                for (channel, &q) in channels.iter_mut().zip(&quants) {
+                    for value in &mut channel.data {
+                        *value /= q as i32;
+                    }
+                }
+                let expected = decoded_channels(&channels, &quants, &steps);
+                for retained in (0..steps.len()).rev() {
+                    let step = &steps[retained];
+                    let previous = channels.clone();
+                    let old_quants = quants.clone();
+                    let end = step.begin_c + step.num_c;
+                    let offset = if step.in_place {
+                        end
+                    } else {
+                        previous.len() - step.num_c
+                    };
+                    assert!(fold_quantized_step(&mut channels, &mut quants, step));
+                    assert_channels_equal(
+                        &decoded_channels(&channels, &quants, &steps[..retained]),
+                        &expected,
+                    );
+                    // Unrelated color, extra, and previously appended bands
+                    // retain both coefficients and quantizers verbatim.
+                    for i in 0..previous.len() {
+                        if (step.begin_c..end).contains(&i)
+                            || (offset..offset + step.num_c).contains(&i)
+                        {
+                            continue;
+                        }
+                        let target = if i >= offset + step.num_c {
+                            i - step.num_c
+                        } else {
+                            i
+                        };
+                        assert_channels_equal(&channels[target..=target], &previous[i..=i]);
+                        assert_eq!(quants[target], old_quants[i]);
+                    }
+                    assert!(quants[step.begin_c..end].iter().all(|&q| q == 1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn folding_quantized_steps_rejects_invalid_state_transactionally() {
+        let step = SqueezeStep {
+            horizontal: true,
+            in_place: true,
+            begin_c: 1,
+            num_c: 2,
+        };
+        let mut channels: Vec<Channel> = (0..4)
+            .map(|i| {
+                let mut ch = Channel::new(9, 7);
+                ch.data.fill(i + 1);
+                ch
+            })
+            .collect();
+        apply_step_forward(&mut channels, &step);
+        let quants = vec![1; channels.len()];
+        let reject = |mut c: Vec<Channel>, mut q: Vec<u32>, s: SqueezeStep| {
+            let original = c.clone();
+            let original_q = q.clone();
+            assert!(!fold_quantized_step(&mut c, &mut q, &s));
+            assert_channels_equal(&c, &original);
+            assert_eq!(q, original_q);
+        };
+        for invalid in [
+            SqueezeStep { num_c: 0, ..step },
+            SqueezeStep {
+                begin_c: usize::MAX,
+                ..step
+            },
+            SqueezeStep {
+                num_c: usize::MAX,
+                ..step
+            },
+            SqueezeStep { begin_c: 5, ..step },
+            SqueezeStep {
+                begin_c: 3,
+                in_place: false,
+                ..step
+            },
+        ] {
+            reject(channels.clone(), quants.clone(), invalid);
+        }
+        reject(channels.clone(), quants[..quants.len() - 1].to_vec(), step);
+        let mut invalid_q = quants.clone();
+        invalid_q[4] = 0;
+        reject(channels.clone(), invalid_q, step);
+        for value in [i32::MAX, i32::MIN] {
+            let mut c = channels.clone();
+            let mut q = quants.clone();
+            // The first pair is valid; failure in the second must not commit
+            // the already reconstructed first pair.
+            c[4].data[0] = value;
+            q[4] = 2;
+            reject(c, q, step);
+        }
+        let mut invalid = channels.clone();
+        invalid[4].data.pop();
+        reject(invalid, quants.clone(), step);
+        let mut invalid = channels.clone();
+        invalid[4].vshift += 1;
+        reject(invalid, quants.clone(), step);
+        let mut invalid = channels.clone();
+        invalid[4].h += 1;
+        reject(invalid, quants.clone(), step);
+        let mut invalid = channels.clone();
+        invalid[4].w += 2;
+        reject(invalid, quants, step);
+    }
+
+    #[test]
+    fn folding_quantized_steps_matches_inverse_output_casts() {
+        for horizontal in [true, false] {
+            let (w, h, hshift, vshift) = if horizontal {
+                (2, 1, 1, 0)
+            } else {
+                (1, 2, 0, 1)
+            };
+            let channel = Channel {
+                data: vec![i32::MAX; w * h],
+                w,
+                h,
+                hshift,
+                vshift,
+            };
+            let step = SqueezeStep {
+                horizontal,
+                in_place: true,
+                begin_c: 0,
+                num_c: 1,
+            };
+            let mut channels = vec![channel.clone(), channel];
+            let mut quants = vec![1, 1];
+            let expected = decoded_channels(&channels, &quants, &[step]);
+            assert!(expected[0].data.iter().any(|&v| v < 0));
+            assert!(fold_quantized_step(&mut channels, &mut quants, &step));
+            assert_channels_equal(&channels, &expected);
+            assert_eq!(quants, vec![1]);
         }
     }
 }

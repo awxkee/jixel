@@ -31,7 +31,9 @@
 //! join the DC entropy code, so the AC-group streams carry no tree or
 //! histograms of their own.
 
-use super::{DcTreeChoice, ExtraPalette, ExtraSections, ImageDim, K_GROUP_DIM, write_tree_tokens};
+use super::dc_tokens::{DcTreeChoice, ModularTreeNode as Node, parse_tree, write_tree_tokens};
+use super::extra_channels::{ExtraPalette, ExtraSections};
+use super::{ImageDim, K_GROUP_DIM};
 use crate::bit_writer::BitWriter;
 use crate::coder_scratch::CoderScratch;
 use crate::encode_image::AlphaPlane;
@@ -42,45 +44,6 @@ use std::collections::VecDeque;
 const TREE_CTX_SPLITVAL: u32 = 0;
 const TREE_CTX_PROPERTY: u32 = 1;
 const PROP_STREAM: u32 = 1;
-
-#[derive(Clone, Copy)]
-enum Node {
-    /// PROPERTY and SPLITVAL token values; `prop > val` routes to `gt`.
-    Split {
-        prop: u32,
-        val: u32,
-        gt: usize,
-        le: usize,
-    },
-    /// PREDICTOR, OFFSET, MULTIPLIER_LOG and MULTIPLIER_BITS token values.
-    Leaf([u32; 4]),
-}
-
-/// Decode a BFS tree token stream into nodes (children in BFS order).
-fn parse_tree(tokens: &[Token]) -> Vec<Node> {
-    let mut nodes = Vec::new();
-    let mut declared = 1usize;
-    let mut i = 0usize;
-    while nodes.len() < declared {
-        let prop = tokens[i].value;
-        if prop == 0 {
-            let leaf = std::array::from_fn(|k| tokens[i + 1 + k].value);
-            nodes.push(Node::Leaf(leaf));
-            i += 5;
-        } else {
-            nodes.push(Node::Split {
-                prop,
-                val: tokens[i + 1].value,
-                gt: declared,
-                le: declared + 1,
-            });
-            declared += 2;
-            i += 2;
-        }
-    }
-    debug_assert_eq!(i, tokens.len());
-    nodes
-}
 
 /// `stream > threshold ? gt : le` over two trees, BFS-emitted. Returns the
 /// tokens, each tree's leaf-context map (its own context -> merged context)
@@ -124,8 +87,16 @@ fn remap(streams: &[Vec<Token>], map: &[u32]) -> Vec<Vec<Token>> {
         .collect()
 }
 
-fn ans_bits(tokens: &[Token], code: &EntropyCode) -> usize {
+/// Bits of `tokens` under `code`, ANS or prefix coded. A prefix-coded frame
+/// prices its local DC and metadata streams with its own prefix codes.
+fn code_bits(tokens: &[Token], code: &EntropyCode) -> usize {
     let mut w = BitWriter::new();
+    if code.use_prefix_code {
+        for &t in tokens {
+            crate::entropy::write_token(t, code, &mut w);
+        }
+        return w.bits_written();
+    }
     crate::entropy::write_ans_tokens(
         tokens,
         code.context_map,
@@ -177,11 +148,14 @@ pub(super) struct GlobalStreams<'a> {
     pub(super) meta: &'a mut Vec<Vec<Token>>,
     /// Whether the DC streams are written (not with a DC frame).
     pub(super) dc_written: bool,
+    /// The ANS refinement the DC code got at this speed.
+    pub(super) refinement: Option<crate::entropy::AnsRefinement>,
 }
 
 /// A joint coding of the frame's DC, metadata and extra streams that beats
 /// the local trees: the merged tree, its code, the remapped DC streams and
 /// the extra channel's sections.
+#[derive(Clone)]
 pub(super) struct GlobalExtraTree {
     tree: Vec<Token>,
     code: OwnedEntropyCode,
@@ -223,6 +197,11 @@ impl GlobalExtraTree {
 /// one), merge it beside the DC tree and price the frame's DC, metadata and
 /// extra streams under the joint code against the local codings in `extra`.
 /// `None` when the local codings are smaller.
+///
+/// A frame whose DC code is prefix coded is planned too: the joint code is
+/// always ANS, so winning switches the DC streams to it. Without this, a
+/// small image's prefix DC kept exact alpha on its fixed local streams, which
+/// cost up to 20 times the learned tree (72 vs 3.5 kB on a repeated mask).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_global_extra_tree(
     ctx: &EncodingContext,
@@ -234,7 +213,7 @@ pub(super) fn plan_global_extra_tree(
     extra: &ExtraSections,
     scratch: &mut CoderScratch,
 ) -> Option<GlobalExtraTree> {
-    if matches!(plane, AlphaPlane::F32(_)) || streams.code.use_prefix_code {
+    if matches!(plane, AlphaPlane::F32(_)) {
         return None;
     }
     let single = dim.xsize <= K_GROUP_DIM && dim.ysize <= K_GROUP_DIM;
@@ -257,7 +236,7 @@ pub(super) fn plan_global_extra_tree(
             .collect()
     };
     let coded = palette.map_or(plane, |p| &p.indices);
-    let mut data: Vec<i32> = (0..coded.len()).map(|i| coded.get_i32(i)).collect();
+    let mut data = coded.to_i32_vec(coded.len());
     // A single-group plane's palette is channel 0 of its stream and the
     // indices channel 1; elsewhere the palette has the global stream to
     // itself and each group's indices are that group's channel 0.
@@ -265,17 +244,78 @@ pub(super) fn plan_global_extra_tree(
         Some(p) if single => (1, Some(p.entries.as_slice())),
         _ => (0, None),
     };
+    let budget = ctx.extra_plane_tree?;
     let learned = crate::lossless::learn_global_plane_tree(
         &mut data,
         dim.xsize,
         chan,
         palette_row,
         &crops,
+        budget,
         &ctx.thread_pool,
         scratch,
     );
     drop(data);
+    let header_palette = palette.filter(|_| single).map(|p| p.entries.len() as u32);
+    // The frame's own refinement: Slow's from Slow, lighter or none below.
+    plan_joint(
+        ctx,
+        learned,
+        single,
+        header_palette,
+        streams.refinement,
+        dim,
+        streams,
+        extra,
+        scratch,
+    )
+}
 
+/// Code a squeezed plane's AC-group streams through the frame's global
+/// tree: its fixed context forest (one subtree per within-group channel) hangs
+/// beside the DC tree and its contexts join the DC entropy code, so the AC
+/// groups carry no trees or histograms of their own. Its global and LF-group
+/// streams keep their local trees. `None` when the local codings are smaller.
+pub(super) fn plan_global_squeeze_tree(
+    ctx: &EncodingContext,
+    squeezed: &crate::lossy_modular::ExtraSqueeze,
+    dim: &ImageDim,
+    streams: &GlobalStreams<'_>,
+    extra: &ExtraSections,
+    scratch: &mut CoderScratch,
+) -> Option<GlobalExtraTree> {
+    if streams.code.use_prefix_code || dim.xsize <= K_GROUP_DIM && dim.ysize <= K_GROUP_DIM {
+        return None;
+    }
+    let forest = squeezed.global_ac_forest(dim.num_groups, dim.xsize_groups, &ctx.thread_pool)?;
+    plan_joint(
+        ctx,
+        forest,
+        false,
+        None,
+        streams.refinement,
+        dim,
+        streams,
+        extra,
+        scratch,
+    )
+}
+
+/// Merge a plane's subtree beside the DC tree, optimize the joint code of the
+/// DC, metadata and plane streams and price the frame against the local
+/// codings in `extra`.
+#[allow(clippy::too_many_arguments)]
+fn plan_joint(
+    ctx: &EncodingContext,
+    learned: crate::lossless::GlobalPlaneTree,
+    single: bool,
+    header_palette: Option<u32>,
+    refinement: Option<crate::entropy::AnsRefinement>,
+    dim: &ImageDim,
+    streams: &GlobalStreams<'_>,
+    extra: &ExtraSections,
+    scratch: &mut CoderScratch,
+) -> Option<GlobalExtraTree> {
     let dc_tokens = streams.tree.tokens(dim.num_dc_groups);
     let dc_nodes = parse_tree(&dc_tokens);
     let plane_nodes = parse_tree(&learned.tree_tokens);
@@ -292,8 +332,17 @@ pub(super) fn plan_global_extra_tree(
     let num_ctx = dc_map.len() + plane_map.len();
     let dc = remap(streams.dc, &dc_map);
     let meta = remap(streams.meta, &dc_map);
-    let plane_streams = remap(&learned.crop_tokens, &plane_map);
-    drop(learned);
+    let effort = ctx.speed.effort();
+    let mut plane_streams = learned.crop_tokens;
+    if plane_map
+        .iter()
+        .enumerate()
+        .any(|(index, &context)| index != context as usize)
+    {
+        for token in plane_streams.iter_mut().flatten() {
+            token.context = plane_map[token.context as usize];
+        }
+    }
 
     let all = || {
         dc.iter()
@@ -301,7 +350,6 @@ pub(super) fn plan_global_extra_tree(
             .chain(&plane_streams)
             .map(Vec::as_slice)
     };
-    let effort = ctx.speed.effort();
     let mut code = crate::entropy::optimize_entropy_code_ac_streams(
         all(),
         num_ctx,
@@ -310,13 +358,20 @@ pub(super) fn plan_global_extra_tree(
         ctx.speed,
         Some(&ctx.thread_pool),
     );
-    crate::entropy::refine_ans_clusters(
-        &mut code,
-        all(),
-        crate::entropy::AnsRefinement::slow_for_speed(ctx.speed),
-        &ctx.thread_pool,
-        scratch,
-    );
+    if let Some(refinement) = refinement {
+        crate::entropy::refine_entropy_bundle(
+            &mut code,
+            all(),
+            refinement,
+            &ctx.thread_pool,
+            scratch,
+        );
+    }
+    // The joint sections are ANS-coded; a plane whose streams are all zero
+    // can tip the joint bundle to prefix codes, which they cannot carry.
+    if code.use_prefix_code {
+        return None;
+    }
 
     let frame_bits = |tree: &[Token],
                       code: &EntropyCode,
@@ -324,13 +379,13 @@ pub(super) fn plan_global_extra_tree(
                       meta: &[Vec<Token>],
                       scratch: &mut CoderScratch| {
         let dc_bits: usize = if streams.dc_written {
-            dc.iter().map(|s| ans_bits(s, code)).sum()
+            dc.iter().map(|s| code_bits(s, code)).sum()
         } else {
             0
         };
         header_bits(tree, code, scratch)
             + dc_bits
-            + meta.iter().map(|s| ans_bits(s, code)).sum::<usize>()
+            + meta.iter().map(|s| code_bits(s, code)).sum::<usize>()
     };
     let local_bits = frame_bits(
         &dc_tokens,
@@ -340,11 +395,9 @@ pub(super) fn plan_global_extra_tree(
         scratch,
     ) + extra.bits();
     let joint = code.as_ref();
-    let header_palette = palette.filter(|_| single).map(|p| p.entries.len() as u32);
-    let sections: Vec<BitWriter> = plane_streams
-        .iter()
-        .map(|s| global_section(s, &joint, header_palette))
-        .collect();
+    let sections: Vec<BitWriter> = ctx.thread_pool.map(plane_streams.len(), |i| {
+        global_section(&plane_streams[i], &joint, header_palette)
+    });
     let local_sections: Vec<&BitWriter> = if single {
         vec![&extra.global]
     } else {
@@ -358,7 +411,7 @@ pub(super) fn plan_global_extra_tree(
     let fixed_bits = if single {
         0
     } else {
-        extra.global.bits_written()
+        extra.global.bits_written() + extra.lf.iter().map(BitWriter::bits_written).sum::<usize>()
     };
     let global_bits =
         frame_bits(&tree_tokens, &joint, &dc, &meta, scratch) + plane_bits + fixed_bits;

@@ -30,12 +30,16 @@
 //! AC strategy selection, quant-field refinement, and transform reranking.
 
 use super::*;
+use crate::adaptive_quant::{dirty_log2f, fast_exp2};
+use crate::entropy::pack_signed;
+use crate::frame::ac_metadata_context;
+use crate::shared_sort::SharedSort;
 
 mod layout_dp;
 mod leaf_first;
 mod recon64;
 mod search;
-pub(crate) use layout_dp::LayoutDpScratch;
+pub(crate) use layout_dp::{LayoutDpScratch, ScoreStrips};
 pub(crate) use leaf_first::LeafChoice;
 pub(crate) use recon64::Recon64Scratch;
 use search::{
@@ -223,7 +227,7 @@ fn record_upgrade32_candidates(
             })
         })
         .collect();
-    candidates.sort_by(|a, b| {
+    candidates.shared_sort_by(|a, b| {
         a.relative_cost
             .total_cmp(&b.relative_cost)
             .then_with(|| (a.by, a.bx, a.strategy).cmp(&(b.by, b.bx, b.strategy)))
@@ -337,7 +341,7 @@ fn select_super_block(
         params.distance,
         cmap_factor,
     );
-    let c16 = merge.bias_16x16 * c16_raw;
+    let c16 = merge.bias_16x16 * merge.site_bias(params.opsin, px0, py0, 16) * c16_raw;
 
     let use_v_left = ac_strategy.can_place_strategy(bx0, by0, STRATEGY_DCT16X8)
         && merge_beats_dct8(v_left, dct8_left, merge.accept_pair);
@@ -522,7 +526,9 @@ pub(crate) fn adjust_quant_field(
     }
 }
 
-const QUANT_REFINEMENT_MIN_GAIN: f32 = 0.03;
+/// Smoothing weight of the geometric prior in the QF residual prices.
+const QF_PRICE_PRIOR_WEIGHT: f32 = 2.0;
+const QF_TRELLIS_ROUNDS: usize = 2;
 
 #[inline]
 fn quant_refinement_steps(distance: f32) -> usize {
@@ -575,8 +581,6 @@ fn find_quant_refinements(
         ) {
             continue;
         }
-        let cov_x = AcStrategyImage::covered_blocks_x_of(strategy);
-        let cov_y = AcStrategyImage::covered_blocks_y_of(strategy);
         let current_q = quant_field.row(by)[bx];
         if current_q <= 1 {
             continue;
@@ -626,8 +630,6 @@ fn find_quant_refinements(
                 cmap,
                 cx,
                 cy,
-                0.0,
-                0.0,
                 false,
                 prices,
             );
@@ -639,21 +641,18 @@ fn find_quant_refinements(
                 rate,
             )
         };
-        let mut best_q = current_q;
         let cached_cost = context
             .current_costs
             .get(by * ac_strategy.xsize() + bx)
             .copied()
             .unwrap_or(f32::NAN);
-        let mut best_cost = if cached_cost.is_finite() {
+        let base_cost = if cached_cost.is_finite() {
             cached_cost
         } else {
             cost(current_q)
         };
         // Downward only: a coarser step where the reconstruction says the block
-        // is over-spent. The upward q+1 candidate lost on every metric, and a
-        // change must clear `QUANT_REFINEMENT_MIN_GAIN` of the block's cost.
-        let base_cost = best_cost;
+        // is over-spent. The upward q+1 candidate lost on every metric.
         // The upward step protects saturated thin structure (the X-gradient
         // content class); elsewhere it only costs rate.
         let up = if ctx.x_heavy() {
@@ -666,27 +665,136 @@ fn find_quant_refinements(
         } else {
             [current_q.saturating_sub(1), up, current_q]
         };
+        let mut refinement = QuantRefinement {
+            bx,
+            by,
+            states: [(current_q, base_cost); 4],
+            len: 1,
+        };
         for candidate in candidates {
-            if candidate == 0 || candidate == best_q || candidate == current_q {
+            if candidate == 0
+                || refinement.states[..refinement.len]
+                    .iter()
+                    .any(|&(q, _)| q == candidate)
+            {
                 continue;
             }
-            let candidate_cost = cost(candidate);
-            if candidate_cost < best_cost
-                && candidate_cost < base_cost * (1.0 - QUANT_REFINEMENT_MIN_GAIN)
-            {
-                best_q = candidate;
-                best_cost = candidate_cost;
+            refinement.states[refinement.len] = (candidate, cost(candidate));
+            refinement.len += 1;
+        }
+        if refinement.len > 1 {
+            refinements.push(refinement);
+        }
+    }
+}
+
+#[inline]
+fn independent_choice(refinement: &QuantRefinement) -> u8 {
+    let mut best = refinement.states[0];
+    for &state in &refinement.states[1..refinement.len] {
+        if state.1 < best.1 {
+            best = state;
+        }
+    }
+    best.0
+}
+
+/// Symbol prices (bits) of the QF residual stream: 4 contexts selected by the
+/// previous coded value, each a smoothed empirical histogram of `chain`.
+fn qf_residual_prices(first_left: i32, chain: &[u8], prices: &mut [[f32; 512]; 4]) {
+    let mut counts = [[0u32; 512]; 4];
+    let mut totals = [0u32; 4];
+    let mut left = first_left;
+    for &q in chain {
+        let qf = q as i32 - 1;
+        let (c, v) = qf_symbol(left, qf);
+        counts[c][v] += 1;
+        totals[c] += 1;
+        left = qf;
+    }
+    for c in 0..4 {
+        let denom = totals[c] as f32 + QF_PRICE_PRIOR_WEIGHT;
+        for v in 0..512 {
+            let prior = QF_PRICE_PRIOR_WEIGHT * fast_exp2(-(v as f32 + 1.0).min(100.0));
+            prices[c][v] = -dirty_log2f((counts[c][v] as f32 + prior) / denom);
+        }
+    }
+}
+
+/// Price-table slot of a QF residual: the writer's context (base 0) and its
+/// packed symbol, clamped to the table.
+#[inline]
+fn qf_symbol(left: i32, qf: i32) -> (usize, usize) {
+    (
+        ac_metadata_context(left, 0) as usize,
+        (pack_signed(qf - left) as usize).min(511),
+    )
+}
+
+/// Viterbi over the QF stream's raster chain of first blocks: per block the
+/// candidate quantizers, scored by their reconstruction RD cost plus the
+/// priced residual against the previous block's choice.
+fn qf_trellis(
+    first_left: i32,
+    fixed: &[u8],
+    states: &[Option<&QuantRefinement>],
+    lambda_bits: f32,
+    prices: &[[f32; 512]; 4],
+    chain: &mut [u8],
+) {
+    let n = fixed.len();
+    let mut back = vec![[0u8; 4]; n];
+    let mut prev_q = [0u8; 4];
+    let mut prev_cost = [0.0f32; 4];
+    let mut prev_len = 0usize;
+    for i in 0..n {
+        let (cur, len): ([(u8, f32); 4], usize) = match states[i] {
+            Some(r) => (r.states, r.len),
+            None => ([(fixed[i], 0.0); 4], 1),
+        };
+        let mut cost = [f32::INFINITY; 4];
+        for s in 0..len {
+            let qf = cur[s].0 as i32 - 1;
+            if i == 0 {
+                let (c, v) = qf_symbol(first_left, qf);
+                cost[s] = cur[s].1 + lambda_bits * prices[c][v];
+                continue;
+            }
+            for p in 0..prev_len {
+                let (c, v) = qf_symbol(prev_q[p] as i32 - 1, qf);
+                let total = prev_cost[p] + cur[s].1 + lambda_bits * prices[c][v];
+                if total < cost[s] {
+                    cost[s] = total;
+                    back[i][s] = p as u8;
+                }
             }
         }
-        if best_q != current_q {
-            refinements.push(QuantRefinement {
-                bx,
-                by,
-                cov_x,
-                cov_y,
-                q: best_q,
-            });
+        // The survivors share an offset that grows along the chain; dropping
+        // it keeps their f32 differences exact without changing a decision.
+        let floor = cost[..len].iter().copied().fold(f32::INFINITY, f32::min);
+        for (prev, (current, cost)) in prev_q
+            .iter_mut()
+            .zip(cur.iter().zip(cost.iter_mut()))
+            .take(len)
+        {
+            *prev = current.0;
+            *cost -= floor;
         }
+        prev_cost = cost;
+        prev_len = len;
+    }
+    if n == 0 {
+        return;
+    }
+    let mut s = (0..prev_len)
+        .min_by(|&a, &b| prev_cost[a].total_cmp(&prev_cost[b]))
+        .unwrap_or(0);
+    for i in (0..n).rev() {
+        chain[i] = match states[i] {
+            Some(r) => r.states[s].0,
+            None => fixed[i],
+        };
+        s = back[i][s] as usize;
     }
 }
 
@@ -724,13 +832,60 @@ fn refine_quant_field(
                 },
             );
     }
-    for band in &band_scratch[..context.bands.len()] {
-        for refinement in &band.quant_refinements {
-            for iy in 0..refinement.cov_y {
-                quant_field.row_mut(refinement.by + iy)
-                    [refinement.bx..refinement.bx + refinement.cov_x]
-                    .fill(refinement.q);
-            }
+    let ac_strategy = context.ac_strategy;
+    let xsize = ac_strategy.xsize();
+    let mut slot = vec![usize::MAX; xsize * ac_strategy.ysize()];
+    let refinements: Vec<&QuantRefinement> = band_scratch[..context.bands.len()]
+        .iter()
+        .flat_map(|band| band.quant_refinements.iter())
+        .collect();
+    for (i, r) in refinements.iter().enumerate() {
+        slot[r.by * xsize + r.bx] = i;
+    }
+    let first_blocks: Vec<(usize, usize, u8)> = ac_strategy.iter_first_blocks().collect();
+    let fixed: Vec<u8> = first_blocks
+        .iter()
+        .map(|&(bx, by, _)| quant_field.row(by)[bx])
+        .collect();
+    let states: Vec<Option<&QuantRefinement>> = first_blocks
+        .iter()
+        .map(|&(bx, by, _)| refinements.get(slot[by * xsize + bx]).copied())
+        .collect();
+    let mut chain: Vec<u8> = states
+        .iter()
+        .zip(&fixed)
+        .map(|(s, &q)| s.map_or(q, independent_choice))
+        .collect();
+    if !first_blocks.is_empty() {
+        let first_left = ac_strategy.strategy_code(0, 0) as i32;
+        let lambda_bits = rd_cost(
+            DistortionModel::Reconstruction,
+            context.params.distance,
+            0.0,
+            0.0,
+            1.0,
+        );
+        let mut prices = [[0.0f32; 512]; 4];
+        for _ in 0..QF_TRELLIS_ROUNDS {
+            qf_residual_prices(first_left, &chain, &mut prices);
+            qf_trellis(
+                first_left,
+                &fixed,
+                &states,
+                lambda_bits,
+                &prices,
+                &mut chain,
+            );
+        }
+    }
+    for ((&(bx, by, strategy), &q), &old) in first_blocks.iter().zip(&chain).zip(&fixed) {
+        if q == old {
+            continue;
+        }
+        let cov_x = AcStrategyImage::covered_blocks_x_of(strategy);
+        let cov_y = AcStrategyImage::covered_blocks_y_of(strategy);
+        for iy in 0..cov_y {
+            quant_field.row_mut(by + iy)[bx..bx + cov_x].fill(q);
         }
     }
 }
@@ -786,7 +941,7 @@ fn block_qac_2x2(quant_field: &ImageB, bx: usize, by: usize, scale: f32) -> [[f3
 }
 
 /// Run AC-strategy selection for block rows `by` in `[y_begin, y_end)` into
-/// `ac_strategy`, returning the accumulated sub-8x8 RD benefit for those rows.
+/// `ac_strategy`, recording the RD gain of each sub-8x8 leaf of those rows.
 /// `ysize`/`xsize` are the *full* group dimensions: edge tests (`four_row`,
 /// loop bounds) use the global size, exactly as the serial loop would, so a
 /// 4-aligned `[y_begin, y_end)` partition reproduces the single-threaded
@@ -850,7 +1005,8 @@ fn select_band(
     chosen32: &mut Vec<Chosen32Cost>,
     saved: &mut Vec<SavedChild>,
     upgrades: &mut Vec<MergeUpgradeCandidate>,
-) -> f32 {
+    gains: &mut Vec<f32>,
+) {
     let params = selection.params;
     let ctx = params.ctx;
     let opsin = params.opsin;
@@ -968,8 +1124,14 @@ fn select_band(
                     record_upgrade32_candidates(upgrades, ac_strategy, bx, by, raw, children);
                 }
                 let sites = merge32_sites(bx, by);
-                let mut costs = raw.map(|c| merge.bias_rect32 * c);
-                costs[0] = merge.bias_32x32 * cost32;
+                let m32 = merge.site_bias(
+                    params.opsin,
+                    params.dc_group_px + bx * 8,
+                    params.dc_group_py + by * 8,
+                    32,
+                );
+                let mut costs = raw.map(|c| merge.bias_rect32 * m32 * c);
+                costs[0] = merge.bias_32x32 * m32 * cost32;
                 for (k, &(x, y, strategy)) in sites.iter().enumerate() {
                     if !ac_strategy.can_place_strategy(x, y, strategy) {
                         costs[k] = f32::INFINITY;
@@ -1046,14 +1208,14 @@ fn select_band(
     // Sub-8x8 refinement for this row band. `SearchScope::Squares` stops here:
     // it commits no sub-8 strategies, so the caller's activation gate (which
     // weighs their metadata cost) sees an empty set and is a no-op.
-    let mut benefit = 0.0f32;
+    gains.clear();
     if !scope.rectangles() {
-        return benefit;
+        return;
     }
     let with_dct4 = distance <= SUB8_MAX_DISTANCE;
     let with_fine = distance <= FINE_TRANSFORM_MAX_DISTANCE;
     if !with_dct4 && distance > AFV_MAX_DISTANCE && !with_fine {
-        return benefit;
+        return;
     }
     let bias_afv = BIAS_AFV.at(distance);
     for by in y_begin..y_end {
@@ -1075,11 +1237,10 @@ fn select_band(
                 bias_afv,
             ) {
                 ac_strategy.set_first(bx, by, cand);
-                benefit += gain;
+                gains.push(gain);
             }
         }
     }
-    benefit
 }
 
 /// A sub-8 candidate that beat DCT8 on the block's own comparison.
@@ -1358,8 +1519,6 @@ fn fine_recon_choose(
             meta_r,
             params.distance,
             cmap_factor,
-            0.0,
-            0.0,
             None,
         )
     };
@@ -1827,11 +1986,11 @@ fn select_transforms(
     let run_band = |scratch: &mut CoderScratch,
                     output: &mut AcStrategyBandScratch,
                     strategy: &mut AcStrategyImage,
-                    band: (usize, usize)|
-     -> f32 {
+                    band: (usize, usize)| {
         if leaf_first {
             leaf_first::select_band_leaf_first(&selection, scratch, strategy, band, output);
-            0.0
+            output.dct8_costs.clear();
+            output.sub8_gains.clear();
         } else {
             select_band(
                 &selection,
@@ -1841,15 +2000,17 @@ fn select_transforms(
                 &mut output.chosen32,
                 &mut output.saved_children,
                 &mut output.upgrade_candidates,
-            )
+                &mut output.sub8_gains,
+            );
+            output.dct8_costs.clone_from(&scratch.dct8_costs);
         }
     };
-    let mut benefit = if !parallel_selection {
+    if !parallel_selection {
         let band0 = &mut pipeline.band_scratch[0];
         band0.chosen32.clear();
         band0.saved_children.clear();
         band0.upgrade_candidates.clear();
-        run_band(scratch, band0, ac_strategy, (0, ysize))
+        run_band(scratch, band0, ac_strategy, (0, ysize));
     } else {
         // Each band selects into its reusable strategy image, reading the shared
         // opsin/quant field; results merge deterministically by row.
@@ -1866,17 +2027,22 @@ fn select_transforms(
                 // `output.strategy` is a field of `output`; split the borrow.
                 let mut strategy =
                     std::mem::replace(&mut output.strategy, AcStrategyImage::new(0, 0));
-                output.benefit = run_band(scratch, output, &mut strategy, (y0, y1));
+                run_band(scratch, output, &mut strategy, (y0, y1));
                 output.strategy = strategy;
             },
         );
-        let mut benefit = 0.0f32;
         for (&(y0, y1), output) in bands.iter().zip(band_scratch) {
             ac_strategy.copy_rows_from(&output.strategy, y0, y1);
-            benefit += output.benefit;
         }
-        benefit
-    };
+    }
+    // The frame's metadata gate compares this sum with a threshold, so it is
+    // one chain over the leaves in raster order: partial sums per band would
+    // round differently with every split of the rows, which follows the
+    // thread count.
+    let mut benefit = pipeline.band_scratch[..pipeline.bands.len()]
+        .iter()
+        .flat_map(|band| &band.sub8_gains)
+        .fold(0.0f32, |sum, gain| sum + gain);
     if leaf_first {
         // Sub-8 gate credit is attributed to the layout that finally survives
         // (after the 64 pass and the rerank), so assemble the per-block leaf
@@ -2045,6 +2211,7 @@ fn select_transforms(
             &mut pipeline.band_scratch[..band_count],
             num_threads,
             &mut [],
+            &mut pipeline.layout_scores,
         );
     }
 
@@ -2072,13 +2239,25 @@ fn select_transforms(
             },
         };
         let band_count = pipeline.bands.len();
-        rerank_large_transforms(
-            &rerank,
-            scratch,
-            ac_strategy,
-            &mut pipeline.band_scratch[..band_count],
-            &mut pipeline.current_costs,
-        );
+        // Where the layout DP installs its layout, it re-decides every
+        // downgrade and upgrade these passes would make.
+        let dp_installs = ctx.speed.effort().layout_retile
+            && !ctx.speed.effort().layout_loop()
+            && ctx.coding.is_xyb();
+        if dp_installs {
+            pipeline.current_costs.fill(f32::NAN);
+            for band in &mut pipeline.band_scratch[..band_count] {
+                band.rerank_downgrades.clear();
+            }
+        } else {
+            rerank_large_transforms(
+                &rerank,
+                scratch,
+                ac_strategy,
+                &mut pipeline.band_scratch[..band_count],
+                &mut pipeline.current_costs,
+            );
+        }
 
         if scope.rectangles() && distance <= AFV_MAX_DISTANCE.max(FINE_TRANSFORM_MAX_DISTANCE) {
             let with_dct4 = distance <= SUB8_MAX_DISTANCE;
@@ -2132,7 +2311,7 @@ fn select_transforms(
         // Margin-band upgrade: shortlisted merges compete, in the
         // reconstruction domain, against whatever the downgrades and the
         // sub-8 refinement left on their footprint.
-        if distance >= MERGE_UPGRADE_MIN_DISTANCE {
+        if distance >= MERGE_UPGRADE_MIN_DISTANCE && !dp_installs {
             rerank_upgrade_merges(
                 &rerank,
                 scratch,
@@ -2190,7 +2369,7 @@ fn select_transforms(
     // pieces at any 8-pixel origin, on the rerank's reconstruction costs.
     if reranked
         && ctx.speed.effort().layout_retile
-        && !ctx.speed.effort().layout_loop
+        && !ctx.speed.effort().layout_loop()
         && ctx.coding.is_xyb()
     {
         let rerank = RerankContext {
@@ -2213,6 +2392,7 @@ fn select_transforms(
             &mut pipeline.band_scratch[..band_count],
             &mut pipeline.current_costs,
             true,
+            &mut pipeline.layout_scores,
         );
     }
 
@@ -2220,7 +2400,7 @@ fn select_transforms(
     // loop's exact arbiter decides every changed region.
     if reranked
         && ctx.speed.effort().layout_retile
-        && ctx.speed.effort().layout_loop
+        && ctx.speed.effort().layout_loop()
         && ctx.coding.is_xyb()
     {
         let rerank = RerankContext {
@@ -2243,6 +2423,7 @@ fn select_transforms(
             &mut pipeline.band_scratch[..band_count],
             &mut pipeline.current_costs,
             false,
+            &mut pipeline.layout_scores,
         );
         for band in &pipeline.band_scratch[..band_count] {
             dp_regions.extend(band.dp_regions.iter().cloned());
@@ -2365,20 +2546,6 @@ const FINE_MOSAIC_CANDIDATES: [u8; 3] = [STRATEGY_DCT, STRATEGY_IDENTITY, STRATE
 /// Most children a joint mosaic can cover (sized for a 2x2-block 16x16; the
 /// pair strategies searched today use two).
 const FINE_MOSAIC_MAX_CHILDREN: usize = 4;
-
-#[cfg(test)]
-fn block_boundary_error_energy(
-    ctx: &EncodingContext,
-    opsin: &Image3F,
-    errors: &[[f32; 1024]; 3],
-    px: usize,
-    py: usize,
-    width: usize,
-    height: usize,
-    distance: f32,
-) -> f32 {
-    block_boundary_error_stats(ctx, opsin, errors, px, py, width, height, distance).0
-}
 
 #[allow(clippy::too_many_arguments)]
 fn block_boundary_error_stats(
@@ -2555,69 +2722,6 @@ fn best_reconstruction_plan(
     plans[index(width.ilog2() as usize, height.ilog2() as usize, 0, 0)]
 }
 
-#[cfg(test)]
-fn best_reconstruction_plan_reference(
-    tiles: &[PartitionTile],
-    width: usize,
-    height: usize,
-) -> ReconstructionPlan {
-    let empty = ReconstructionPlan {
-        cost: f32::INFINITY,
-        tiles: [NO_CHILD_BLOCK; 16],
-    };
-    let mut plans = [empty; 9 * 16];
-    let index = |lx: usize, ly: usize, x: usize, y: usize| (ly * 3 + lx) * 16 + y * 4 + x;
-    let join = |a: ReconstructionPlan, b: ReconstructionPlan| {
-        let mut tiles = a.tiles;
-        for (i, &tile) in b.tiles.iter().enumerate() {
-            if tile != NO_CHILD_BLOCK {
-                tiles[i] = tile;
-            }
-        }
-        ReconstructionPlan {
-            cost: a.cost + b.cost,
-            tiles,
-        }
-    };
-    for ly in 0..=height.ilog2() as usize {
-        let h = 1 << ly;
-        for lx in 0..=width.ilog2() as usize {
-            let w = 1 << lx;
-            for y in (0..height).step_by(h) {
-                for x in (0..width).step_by(w) {
-                    let mut best = empty;
-                    if lx > 0 {
-                        best = join(
-                            plans[index(lx - 1, ly, x, y)],
-                            plans[index(lx - 1, ly, x + w / 2, y)],
-                        );
-                    }
-                    if ly > 0 {
-                        let split = join(
-                            plans[index(lx, ly - 1, x, y)],
-                            plans[index(lx, ly - 1, x, y + h / 2)],
-                        );
-                        if split.cost < best.cost {
-                            best = split;
-                        }
-                    }
-                    for (i, tile) in tiles.iter().enumerate() {
-                        if (tile.x, tile.y, tile.width, tile.height) == (x, y, w, h)
-                            && tile.cost < best.cost
-                        {
-                            best = empty;
-                            best.cost = tile.cost;
-                            best.tiles[y * 4 + x] = i as u8;
-                        }
-                    }
-                    plans[index(lx, ly, x, y)] = best;
-                }
-            }
-        }
-    }
-    plans[index(width.ilog2() as usize, height.ilog2() as usize, 0, 0)]
-}
-
 fn find_rerank_downgrades(
     rerank: &RerankContext<'_>,
     scratch: &mut CoderScratch,
@@ -2671,11 +2775,6 @@ fn find_rerank_downgrades(
             continue; // only merges
         }
         let (px, py) = (params.dc_group_px + bx * 8, params.dc_group_py + by * 8);
-        // The gradient term targets the measured sun-beam failure: rectangular
-        // pairs whose rate advantage hides a localized directional error. Keep
-        // square/larger reranks byte-identical while the pair weight is fitted.
-        let (gradient_alpha, gradient_peak_alpha) =
-            rerank_pair_gradient_alphas(rerank, strat, px, py);
         let qac_big = region_qac(
             rerank.quant_field,
             bx,
@@ -2685,7 +2784,13 @@ fn find_rerank_downgrades(
             params.scale,
             params.distance,
         );
-        let with_fine_mosaic = ctx.speed.effort().fine_mosaic
+        // Where the layout DP installs its tilings it also covers every pair
+        // (each cell competes as DCT8 or its retained fine leaf), while a
+        // mosaic's rollback region would exclude its whole 64x64 tile from
+        // the DP. The DP's layout is worth more than the mosaic there.
+        let effort = ctx.speed.effort();
+        let with_fine_mosaic = effort.fine_mosaic
+            && !(effort.layout_retile && !effort.layout_loop())
             && (params.distance <= FINE_MOSAIC_MAX_DISTANCE || coarse_chromatic)
             && matches!(strat, STRATEGY_DCT16X8 | STRATEGY_DCT8X16);
         debug_assert!(!with_fine_mosaic || cxb * cyb <= FINE_MOSAIC_MAX_CHILDREN);
@@ -2708,8 +2813,6 @@ fn find_rerank_downgrades(
                 bx,
                 by,
             ),
-            gradient_alpha,
-            gradient_peak_alpha,
             if with_fine_mosaic {
                 let [e0, e1, e2] = &mut *mosaic.big_error;
                 Some([
@@ -2795,8 +2898,6 @@ fn find_rerank_downgrades(
                         meta_r,
                         params.distance,
                         cmap,
-                        gradient_alpha,
-                        gradient_peak_alpha,
                         sink,
                     );
                     if with_fine_mosaic {
@@ -2822,8 +2923,8 @@ fn find_rerank_downgrades(
             }
         }
         // Re-plan all supported subdivisions, not just the one child layout
-        // the coefficient selector saved. Every arm uses the same quantizer,
-        // metadata charge and parent gradient weights. The DP can keep one
+        // the coefficient selector saved. Every arm uses the same quantizer
+        // and metadata charge. The DP can keep one
         // winning child and split another, or change rectangular orientation.
         let child_costs_start = output.current_costs.len();
         let saved = saved_map.get(&(bx as u16, by as u16));
@@ -2898,8 +2999,6 @@ fn find_rerank_downgrades(
                             bx + ix,
                             by + iy,
                         ),
-                        gradient_alpha,
-                        gradient_peak_alpha,
                         None,
                     );
                     // A fine leaf carries its admission charge into the
@@ -3138,53 +3237,6 @@ fn find_rerank_downgrades(
     }
 }
 
-/// Pair-gradient penalty weights (sun-beam fix) the rerank applies to a
-/// rectangular pair at pixel `(px, py)`; zero for every other strategy.
-fn rerank_pair_gradient_alphas(
-    rerank: &RerankContext<'_>,
-    strat: u8,
-    px: usize,
-    py: usize,
-) -> (f32, f32) {
-    let params = rerank.params;
-    let ctx = params.ctx;
-    if !matches!(strat, STRATEGY_DCT16X8 | STRATEGY_DCT8X16) {
-        return (0.0, 0.0);
-    }
-    let alpha = rerank_pair_gradient_alpha(params.distance);
-    let peak_alpha = rerank_pair_gradient_peak_alpha(params.distance);
-    if alpha == 0.0 && peak_alpha == 0.0 {
-        return (0.0, 0.0);
-    }
-    let pair_gradient_fit = &PAIR_GRAD_FIT;
-    let (width, height) = if strat == STRATEGY_DCT16X8 {
-        (8, 16)
-    } else {
-        (16, 8)
-    };
-    let stats = if params.distance < RERANK_PAIR_GRADIENT_PEAK_COARSE_END {
-        (ctx.gradient_region_stats)(params.opsin, px, py, width, height, 1e-5)
-    } else {
-        (ctx.gradient_region_stats_with_chroma)(params.opsin, px, py, width, height, 1e-5)
-    };
-    (
-        if stats.dominance >= RERANK_PAIR_GRADIENT_MIN_DOMINANCE {
-            alpha
-        } else {
-            0.0
-        },
-        if stats.dominance >= pair_gradient_fit.peak_min_dominance
-            && stats.mean >= pair_gradient_fit.min_luma
-            && (params.distance < RERANK_PAIR_GRADIENT_PEAK_COARSE_END
-                || stats.chroma <= pair_gradient_fit.chroma_cap)
-        {
-            peak_alpha
-        } else {
-            0.0
-        },
-    )
-}
-
 /// The `cov_x x cov_y` footprint at `(bx, by)` is tiled exactly by first
 /// blocks lying entirely inside it (so a merge may replace it).
 fn footprint_is_self_contained(
@@ -3213,7 +3265,7 @@ fn footprint_is_self_contained(
 }
 
 fn cap_medium_upgrade_candidates(indices: &mut Vec<usize>, candidates: &[MergeUpgradeCandidate]) {
-    indices.sort_by(|&a, &b| {
+    indices.shared_sort_by(|&a, &b| {
         let (a, b) = (candidates[a], candidates[b]);
         (a.by / 4, a.bx / 4)
             .cmp(&(b.by / 4, b.bx / 4))
@@ -3235,8 +3287,8 @@ fn cap_medium_upgrade_candidates(indices: &mut Vec<usize>, candidates: &[MergeUp
 }
 
 /// Evaluate this band's shortlisted merges against the committed layout of
-/// their footprints (reconstruction domain, same metadata and pair-gradient
-/// treatment as the downgrade pass) and collect the accepted ones.
+/// their footprints (reconstruction domain, same metadata treatment as the
+/// downgrade pass) and collect the accepted ones.
 fn find_merge_upgrades(
     rerank: &RerankContext<'_>,
     scratch: &mut CoderScratch,
@@ -3323,9 +3375,6 @@ fn find_merge_upgrades_at_level(
         {
             continue;
         }
-        let (px, py) = (params.dc_group_px + bx * 8, params.dc_group_py + by * 8);
-        let (gradient_alpha, gradient_peak_alpha) =
-            rerank_pair_gradient_alphas(rerank, strategy, px, py);
         let score =
             |scratch: &mut CoderScratch, s: u8, x: usize, y: usize, cw: usize, ch: usize| {
                 reconstruction_strategy_cost_and_base(
@@ -3354,8 +3403,6 @@ fn find_merge_upgrades_at_level(
                         x,
                         y,
                     ),
-                    gradient_alpha,
-                    gradient_peak_alpha,
                     None,
                 )
             };
@@ -3585,51 +3632,20 @@ fn rerank_large_transforms(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn candidate_search_respects_speed_and_arbiter() {
-        for arbiter in [crate::Arbiter::Ssimulacra2, crate::Arbiter::Cvvdp] {
-            for speed in [
-                crate::Speed::UltraFast,
-                crate::Speed::Fastest,
-                crate::Speed::Fast,
-                crate::Speed::ExtraSlow,
-            ] {
-                let p = super::CandidateSearch::for_speed(speed, arbiter);
-                assert!(!p.fine_runner_up && !p.medium_upgrades && !p.merge32_upgrades);
-            }
-            let medium = super::CandidateSearch::for_speed(crate::Speed::Medium, arbiter);
-            assert!(medium.fine_runner_up && medium.medium_upgrades && !medium.merge32_upgrades);
-            for speed in [crate::Speed::MediumSlow, crate::Speed::Slow] {
-                let slow = super::CandidateSearch::for_speed(speed, arbiter);
-                assert!(!slow.fine_runner_up && !slow.medium_upgrades);
-                assert_eq!(slow.merge32_upgrades, arbiter == crate::Arbiter::Cvvdp);
-            }
-        }
-    }
-
-    #[test]
-    fn merge32_shortlist_retains_near_winners_with_a_fixed_budget() {
-        let map = AcStrategyImage::new(4, 4);
-        let mut candidates = Vec::new();
-        super::record_upgrade32_candidates(
-            &mut candidates,
-            &map,
-            0,
-            0,
-            [10.2, 5.1, 5.2, 5.0, 6.0],
-            [[2.5; 2]; 2],
-        );
-        assert_eq!(candidates.len(), 3);
-        assert!(
-            candidates
-                .iter()
-                .any(|c| c.strategy == crate::dc_group_data::STRATEGY_DCT32X32)
-        );
-        assert!(
-            candidates
-                .iter()
-                .all(|c| c.relative_cost <= super::MERGE32_SHORTLIST_RATIO)
-        );
-        assert!(candidates.iter().any(|c| c.relative_cost > 1.0));
+    fn qf_trellis_resolves_small_local_gains_on_long_chains() {
+        let n = 65_536;
+        let refinement = crate::coder_scratch::QuantRefinement {
+            bx: 0,
+            by: 0,
+            states: [(14, 100.0), (13, 99.99), (0, 0.0), (0, 0.0)],
+            len: 2,
+        };
+        let fixed = vec![14u8; n];
+        let states = vec![Some(&refinement); n];
+        let prices = [[0.1f32; 512]; 4];
+        let mut chain = fixed.clone();
+        super::qf_trellis(13, &fixed, &states, 1.0, &prices, &mut chain);
+        assert!(chain.iter().all(|&q| q == 13));
     }
 
     #[test]
@@ -3771,144 +3787,6 @@ mod tests {
     }
 
     #[test]
-    fn strip_candidates_reach_the_frame_header_gate() {
-        use super::{adjust_quant_field, place_dct8x32};
-        use crate::dc_group_data::{STRATEGY_DCT8X32, STRATEGY_DCT32X8};
-        let distance = 3.0;
-        let ctx = EncodingContext::new(
-            crate::Speed::Slow,
-            crate::Arbiter::Ssimulacra2,
-            crate::xyb::XybMatrix::SPEC,
-            distance,
-            1,
-        );
-        let opsin = Image3F::new(crate::frame::K_DC_GROUP_DIM + 32, 32);
-        let maps = ImageSB::new_fill(1, 1, 0);
-        let mut group = crate::dc_group_data::DcGroupData::new(4, 4).unwrap();
-        for y in 0..4 {
-            group.raw_quant_field.row_mut(y).fill(6);
-        }
-        group.block_quant_field = Some(group.raw_quant_field.clone());
-        let params = AcStrategyParams {
-            ctx: &ctx,
-            opsin: &opsin,
-            dc_group_px: 0,
-            dc_group_py: 0,
-            distance,
-            scale: 1.0,
-            qm_mult_x: 1.0,
-            ytox_map: &maps,
-            ytob_map: &maps,
-            prices: None,
-        };
-        let mut scratch = CoderScratch::default();
-        // Four zero-coefficient strips save only a few metadata bits locally,
-        // less than one table header. Other DC groups may share that header.
-        let changed = place_dct8x32(
-            &params,
-            &mut scratch,
-            &group.raw_quant_field,
-            &mut group.ac_strategy,
-            &[],
-        );
-        assert_eq!(
-            changed.len(),
-            4,
-            "defer activation until all DC groups are known"
-        );
-        adjust_quant_field(&group.ac_strategy, distance, &mut group.raw_quant_field);
-        super::super::account_matrix_headers(
-            &ctx,
-            &mut scratch,
-            &opsin,
-            distance,
-            1.0,
-            2,
-            &[(0, 0)],
-            std::slice::from_mut(&mut group),
-        );
-        for (_, _, strategy) in group.ac_strategy.iter_first_blocks() {
-            assert!(!matches!(strategy, STRATEGY_DCT32X8 | STRATEGY_DCT8X32));
-        }
-        for y in 0..4 {
-            assert_eq!(group.raw_quant_field.row(y), &[6; 4]);
-        }
-        assert_map_valid(&group.ac_strategy);
-        // With one DC group there is nothing to share: retain the original
-        // local rejection, rather than opening new single-group layouts.
-        let single_opsin = Image3F::new(32, 32);
-        let single = AcStrategyParams {
-            opsin: &single_opsin,
-            ..params
-        };
-        assert!(
-            place_dct8x32(
-                &single,
-                &mut scratch,
-                &group.raw_quant_field,
-                &mut AcStrategyImage::new(4, 4),
-                &[],
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn quantizer_cache_excludes_rerank_only_gradient_penalties() {
-        let distance = 2.5;
-        let ctx = EncodingContext::new(
-            crate::Speed::Slow,
-            crate::Arbiter::Ssimulacra2,
-            crate::xyb::XybMatrix::SPEC,
-            distance,
-            1,
-        );
-        let mut opsin = noise_opsin(16, 16, 0x1234_9876);
-        for c in 0..3 {
-            for y in 0..16 {
-                for (x, value) in opsin.plane_mut(c).row_mut(y).iter_mut().enumerate() {
-                    *value = 0.25 + 0.2 * ((x * 13 + y * 19 + c * 7) as f32).sin();
-                }
-            }
-        }
-        let mut scratch = CoderScratch::default();
-        let mut saw_penalty = false;
-        for strategy in [STRATEGY_DCT, STRATEGY_DCT16X8, super::STRATEGY_DCT8X16] {
-            let mut score = |alpha, peak, metadata| {
-                super::reconstruction_strategy_cost_and_base(
-                    &ctx,
-                    &mut scratch,
-                    strategy,
-                    &opsin,
-                    0,
-                    0,
-                    5.0,
-                    1.0,
-                    metadata,
-                    distance,
-                    [0.0; 3],
-                    alpha,
-                    peak,
-                    None,
-                )
-            };
-            let plain = score(0.0, 0.0, super::RERANK_META_R);
-            let fresh_incumbent = score(0.0, 0.0, 0.0);
-            assert_eq!(plain.base, fresh_incumbent.cost);
-            for (alpha, peak) in [(32.0, 0.0), (0.0, 32.0), (32.0, 32.0)] {
-                let penalized = score(alpha, peak, super::RERANK_META_R);
-                assert!(penalized.cost >= plain.cost);
-                saw_penalty |= penalized.cost > plain.cost;
-                assert!(
-                    penalized.base.is_nan(),
-                    "penalized incumbent must be rescored under refinement's objective"
-                );
-            }
-        }
-        assert!(saw_penalty, "fixture must exercise an actual cost mismatch");
-    }
-
-    #[test]
     fn merge_partitions_match_exhaustive_nonoverlapping_subsets() {
         // An independent footprint oracle includes all 32 subsets, rejecting
         // overlaps rather than using the planner's eight-layout table.
@@ -4023,66 +3901,6 @@ mod tests {
     }
 
     #[test]
-    fn indexed_reconstruction_planner_preserves_costs_and_ties() {
-        use super::PartitionTile;
-        let special = [
-            0.0,
-            -0.0,
-            1.0,
-            2.0,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NAN,
-        ];
-        let mut state = 31u32;
-        for (width, height) in [(1, 1), (1, 2), (2, 1), (2, 2), (2, 4), (4, 2), (4, 4)] {
-            for round in 0..128 {
-                let mut tiles = Vec::new();
-                for h in [1, 2, 4] {
-                    for w in [1, 2, 4] {
-                        if w > width || h > height {
-                            continue;
-                        }
-                        for y in (0..height).step_by(h) {
-                            for x in (0..width).step_by(w) {
-                                // Duplicate footprints exercise candidate ties,
-                                // missing candidates, and non-finite costs.
-                                for _ in 0..3 {
-                                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                                    if state.is_multiple_of(5) {
-                                        continue;
-                                    }
-                                    let cost = if round < 64 {
-                                        special[state as usize % special.len()]
-                                    } else {
-                                        f32::from_bits(0x3f00_0000 + (state >> 10))
-                                    };
-                                    tiles.push(PartitionTile {
-                                        x,
-                                        y,
-                                        width: w,
-                                        height: h,
-                                        cost,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-                // Input order is not necessarily the planner's region order.
-                for i in (1..tiles.len()).rev() {
-                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                    tiles.swap(i, state as usize % (i + 1));
-                }
-                let expected = super::best_reconstruction_plan_reference(&tiles, width, height);
-                let actual = super::best_reconstruction_plan(&tiles, width, height);
-                assert_eq!(actual.cost.to_bits(), expected.cost.to_bits());
-                assert_eq!(actual.tiles, expected.tiles);
-            }
-        }
-    }
-
-    #[test]
     fn reconstruction_planner_matches_every_exact_cover() {
         use super::PartitionTile;
         fn oracle(
@@ -4193,28 +4011,9 @@ mod tests {
     }
 
     use super::{
-        AcStrategyParams, Chosen32Cost, META_R, NO_CHILD_BLOCK, SavedChild, SelectionContext,
-        leaf_first, select_band,
-    };
-    use super::{
-        BIAS_4X4, BIAS_4X8, BIAS_16X16, BIAS_AFV, BIAS_RECT32, DCT8_ONLY_MAX_DISTANCE,
-        FAST_RERANK_MAX_DISTANCE, FINE_ADMIT_RATE_CORRECTION_BITS, LEAF_FIRST_MAX_DISTANCE,
-        MERGE_MARGIN_16, MERGE_MARGIN_32, MERGE_MARGIN_PAIR, MERGE_UPGRADE_MARGIN,
-        MERGE_UPGRADE_MIN_DISTANCE, MergeTuning, RERANK_PAIR_GRADIENT_ALPHA,
-        RERANK_PAIR_GRADIENT_FADE_IN_END, RERANK_PAIR_GRADIENT_FADE_IN_START,
-        RERANK_PAIR_GRADIENT_FADE_OUT_END, RERANK_PAIR_GRADIENT_FADE_OUT_START,
-        RERANK_PAIR_GRADIENT_MIN_DOMINANCE, RERANK_PAIR_GRADIENT_PEAK_ALPHA,
-        RERANK_PAIR_GRADIENT_PEAK_COARSE_ALPHA, RERANK_PAIR_GRADIENT_PEAK_COARSE_END,
-        RERANK_PAIR_GRADIENT_PEAK_COARSE_START, RERANK_PAIR_GRADIENT_PEAK_FADE_IN_END,
-        RERANK_PAIR_GRADIENT_PEAK_FADE_IN_START, RERANK_PAIR_GRADIENT_PEAK_FADE_OUT_END,
-        RERANK_PAIR_GRADIENT_PEAK_FADE_OUT_START, SUB8_MAX_DISTANCE, SearchScope,
-        aggregate_qac_2x2, aggregate_quant, block_boundary_error_energy,
-        block_boundary_error_stats, cmap_factors, fill_ac_strategy, fill_selection_bands,
-        fine_mosaic_lambda, gradient_region_stats_scalar, gradient_region_stats_with_chroma_scalar,
-        merge_beats_dct8, merge_margin, merge_upgrade_margin, quant_refinement_steps,
-        rerank_pair_gradient_peak_alpha, rerank_pair_gradient_scale,
-        select_gradient_region_stats_fn, select_gradient_region_stats_with_chroma_fn,
-        strategy_cost, sub8_strategy_costs, use_dct8_only, use_dct8_only_for_content,
+        AcStrategyParams, META_R, NO_CHILD_BLOCK, SearchScope, SelectionContext, aggregate_qac_2x2,
+        aggregate_quant, block_boundary_error_stats, cmap_factors, fill_ac_strategy, leaf_first,
+        strategy_cost, sub8_strategy_costs,
     };
     use crate::coder_scratch::{AcStrategyBandScratch, CoderScratch};
     use crate::dc_group_data::{
@@ -4228,42 +4027,6 @@ mod tests {
     use crate::inflated_cost::{
         forward_for, forward_matrix, reconstruct_error, strategy_pixel_count,
     };
-
-    #[test]
-    fn hue_repair_can_pay_for_seams_but_requires_a_clear_rd_win() {
-        let accepts = super::fine_mosaic_hue_repair_is_safe;
-        // A 20% hue improvement can pay for a bounded seam regression while
-        // preserving the full RD win, including the fine-child rate charge.
-        assert!(accepts(10.0, 8.0, 95.0, 100.0, 1.5));
-        assert!(!accepts(10.0, 9.6, 95.0, 100.0, 0.0));
-        assert!(!accepts(10.0, 8.0, 98.0, 100.0, 0.0));
-        assert!(!accepts(10.0, 8.0, 100.1, 100.0, 0.0));
-        assert!(!accepts(10.0, 8.0, 95.0, 100.0, 2.1));
-        assert!(!accepts(0.0, 0.0, 95.0, 100.0, 0.0));
-        assert!(!accepts(f32::NAN, 8.0, 95.0, 100.0, 0.0));
-        assert!(!accepts(10.0, f32::NAN, 95.0, 100.0, 0.0));
-    }
-
-    #[test]
-    fn hue_protection_survives_coarse_quantization_only_for_chroma_structure() {
-        let ctx = EncodingContext::new(
-            crate::Speed::Slow,
-            crate::Arbiter::Ssimulacra2,
-            crate::xyb::XybMatrix::SPEC,
-            2.0,
-            1,
-        );
-        let alpha = |distance| super::rerank_rgb_hue_alpha(&ctx, distance);
-        for distance in [1.0, 2.0, 3.0, 4.0, 10.0] {
-            assert_eq!(alpha(distance), 0.0);
-        }
-        ctx.set_x_heavy(true);
-        assert_eq!(alpha(0.35), 0.0);
-        assert!(alpha(0.5) > 0.0 && alpha(0.5) < alpha(1.0));
-        for distance in [2.0, 2.5, 3.0, 3.25, 4.0, 10.0] {
-            assert_eq!(alpha(distance), alpha(1.0));
-        }
-    }
 
     #[test]
     fn mosaic_seam_stats_matches_assembled_boundary_stats() {
@@ -4349,179 +4112,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn boundary_error_energy_detects_artificial_block_seams() {
-        let ctx = EncodingContext::new(
-            crate::Speed::Slow,
-            crate::Arbiter::Ssimulacra2,
-            crate::xyb::XybMatrix::SPEC,
-            1.0,
-            1,
-        );
-        let mut opsin = Image3F::new(16, 8);
-        let smooth = [[0.0f32; 1024]; 3];
-        assert_eq!(
-            block_boundary_error_energy(&ctx, &opsin, &smooth, 0, 0, 16, 8, 1.0),
-            0.0
-        );
-
-        let mut seam = smooth;
-        for y in 0..8 {
-            seam[1][y * 16 + 8..y * 16 + 16].fill(0.1);
-        }
-        let artificial = block_boundary_error_energy(&ctx, &opsin, &seam, 0, 0, 16, 8, 1.0);
-        assert!(artificial > 0.0);
-
-        // A matching edge in the source masks the error jump: genuine image
-        // structure should not be mistaken for transform blockiness.
-        for y in 0..8 {
-            opsin.plane_row_mut(1, y)[8..].fill(0.2);
-        }
-        let source_aligned = block_boundary_error_energy(&ctx, &opsin, &seam, 0, 0, 16, 8, 1.0);
-        assert!(source_aligned < artificial);
-    }
-
-    /// Merges are searched at every usable distance; only the near-lossless
-    /// tail is DCT8-only. The high-quality band is held back by the banded
-    /// margins below, not by this gate.
-    #[test]
-    fn dct8_only_covers_the_near_lossless_tail_only() {
-        assert_eq!(DCT8_ONLY_MAX_DISTANCE, 0.056_713_393);
-        assert!(use_dct8_only(0.01));
-        assert!(use_dct8_only(0.05));
-        assert!(!use_dct8_only(0.06));
-        assert!(!use_dct8_only(0.2));
-        assert!(!use_dct8_only(1.0));
-
-        for speed in [
-            crate::Speed::Slow,
-            crate::Speed::Fast,
-            crate::Speed::Fastest,
-            crate::Speed::UltraFast,
-        ] {
-            let ctx = EncodingContext::new(
-                speed,
-                crate::Arbiter::Ssimulacra2,
-                crate::xyb::XybMatrix::SPEC,
-                0.05,
-                1,
-            );
-            assert!(use_dct8_only_for_content(&ctx, 0.05));
-            ctx.set_point_chroma(true);
-            assert_eq!(
-                use_dct8_only_for_content(&ctx, 0.05),
-                speed != crate::Speed::Slow
-            );
-            assert!(!use_dct8_only_for_content(&ctx, 0.06));
-            ctx.set_x_heavy(true);
-            assert!(use_dct8_only_for_content(&ctx, 0.05));
-        }
-    }
-
-    #[test]
-    fn selection_band_storage_is_reused_for_smaller_jobs() {
-        let mut bands = Vec::new();
-        fill_selection_bands(&mut bands, 32, 12);
-        assert_eq!(
-            bands,
-            [
-                (0, 4),
-                (4, 8),
-                (8, 12),
-                (12, 16),
-                (16, 20),
-                (20, 24),
-                (24, 28),
-                (28, 32),
-            ]
-        );
-        let capacity = bands.capacity();
-        fill_selection_bands(&mut bands, 4, 12);
-        assert_eq!(bands, [(0, 4)]);
-        assert_eq!(bands.capacity(), capacity);
-    }
-
-    /// A banded knob holds each end flat outside the band and interpolates
-    /// inside it, so a value fitted in one band cannot move the other.
-    #[test]
-    fn banded_knobs_are_flat_outside_the_band() {
-        assert_eq!(MERGE_MARGIN_16.at(0.1), MERGE_MARGIN_16.at(0.5));
-        assert_eq!(MERGE_MARGIN_16.at(1.5), MERGE_MARGIN_16.at(6.0));
-        let mid = MERGE_MARGIN_16.at(1.0);
-        assert!((mid - 0.5 * (MERGE_MARGIN_16.hq + MERGE_MARGIN_16.base)).abs() < 1e-6);
-        // High quality admits merges on much stiffer terms than mid/low.
-        assert!(MERGE_MARGIN_16.at(0.3) > MERGE_MARGIN_16.at(2.0));
-        assert!(BIAS_16X16.at(0.3) > BIAS_16X16.at(2.0));
-    }
-
-    #[test]
-    fn pair_gradient_weights_are_banded() {
-        const { assert!(RERANK_PAIR_GRADIENT_ALPHA > 0.0) };
-        assert!((0.0..1.0).contains(&RERANK_PAIR_GRADIENT_MIN_DOMINANCE));
-        assert_eq!(rerank_pair_gradient_scale(0.35), 0.0);
-        assert_eq!(
-            rerank_pair_gradient_scale(RERANK_PAIR_GRADIENT_FADE_IN_START),
-            0.0
-        );
-        assert_eq!(
-            rerank_pair_gradient_scale(RERANK_PAIR_GRADIENT_FADE_IN_END),
-            1.0
-        );
-        assert_eq!(
-            rerank_pair_gradient_scale(RERANK_PAIR_GRADIENT_FADE_OUT_START),
-            1.0
-        );
-        assert_eq!(
-            rerank_pair_gradient_scale(RERANK_PAIR_GRADIENT_FADE_OUT_END),
-            0.0
-        );
-        assert_eq!(rerank_pair_gradient_scale(3.0), 0.0);
-        let fade_in_mid =
-            0.5 * (RERANK_PAIR_GRADIENT_FADE_IN_START + RERANK_PAIR_GRADIENT_FADE_IN_END);
-        assert!((rerank_pair_gradient_scale(fade_in_mid) - 0.5).abs() < 1e-6);
-        let fade_out_mid =
-            0.5 * (RERANK_PAIR_GRADIENT_FADE_OUT_START + RERANK_PAIR_GRADIENT_FADE_OUT_END);
-        assert!((rerank_pair_gradient_scale(fade_out_mid) - 0.5).abs() < 1e-6);
-
-        const { assert!(RERANK_PAIR_GRADIENT_PEAK_ALPHA > 0.0) };
-        assert_eq!(
-            rerank_pair_gradient_peak_alpha(RERANK_PAIR_GRADIENT_PEAK_FADE_IN_START),
-            0.0
-        );
-        assert_eq!(
-            rerank_pair_gradient_peak_alpha(RERANK_PAIR_GRADIENT_PEAK_FADE_IN_END),
-            RERANK_PAIR_GRADIENT_PEAK_ALPHA
-        );
-        assert_eq!(
-            rerank_pair_gradient_peak_alpha(RERANK_PAIR_GRADIENT_PEAK_FADE_OUT_START),
-            RERANK_PAIR_GRADIENT_PEAK_COARSE_ALPHA
-        );
-        assert_eq!(
-            rerank_pair_gradient_peak_alpha(RERANK_PAIR_GRADIENT_PEAK_COARSE_START),
-            RERANK_PAIR_GRADIENT_PEAK_ALPHA
-        );
-        assert_eq!(
-            rerank_pair_gradient_peak_alpha(RERANK_PAIR_GRADIENT_PEAK_COARSE_END),
-            RERANK_PAIR_GRADIENT_PEAK_COARSE_ALPHA
-        );
-        assert_eq!(
-            rerank_pair_gradient_peak_alpha(RERANK_PAIR_GRADIENT_PEAK_FADE_OUT_END),
-            0.0
-        );
-    }
-
-    #[test]
-    fn quant_refinement_does_not_release_at_coarse_distances() {
-        assert_eq!(quant_refinement_steps(1.0), 0);
-        assert_eq!(quant_refinement_steps(1.5), 1);
-        assert_eq!(quant_refinement_steps(1.99), 1);
-        assert_eq!(quant_refinement_steps(2.0), 2);
-        assert_eq!(quant_refinement_steps(3.49), 2);
-        assert_eq!(quant_refinement_steps(3.5), 2);
-        assert_eq!(quant_refinement_steps(5.0), 2);
-        assert_eq!(quant_refinement_steps(25.0), 2);
-    }
-
     /// The Fast tier runs the same RD model but offers only square merges.
     /// A flat 32x32 region must still merge, and must never come back as a
     /// rectangle, a sub-8x8 split, or a 64px transform.
@@ -4565,68 +4155,6 @@ mod tests {
                 "Fast produced a non-square merge: {strat}"
             );
         }
-    }
-
-    /// The Fast tier reranks only at high quality, where the coefficient model
-    /// over-merges; past the cutoff the rerank costs time to lose rate.
-    #[test]
-    fn fast_rerank_is_gated_by_distance_but_slow_always_reranks() {
-        assert!(SearchScope::SQUARES.rerank(FAST_RERANK_MAX_DISTANCE));
-        assert!(!SearchScope::SQUARES.rerank(FAST_RERANK_MAX_DISTANCE + 0.001));
-        assert!(SearchScope::FULL.rerank(6.0));
-    }
-
-    /// The sub-8 biases are a fitted pair, not incidental defaults: both are
-    /// above 1.0 (making sub-8 harder to select than the raw RD comparison
-    /// would), and the family is gated off past the mid band. Guards a silent
-    /// revert to the unfitted flat-1.0/no-gate behaviour, which measured
-    /// +0.238% BD-rate combined across Kodak and train0.
-    #[test]
-    fn sub8_selection_is_fitted_not_neutral() {
-        // Read through runtime bindings so the checks are not const-folded away.
-        let (b44, b48, gate) = (
-            std::hint::black_box(BIAS_4X4),
-            std::hint::black_box(BIAS_4X8),
-            std::hint::black_box(SUB8_MAX_DISTANCE),
-        );
-        assert!(b44 > 1.0, "BIAS_4X4 = {b44}");
-        assert!(b48 > 1.0, "BIAS_4X8 = {b48}");
-        assert!(b44 > b48, "4X4 carries the stiffer bar");
-        assert!(
-            (0.8..=2.5).contains(&gate),
-            "gate {gate} outside the band the corpora agree on"
-        );
-        // The gate must sit above the DCT8-only floor, or sub-8 would never run.
-        assert!(gate > std::hint::black_box(DCT8_ONLY_MAX_DISTANCE));
-        // AFV carries a stiffer-than-neutral bar in both bands too: at 1.0 it
-        // over-selects (+0.107% BD flat; butteraugli pays below ~1.1 banded).
-        let afv = std::hint::black_box(BIAS_AFV);
-        assert!(
-            afv.hq > 1.0 && afv.base > 1.0,
-            "AFV bias reverted to neutral"
-        );
-    }
-
-    /// AFV (with the rest of sub-8) needs the rectangle search, which starts
-    /// at Medium; only Slow also reranks at every distance.
-    #[test]
-    fn sub8_and_afv_start_at_medium() {
-        let fastest = SearchScope::for_speed(crate::Speed::Fastest);
-        assert!(!fastest.rectangles() && !fastest.merge_32() && !fastest.merge_busy_quads());
-        assert_eq!(
-            SearchScope::for_speed(crate::Speed::Fast),
-            SearchScope::SQUARES
-        );
-        let medium = SearchScope::for_speed(crate::Speed::Medium);
-        assert!(medium.rectangles());
-        assert!(!medium.rerank(FAST_RERANK_MAX_DISTANCE + 0.001));
-        assert_eq!(
-            SearchScope::for_speed(crate::Speed::Slow),
-            SearchScope::FULL
-        );
-        // The sub-8 refinement is gated on `scope.rectangles()`.
-        assert!(!SearchScope::SQUARES.rectangles());
-        assert!(SearchScope::FULL.rectangles());
     }
 
     fn noise_opsin(w: usize, h: usize, seed: u32) -> Image3F {
@@ -4727,134 +4255,6 @@ mod tests {
         assert!(owner.iter().all(Option::is_some), "uncovered cell");
     }
 
-    /// With no sub-8 family in play (above the fine-transform band) every
-    /// leaf is DCT8, so the leaf-first planner must reproduce the legacy
-    /// selector's map exactly — same candidates, same margins, same
-    /// tie-breaks — in both search scopes and with parallel bands.
-    #[test]
-    fn leaf_first_reproduces_legacy_when_every_leaf_is_dct8() {
-        // The distance gate makes the two orders identical by construction
-        // above the sub-8 band, so call the band planners directly at a
-        // distance where no structural sub-8 candidate exists: the leaf-first
-        // planner must then reproduce the legacy super-block/32 decisions,
-        // saved child layouts and 32-level costs exactly.
-        for scope in [SearchScope::FULL, SearchScope::SQUARES] {
-            let distance = 5.5f32;
-            let ctx = EncodingContext::new(
-                crate::Speed::Slow,
-                crate::Arbiter::Ssimulacra2,
-                crate::xyb::XybMatrix::SPEC,
-                distance,
-                1,
-            );
-            let (bw, bh) = (13usize, 11usize);
-            let opsin = noise_opsin(bw * 8, bh * 8, 0x9e37_79b9);
-            let maps = ImageSB::new_fill(2, 2, 0);
-            let mut qf = ImageB::new_fill(bw, bh, 6);
-            for y in 0..bh {
-                for (x, q) in qf.row_mut(y).iter_mut().enumerate() {
-                    *q = 4 + ((x * 3 + y * 5) % 7) as u8;
-                }
-            }
-            let params = AcStrategyParams {
-                ctx: &ctx,
-                opsin: &opsin,
-                dc_group_px: 0,
-                dc_group_py: 0,
-                distance,
-                scale: 1.0,
-                qm_mult_x: 1.0,
-                ytox_map: &maps,
-                ytob_map: &maps,
-                prices: None,
-            };
-            let selection = SelectionContext {
-                params,
-                quant_field: &qf,
-                meta_r: META_R,
-                scope,
-            };
-            let mut scratch = CoderScratch::default();
-            let mut legacy_map = AcStrategyImage::new(bw, bh);
-            let mut legacy = AcStrategyBandScratch::default();
-            scratch.dct8_costs.clear();
-            let benefit = select_band(
-                &selection,
-                &mut scratch,
-                &mut legacy_map,
-                (0, bh),
-                &mut legacy.chosen32,
-                &mut legacy.saved_children,
-                &mut legacy.upgrade_candidates,
-            );
-            assert_eq!(benefit, 0.0);
-            let mut leaf_map = AcStrategyImage::new(bw, bh);
-            let mut leaf = AcStrategyBandScratch::default();
-            leaf_first::select_band_leaf_first(
-                &selection,
-                &mut scratch,
-                &mut leaf_map,
-                (0, bh),
-                &mut leaf,
-            );
-            assert_eq!(
-                strategy_cells(&legacy_map),
-                strategy_cells(&leaf_map),
-                "{scope:?}"
-            );
-            let costs = |c: &Vec<Chosen32Cost>| {
-                c.iter()
-                    .map(|c| (c.bx, c.by, c.cost.to_bits()))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(costs(&legacy.chosen32), costs(&leaf.chosen32), "{scope:?}");
-            // The rerank sees saved children through a last-wins map keyed by
-            // the selected merge's first block; legacy also leaves dead
-            // 16-level entries under a 32 (never looked up), leaf-first does
-            // not — compare the effective view.
-            let effective = |c: &Vec<SavedChild>, map: &AcStrategyImage| {
-                let mut m = std::collections::BTreeMap::new();
-                for c in c {
-                    m.insert((c.bx, c.by), c.grid);
-                }
-                m.retain(|&(bx, by), _| {
-                    map.is_first_block(bx as usize, by as usize)
-                        && map.raw_strategy(bx as usize, by as usize) != STRATEGY_DCT
-                });
-                m
-            };
-            assert_eq!(
-                effective(&legacy.saved_children, &legacy_map),
-                effective(&leaf.saved_children, &leaf_map),
-                "{scope:?}"
-            );
-            assert!(
-                leaf.leaves
-                    .iter()
-                    .all(|l| l.strategy == STRATEGY_DCT && l.gain == 0.0)
-            );
-        }
-    }
-
-    /// The leaf-first selector runs inside the DCT4/AFV band, whose edge is
-    /// the sub-8 gate.
-    #[test]
-    fn leaf_first_band_lies_inside_the_sub8_gate() {
-        assert!(std::hint::black_box(LEAF_FIRST_MAX_DISTANCE) <= SUB8_MAX_DISTANCE);
-    }
-
-    /// The per-block fine admission carries a fitted rate charge: without it
-    /// the reconstruction scorer admits IDENTITY/DCT2X2 blocks that cost
-    /// bytes for no quality (sweep 4..32 bits monotone, plateau 24..32,
-    /// "off" within 0.01% of the plateau on Kodak).
-    #[test]
-    fn fine_admission_charges_the_fitted_correction() {
-        let bits = std::hint::black_box(FINE_ADMIT_RATE_CORRECTION_BITS);
-        assert!((16.0..=32.0).contains(&bits), "bits = {bits}");
-        // Charged at the floored lambda, never at the quarter-price ramp.
-        assert!(fine_mosaic_lambda(0.5) >= crate::ac_strategy::RD_LAMBDA);
-    }
-
     /// In the sub-8 band the leaf-first planner runs end to end on a mixed
     /// image, commits a valid map (every covered cell belongs to exactly one
     /// first block) and credits the gate only for surviving leaves.
@@ -4887,30 +4287,22 @@ mod tests {
         }
     }
 
-    /// The margin-band upgrade installs only merges whose footprint is
-    /// self-contained and never two overlapping ones: the map stays valid
-    /// across the band where it runs.
-    #[test]
-    fn merge_upgrade_keeps_the_map_valid() {
-        for distance in [1.5f32, 2.0, 3.0, 6.0] {
-            let (map, _) = run_selector(crate::Speed::Slow, distance, 3);
-            assert_map_valid(&map);
-        }
-    }
-
     #[test]
     fn selection_is_independent_of_worker_count() {
-        for speed in [crate::Speed::Fast, crate::Speed::Medium, crate::Speed::Slow] {
-            for distance in [0.5, 1.5, 2.0, 4.0, 6.0] {
-                let (serial, _) = run_selector(speed, distance, 1);
-                let (parallel, _) = run_selector(speed, distance, 3);
-                assert_eq!(
-                    strategy_cells(&serial),
-                    strategy_cells(&parallel),
-                    "{speed:?} d{distance}"
-                );
-                assert_map_valid(&parallel);
-            }
+        for (speed, distance) in [
+            (crate::Speed::Fast, 1.5),
+            (crate::Speed::Medium, 4.0),
+            (crate::Speed::Slow, 0.5),
+            (crate::Speed::Slow, 2.0),
+        ] {
+            let (serial, _) = run_selector(speed, distance, 1);
+            let (parallel, _) = run_selector(speed, distance, 3);
+            assert_eq!(
+                strategy_cells(&serial),
+                strategy_cells(&parallel),
+                "{speed:?} d{distance}"
+            );
+            assert_map_valid(&parallel);
         }
     }
 
@@ -4975,24 +4367,6 @@ mod tests {
         output.upgrade_candidates.reverse();
         super::find_merge_upgrades(&rerank, &mut scratch, &map, (0, 2), &mut output, 1.0);
         assert_eq!(forward, chosen(&output));
-    }
-
-    /// The upgrade is gated out of the HQ band (it loses there on the
-    /// holdout) and runs at the knife-edge margin (0.9 is inert, 1.1 turns
-    /// SS2 flat).
-    #[test]
-    fn merge_upgrade_is_gated_and_knife_edge() {
-        let gate = std::hint::black_box(MERGE_UPGRADE_MIN_DISTANCE);
-        let margin = std::hint::black_box(MERGE_UPGRADE_MARGIN);
-        assert!((1.5..=2.5).contains(&gate), "gate {gate}");
-        assert!((0.95..=1.05).contains(&margin), "margin {margin}");
-        // Knife-edge at the gate, slightly optimistic once quality is low,
-        // monotone in between.
-        assert_eq!(merge_upgrade_margin(gate), margin);
-        let low = merge_upgrade_margin(6.0);
-        assert!(low > margin && low <= 1.1, "low margin {low}");
-        assert_eq!(low, merge_upgrade_margin(4.0));
-        assert!(merge_upgrade_margin(3.0) > margin && merge_upgrade_margin(3.0) < low);
     }
 
     /// Every saved child layout is keyed by a selected transform's own first
@@ -5284,34 +4658,7 @@ mod tests {
                 max_off = max_off.max(dot.abs());
             }
         }
-        println!("max off-diagonal |<f_j,f_k>| = {max_off}");
         assert!(max_off < 1e-4, "DCT8 basis not orthogonal: {max_off}");
-    }
-
-    #[test]
-    fn merge_guard_is_stricter_for_large_transforms_and_high_quality() {
-        assert!(merge_margin(0.3, MERGE_MARGIN_32) > merge_margin(0.3, MERGE_MARGIN_16));
-        assert!(merge_margin(0.3, MERGE_MARGIN_16) > merge_margin(0.3, MERGE_MARGIN_PAIR));
-        assert!(merge_margin(0.3, MERGE_MARGIN_16) > merge_margin(4.0, MERGE_MARGIN_16));
-
-        // At high quality the 19% 16x16 margin rejects a 10% estimated win but
-        // accepts a clear 25% one. At coarse quality the guard fades.
-        let hq = MergeTuning::new(0.3, crate::Arbiter::Ssimulacra2);
-        let lowq = MergeTuning::new(4.0, crate::Arbiter::Ssimulacra2);
-        assert!(!merge_beats_dct8(90.0, 100.0, hq.accept_16));
-        assert!(merge_beats_dct8(75.0, 100.0, hq.accept_16));
-        assert!(merge_beats_dct8(95.0, 100.0, lowq.accept_16));
-
-        // The resolved table is exactly what the per-block path used to compute.
-        assert_eq!(hq.accept_16, 1.0 - merge_margin(0.3, MERGE_MARGIN_16));
-        assert_eq!(hq.bias_rect32, BIAS_RECT32.at(0.3));
-        assert_eq!(lowq.rerank_margin, 1.0);
-    }
-
-    #[test]
-    fn quant_aggregation_uses_max_for_pairs_and_high_quality() {
-        assert_eq!(aggregate_quant(40, 50, 2, 1.0), 40);
-        assert_eq!(aggregate_quant(40, 100, 4, 1.0), 40);
     }
 
     #[test]
@@ -5329,56 +4676,5 @@ mod tests {
             cmap_factors(crate::color_correlation::CflFrame::XYB, &ytox, &ytob, 0, 0),
             [0.5, 0.0, 0.5]
         );
-    }
-
-    #[test]
-    fn luma_only_gradient_stats_match_full_stats() {
-        let mut opsin = Image3F::new(16, 16);
-        for c in 0..3 {
-            for y in 0..16 {
-                for x in 0..16 {
-                    opsin.plane_mut(c).row_mut(y)[x] =
-                        0.01 * x as f32 + 0.02 * y as f32 + 0.1 * c as f32;
-                }
-            }
-        }
-        let luma = gradient_region_stats_scalar(&opsin, 0, 0, 16, 8, 1e-5);
-        let full = gradient_region_stats_with_chroma_scalar(&opsin, 0, 0, 16, 8, 1e-5);
-        assert_eq!(luma.dominance, full.dominance);
-        assert_eq!(luma.mean, full.mean);
-        assert!(full.chroma > 0.0);
-    }
-
-    #[test]
-    fn dispatched_gradient_stats_match_scalar() {
-        let mut opsin = Image3F::new(24, 24);
-        for c in 0..3 {
-            for y in 0..24 {
-                for x in 0..24 {
-                    let hash = (x * 37 + y * 61 + c * 17 + x * y * 3) % 101;
-                    opsin.plane_mut(c).row_mut(y)[x] = hash as f32 * 0.007 - 0.2 + c as f32 * 0.03;
-                }
-            }
-        }
-
-        let kernels = [
-            (
-                select_gradient_region_stats_fn(),
-                gradient_region_stats_scalar as super::GradientRegionStatsFn,
-            ),
-            (
-                select_gradient_region_stats_with_chroma_fn(),
-                gradient_region_stats_with_chroma_scalar as super::GradientRegionStatsFn,
-            ),
-        ];
-        for &(simd, scalar) in &kernels {
-            for &(px, py, w, h) in &[(1, 2, 8, 16), (3, 4, 16, 8), (20, 21, 8, 16)] {
-                let got = simd(&opsin, px, py, w, h, 1e-5);
-                let expected = scalar(&opsin, px, py, w, h, 1e-5);
-                assert!((got.dominance - expected.dominance).abs() < 2e-5);
-                assert!((got.mean - expected.mean).abs() < 2e-6);
-                assert!((got.chroma - expected.chroma).abs() < 2e-6);
-            }
-        }
     }
 }

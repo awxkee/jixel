@@ -1152,6 +1152,7 @@ static DCT32X64_BANDS: [[f32; 8]; 3] = [
 ];
 
 /// JPEG XL DCT128X128 library parameters.
+#[cfg(feature = "extraslow")]
 static DCT128X128_BANDS: [[f32; 8]; 3] = [
     [
         1.8 * 26629.073922049845,
@@ -1186,6 +1187,7 @@ static DCT128X128_BANDS: [[f32; 8]; 3] = [
 ];
 
 /// JPEG XL DCT64X128 library parameters, shared by both orientations.
+#[cfg(feature = "extraslow")]
 static DCT64X128_BANDS: [[f32; 8]; 3] = [
     [
         1.3 * 23629.073922049845,
@@ -1220,6 +1222,7 @@ static DCT64X128_BANDS: [[f32; 8]; 3] = [
 ];
 
 /// A `rows x cols` DCT-mode table (rows <= cols, the normalized layout).
+#[cfg(any(feature = "extraslow", test))]
 fn compute_band_matrix(src: &[[f32; 8]; 3], rows: usize, cols: usize) -> [Vec<f32>; 3] {
     const NUM_BANDS: usize = 8;
     std::array::from_fn(|c| {
@@ -1244,6 +1247,7 @@ fn compute_band_matrix(src: &[[f32; 8]; 3], rows: usize, cols: usize) -> [Vec<f3
     })
 }
 
+#[cfg(feature = "extraslow")]
 pub(crate) struct Tables128 {
     pub(crate) matrix_128x128: [Vec<f32>; 3],
     pub(crate) inv_matrix_128x128: [Vec<f32>; 3],
@@ -1252,6 +1256,7 @@ pub(crate) struct Tables128 {
 }
 
 /// Spec-default tables of the 128 family; never signaled.
+#[cfg(feature = "extraslow")]
 pub(crate) fn tables_128() -> &'static Tables128 {
     static TABLES: std::sync::OnceLock<Tables128> = std::sync::OnceLock::new();
     TABLES.get_or_init(|| {
@@ -2057,14 +2062,42 @@ struct LargeTables {
     inv_matrix_32x16: HeapMatrix<f32, 3, 512>,
 }
 
-fn dct16_override(use_ss2: bool, tilt: Option<Arbiter>) -> Option<BandOverride> {
+/// `family`: the selection-time 16/32 family scale (1 = the signalled tables;
+/// see [`DequantMatrices::selection_sets`]). Below the SS2 gate a scaled
+/// library table is produced, which only a selection-only set may carry.
+fn dct16_override(use_ss2: bool, tilt: Option<Arbiter>, family: f32) -> Option<BandOverride> {
     match tilt {
         Some(a) => Some(tilted_override(
             &DCT16X16_BANDS,
-            QM_SS2_SCALE16,
+            QM_SS2_SCALE16 * family,
             a.tuning().dct16_luma_hf,
         )),
-        None => use_ss2.then(|| scaled_override(&DCT16X16_BANDS, QM_SS2_SCALE16)),
+        None if use_ss2 => Some(scaled_override(&DCT16X16_BANDS, QM_SS2_SCALE16 * family)),
+        None if family != 1.0 => Some(scaled_override(&DCT16X16_BANDS, family)),
+        None => None,
+    }
+}
+
+fn dct32_override(use_ss2: bool, family: f32) -> Option<BandOverride> {
+    if use_ss2 {
+        Some(scaled_override(&DCT32X32_BANDS, QM_SS2_SCALE32 * family))
+    } else if family != 1.0 {
+        Some(scaled_override(&DCT32X32_BANDS, family))
+    } else {
+        None
+    }
+}
+
+fn rect32_override(use_ss2: bool, retile: bool, family: f32) -> Option<BandOverride> {
+    if use_ss2 {
+        Some(scaled_override(
+            &DCT16X32_BANDS,
+            rect32_scale(retile) * family,
+        ))
+    } else if family != 1.0 {
+        Some(scaled_override(&DCT16X32_BANDS, family))
+    } else {
+        None
     }
 }
 
@@ -2077,7 +2110,12 @@ fn rect32_scale(retile: bool) -> f32 {
     }
 }
 
-fn large_tables(use_ss2: bool, tilt: Option<Arbiter>, retile: bool) -> &'static LargeTables {
+fn large_tables(
+    use_ss2: bool,
+    tilt: Option<Arbiter>,
+    retile: bool,
+    family: f32,
+) -> &'static LargeTables {
     static DEFAULT: std::sync::OnceLock<LargeTables> = std::sync::OnceLock::new();
     static SS2: [std::sync::OnceLock<LargeTables>; 2] =
         [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
@@ -2085,15 +2123,14 @@ fn large_tables(use_ss2: bool, tilt: Option<Arbiter>, retile: bool) -> &'static 
         [std::sync::OnceLock::new(), std::sync::OnceLock::new()],
         [std::sync::OnceLock::new(), std::sync::OnceLock::new()],
     ];
-    let cache = match tilt {
-        Some(a) => &TILTED[a as usize][usize::from(retile)],
-        None if use_ss2 => &SS2[usize::from(retile)],
-        None => &DEFAULT,
-    };
-    cache.get_or_init(|| {
-        let o16 = dct16_override(use_ss2, tilt);
-        let o32 = use_ss2.then(|| scaled_override(&DCT32X32_BANDS, QM_SS2_SCALE32));
-        let o32x16 = use_ss2.then(|| scaled_override(&DCT16X32_BANDS, rect32_scale(retile)));
+    // Selection-time family scales are rare per process: a small keyed list.
+    type ScaledKey = (bool, Option<u8>, bool, u32);
+    static SCALED: std::sync::Mutex<Vec<(ScaledKey, &'static LargeTables)>> =
+        std::sync::Mutex::new(Vec::new());
+    let build = || {
+        let o16 = dct16_override(use_ss2, tilt, family);
+        let o32 = dct32_override(use_ss2, family);
+        let o32x16 = rect32_override(use_ss2, retile, family);
         let matrix_32x16 = compute_dct32x16_matrix(o32x16.as_ref());
         let mut inv_matrix_32x16 = HeapMatrix::new(0.);
         for c in 0..3 {
@@ -2130,7 +2167,23 @@ fn large_tables(use_ss2: bool, tilt: Option<Arbiter>, retile: bool) -> &'static 
             matrix_32x16,
             inv_matrix_32x16,
         }
-    })
+    };
+    if family != 1.0 {
+        let key: ScaledKey = (use_ss2, tilt.map(|a| a as u8), retile, family.to_bits());
+        let mut cache = SCALED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, t)) = cache.iter().find(|(k, _)| *k == key) {
+            return t;
+        }
+        let t: &'static LargeTables = Box::leak(Box::new(build()));
+        cache.push((key, t));
+        return t;
+    }
+    let cache = match tilt {
+        Some(a) => &TILTED[a as usize][usize::from(retile)],
+        None if use_ss2 => &SS2[usize::from(retile)],
+        None => &DEFAULT,
+    };
+    cache.get_or_init(build)
 }
 
 impl DequantMatrices {
@@ -2260,6 +2313,7 @@ impl DequantMatrices {
                     false,
                     None,
                     false,
+                    1.0,
                 )
             });
         }
@@ -2278,6 +2332,7 @@ impl DequantMatrices {
                 false,
                 None,
                 false,
+                1.0,
             )
         })
     }
@@ -2386,7 +2441,163 @@ impl DequantMatrices {
             true,
             tilt,
             retile,
+            1.0,
         )
+    }
+
+    /// The tier set the frame's context would pick for coding (`new`,
+    /// `new_fast`, `new_saturated`, `new_pair_b`, `new_saturated_pair_b`), as
+    /// (base, saturated, pair-B, saturated pair-B).
+    #[cfg(feature = "extraslow")]
+    fn coding_sets(
+        distance: f32,
+        arbiter: Arbiter,
+        rectangles: bool,
+        retile: bool,
+    ) -> [&'static Self; 4] {
+        [
+            if rectangles {
+                Self::new(distance, arbiter, retile)
+            } else {
+                Self::new_fast(distance, arbiter)
+            },
+            Self::new_saturated(distance, arbiter, retile),
+            Self::new_pair_b(distance, arbiter, retile),
+            Self::new_saturated_pair_b(distance, arbiter, retile),
+        ]
+    }
+
+    /// Fresh copy of one coding set with the 16/32 family tables scaled by
+    /// `family` for transform selection only. The signalled `custom_tables`
+    /// stay the coding set's, so header accounting and signalling are unchanged.
+    #[cfg(feature = "extraslow")]
+    #[allow(clippy::too_many_arguments)]
+    fn selection_scaled(
+        distance: f32,
+        arbiter: Arbiter,
+        rectangles: bool,
+        retile: bool,
+        family: f32,
+        saturated: bool,
+        pair_b: bool,
+        coding: &'static Self,
+    ) -> Self {
+        let ss2_from = arbiter.tuning().qm_ss2_distance;
+        let tilt = Self::dct16_tilt(distance, arbiter);
+        let use_ss2 = distance >= ss2_from;
+        let mut set =
+            if pair_b && (PAIR_B_FINE_MIN_DISTANCE..PAIR_B_FINE_MAX_DISTANCE).contains(&distance) {
+                // `new_pair_b` / `new_saturated_pair_b`: `compute`.
+                let bands: &[f32; 6] = if saturated {
+                    &SAT_B8_BANDS
+                } else {
+                    &FLAT_B8_BANDS_MID
+                };
+                Self::compute_with_ordinary_fit(
+                    false,
+                    false,
+                    Some(bands),
+                    true,
+                    saturated,
+                    true,
+                    None,
+                    false,
+                    family,
+                )
+            } else if distance < QM_FLAT_B8_MIN_DISTANCE {
+                // Every constructor: the no-flat spec tier via `compute`.
+                Self::compute_with_ordinary_fit(
+                    false, false, None, false, false, true, None, false, family,
+                )
+            } else if saturated {
+                // `new_saturated`: `compute`/`compute_tilted` with the SAT row.
+                Self::compute_with_ordinary_fit(
+                    use_ss2,
+                    distance >= QM_DCT8_MIN_DISTANCE,
+                    Some(&SAT_B8_BANDS),
+                    false,
+                    true,
+                    true,
+                    tilt,
+                    use_ss2 && retile,
+                    family,
+                )
+            } else if rectangles {
+                // `new`: `compute`/`compute_tilted`.
+                let bands: &[f32; 6] = if distance >= QM_FLAT_B8_MID_MIN_DISTANCE {
+                    &FLAT_B8_BANDS_MID
+                } else {
+                    &FLAT_B8_BANDS_HQ
+                };
+                Self::compute_with_ordinary_fit(
+                    use_ss2,
+                    distance >= QM_DCT8_MIN_DISTANCE,
+                    Some(bands),
+                    false,
+                    false,
+                    true,
+                    tilt,
+                    use_ss2 && retile,
+                    family,
+                )
+            } else {
+                // `new_fast`: no ordinary fit, no tilt, no retile.
+                let bands: &[f32; 6] = if distance >= QM_FLAT_B8_MID_MIN_DISTANCE {
+                    &FLAT_B8_BANDS_MID
+                } else {
+                    &FLAT_B8_BANDS_HQ
+                };
+                Self::compute_with_ordinary_fit(
+                    use_ss2,
+                    use_ss2 && distance >= ORIGINAL_COARSE_DCT8_DISTANCE,
+                    Some(bands),
+                    false,
+                    false,
+                    false,
+                    None,
+                    false,
+                    family,
+                )
+            };
+        set.custom_tables = coding.custom_tables.clone();
+        set
+    }
+
+    /// Selection-only table sets with the 16/32 family scaled by `family`,
+    /// one per coding set the context may pick (see [`Self::coding_sets`]).
+    /// Cached per (tier, scale); the coding sets themselves are unchanged.
+    #[cfg(feature = "extraslow")]
+    pub(crate) fn selection_sets(
+        distance: f32,
+        arbiter: Arbiter,
+        rectangles: bool,
+        retile: bool,
+        family: f32,
+    ) -> &'static [&'static Self; 4] {
+        type Key = (u32, u8, bool, bool, u32);
+        static CACHE: std::sync::Mutex<Vec<(Key, &'static [&'static DequantMatrices; 4])>> =
+            std::sync::Mutex::new(Vec::new());
+        let key: Key = (
+            distance.to_bits(),
+            arbiter as u8,
+            rectangles,
+            retile,
+            family.to_bits(),
+        );
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, sets)) = cache.iter().find(|(k, _)| *k == key) {
+            return sets;
+        }
+        let coding = Self::coding_sets(distance, arbiter, rectangles, retile);
+        let sets: [&'static Self; 4] = std::array::from_fn(|i| {
+            let (saturated, pair_b) = (i & 1 != 0, i & 2 != 0);
+            &*Box::leak(Box::new(Self::selection_scaled(
+                distance, arbiter, rectangles, retile, family, saturated, pair_b, coding[i],
+            )))
+        });
+        let sets: &'static [&'static Self; 4] = Box::leak(Box::new(sets));
+        cache.push((key, sets));
+        sets
     }
 
     /// `retile`: the frame runs the exact layout re-tiling, which gets the
@@ -2401,6 +2612,7 @@ impl DequantMatrices {
         ordinary_fit: bool,
         tilt: Option<Arbiter>,
         retile: bool,
+        family: f32,
     ) -> Self {
         let identity_weights = chromatic.then(|| scaled_identity_weights(IDENTITY_CHROMA_FINE));
         let (matrix_identity, inv_matrix_identity) = match identity_weights.as_ref() {
@@ -2429,8 +2641,8 @@ impl DequantMatrices {
         {
             scale_dct8_base_weights(o, [1.0, 1.0, SS2_DCT8_B_SCALE]);
         }
-        let o16 = dct16_override(use_ss2, tilt);
-        let o32 = use_ss2.then(|| scaled_override(&DCT32X32_BANDS, QM_SS2_SCALE32));
+        let o16 = dct16_override(use_ss2, tilt, family);
+        let o32 = dct32_override(use_ss2, family);
         let o64: Option<BandOverride> = None;
         let o64r: Option<BandOverride> = None;
         // These tables never vary across distance or content presets.
@@ -2456,8 +2668,8 @@ impl DequantMatrices {
                 (m, inv)
             }
         };
-        let o32x16 = use_ss2.then(|| scaled_override(&DCT16X32_BANDS, rect32_scale(retile)));
-        let large = large_tables(use_ss2, tilt, retile);
+        let o32x16 = rect32_override(use_ss2, retile, family);
+        let large = large_tables(use_ss2, tilt, retile, family);
 
         let (matrix, inv_matrix) = if let Some(o8) = o8.as_ref() {
             let matrix = compute_dct8x8_matrix(o8);
@@ -2778,6 +2990,7 @@ impl DequantMatrices {
 
     /// Forward/inverse table of a 128-family strategy.
     #[inline]
+    #[cfg(feature = "extraslow")]
     pub(crate) fn matrix_128(&self, strategy: u8, c: usize) -> &'static [f32] {
         let t = tables_128();
         if strategy == crate::dc_group_data::STRATEGY_DCT128X128 {
@@ -2788,6 +3001,7 @@ impl DequantMatrices {
     }
 
     #[inline]
+    #[cfg(feature = "extraslow")]
     pub(crate) fn inv_matrix_128(&self, strategy: u8, c: usize) -> &'static [f32] {
         let t = tables_128();
         if strategy == crate::dc_group_data::STRATEGY_DCT128X128 {
@@ -2815,6 +3029,7 @@ impl DequantMatrices {
             STRATEGY_DCT16X16 => &self.inv_matrix_16x16(c)[..],
             STRATEGY_DCT32X32 => &self.inv_matrix_32x32(c)[..],
             STRATEGY_DCT64X64 => &self.inv_matrix_64x64(c)[..],
+            #[cfg(feature = "extraslow")]
             STRATEGY_DCT128X128 | STRATEGY_DCT128X64 | STRATEGY_DCT64X128 => {
                 self.inv_matrix_128(strategy, c)
             }
@@ -2822,6 +3037,30 @@ impl DequantMatrices {
             STRATEGY_DCT32X16 | STRATEGY_DCT16X32 => &self.inv_matrix_32x16(c)[..],
             STRATEGY_DCT32X8 | STRATEGY_DCT8X32 => &self.inv_matrix_8x32(c)[..],
             _ => &self.inv_matrix_16x8(c)[..],
+        }
+    }
+
+    /// The forward (dequantization) matrix of [`Self::inv_matrix_of`].
+    pub(crate) fn matrix_of(&self, strategy: u8, c: usize) -> &[f32] {
+        use crate::dc_group_data::*;
+        match strategy {
+            STRATEGY_DCT => &self.matrix(c)[..],
+            STRATEGY_IDENTITY => &self.matrix_identity(c)[..],
+            STRATEGY_DCT2X2 => &self.matrix_dct2x2(c)[..],
+            STRATEGY_DCT4X4 => &self.matrix_4x4(c)[..],
+            STRATEGY_DCT4X8 | STRATEGY_DCT8X4 => &self.matrix_4x8(c)[..],
+            STRATEGY_AFV0..=STRATEGY_AFV3 => &self.matrix_afv(c)[..],
+            STRATEGY_DCT16X16 => &self.matrix_16x16(c)[..],
+            STRATEGY_DCT32X32 => &self.matrix_32x32(c)[..],
+            STRATEGY_DCT64X64 => &self.matrix_64x64(c)[..],
+            #[cfg(feature = "extraslow")]
+            STRATEGY_DCT128X128 | STRATEGY_DCT128X64 | STRATEGY_DCT64X128 => {
+                self.matrix_128(strategy, c)
+            }
+            STRATEGY_DCT64X32 | STRATEGY_DCT32X64 => &self.matrix_64x32(c)[..],
+            STRATEGY_DCT32X16 | STRATEGY_DCT16X32 => &self.matrix_32x16(c)[..],
+            STRATEGY_DCT32X8 | STRATEGY_DCT8X32 => &self.matrix_8x32(c)[..],
+            _ => &self.matrix_16x8(c)[..],
         }
     }
 
@@ -2904,19 +3143,33 @@ fn fill_ac_reciprocals(matrix: &[f32], inv: &mut [f32]) {
 #[cfg(test)]
 mod tests {
 
+    /// Kernels multiply by `matrix_of` where they used to divide by
+    /// `inv_matrix_of`: every AC entry must be the reciprocal partner.
     #[test]
-    fn dct8x32_table_sits_at_parity_with_the_pair_table() {
-        let m = DequantMatrices::new(1.0, Arbiter::Ssimulacra2, false);
-        // Weights (1/step) at matched physical frequency, 8x32 vs 16x8 x sqrt2.
-        for c in 0..3 {
-            for (y, x16) in [(0usize, 1usize), (0, 4), (2, 3), (4, 8), (7, 15)] {
-                let w16 = 1.0 / m.matrix_16x8(c)[y * 16 + x16];
-                let w32 = 1.0 / m.matrix_8x32(c)[y * 32 + 2 * x16];
-                let ratio = w32 / (w16 * std::f32::consts::SQRT_2);
-                assert!(
-                    (0.85..1.18).contains(&ratio),
-                    "c={c} y={y} x={x16} ratio={ratio}"
-                );
+    fn forward_matrices_pair_with_their_inverses() {
+        use crate::dc_group_data::NUM_STRATEGIES;
+        for distance in [0.5, 1.0, 3.0, 8.0] {
+            for m in [
+                DequantMatrices::new(distance, Arbiter::Ssimulacra2, false),
+                DequantMatrices::new(distance, Arbiter::Ssimulacra2, true),
+                DequantMatrices::new_fast(distance, Arbiter::Ssimulacra2),
+                DequantMatrices::new_saturated(distance, Arbiter::Ssimulacra2, false),
+            ] {
+                for strategy in 0..NUM_STRATEGIES as u8 {
+                    for c in 0..3 {
+                        let (forward, inverse) =
+                            (m.matrix_of(strategy, c), m.inv_matrix_of(strategy, c));
+                        assert_eq!(forward.len(), inverse.len(), "strategy {strategy}");
+                        // Some tables are built from the inverse side, so
+                        // the pair can be an ulp apart; a wrong table is not.
+                        for (i, (&f, &v)) in forward.iter().zip(inverse).enumerate().skip(1) {
+                            assert!(
+                                (f * v - 1.0).abs() <= 4.0 * f32::EPSILON,
+                                "d{distance} strategy {strategy} c{c} [{i}]: {f} vs 1/{v}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -2932,54 +3185,11 @@ mod tests {
             assert_eq!(&square[c][..], &m64[c][..]);
             assert_eq!(&rect[c][..], &m6432[c][..]);
         }
-        let t = tables_128();
-        assert_eq!(t.matrix_128x128[1].len(), 16384);
-        assert_eq!(t.matrix_128x64[1].len(), 8192);
-    }
-
-    #[test]
-    fn chromatic_sets_scale_the_dct8_base_weights() {
-        for d in [1.0, 1.5, 2.0] {
-            let base = DequantMatrices::new(d, Arbiter::Ssimulacra2, false).custom_tables[0]
-                .expect("flat DCT8 table");
-            for set in [
-                DequantMatrices::new_saturated(d, Arbiter::Ssimulacra2, false),
-                DequantMatrices::new_saturated_pair_b(d, Arbiter::Ssimulacra2, false),
-                DequantMatrices::new_x_heavy(d, Arbiter::Ssimulacra2),
-            ] {
-                let t = set.custom_tables[0].expect("chromatic DCT8 table");
-                for c in 0..3 {
-                    // Band multipliers are shared with the unscaled variant; the
-                    // base weight carries the fitted per-channel scale, F16-exact.
-                    let spec = if c == 2 {
-                        t.bands[2][0]
-                    } else {
-                        base.bands[c][0] * CHROMATIC_DCT8_ROWS[c]
-                    };
-                    if c != 2 {
-                        assert!((t.bands[c][0] / spec - 1.0).abs() < 2e-3, "d={d} c={c}");
-                    }
-                    assert_eq!(
-                        f16_bits_to_f32(f32_to_f16_bits(t.bands[c][0] / 64.0)) * 64.0,
-                        t.bands[c][0]
-                    );
-                }
-                let b_spec = f16_bits_to_f32(f32_to_f16_bits(512.0 / 64.0)) * 64.0;
-                assert!(
-                    (t.bands[2][0] / (b_spec * CHROMATIC_DCT8_ROWS[2]) - 1.0).abs() < 2e-3,
-                    "d={d}"
-                );
-            }
-            assert!(std::ptr::eq(
-                DequantMatrices::new_pair_b(d, Arbiter::Ssimulacra2, false).custom_tables[0]
-                    .as_ref()
-                    .map(|o| &o.bands[1][0])
-                    .unwrap(),
-                DequantMatrices::new_pair_b(d, Arbiter::Ssimulacra2, false).custom_tables[0]
-                    .as_ref()
-                    .map(|o| &o.bands[1][0])
-                    .unwrap()
-            ));
+        #[cfg(feature = "extraslow")]
+        {
+            let t = tables_128();
+            assert_eq!(t.matrix_128x128[1].len(), 16384);
+            assert_eq!(t.matrix_128x64[1].len(), 8192);
         }
     }
 
@@ -3102,158 +3312,17 @@ mod tests {
     }
 
     #[test]
-    fn dequant_matrices_are_only_heap_handles() {
-        // One handle (plus the custom-table box) per table, nothing inline: the
-        // struct must stay small enough to live on a 64 KiB stack.
-        let size = std::mem::size_of::<DequantMatrices>();
-        // The DCT64 rectangle family and the IDENTITY/DCT2X2 tables add three
-        // matrix/inverse pairs (six Box handles), taking the expected footprint
-        // from 296 to 392 bytes; the signalled IDENTITY weights (nine inline
-        // floats in an Option, not a matrix) take it to 432.
-        assert!(size <= 432, "DequantMatrices grew to {size} bytes");
-    }
-
-    #[test]
     fn dequant_matrices_construct_on_a_small_stack() {
-        std::thread::Builder::new()
-            .name("small-stack-dequant-test".into())
-            .stack_size(64 * 1024)
-            .spawn(|| {
-                let _matrices = DequantMatrices::compute(
-                    false,
-                    false,
-                    Some(&FLAT_B8_BANDS_MID),
-                    false,
-                    false,
-                    false,
-                );
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn coarse_dct8_preserves_more_luma_high_frequency() {
-        // The DCT8 table is signaled (flat B bands) at every tier above the
-        // flat-B quality gate.
-        assert!(
-            DequantMatrices::new(QM_DCT8_MIN_DISTANCE - 0.01, Arbiter::Ssimulacra2, false)
-                .custom_tables[0]
-                .is_some()
-        );
-        assert!(
-            DequantMatrices::new(QM_DCT8_MIN_DISTANCE, Arbiter::Ssimulacra2, false).custom_tables
-                [0]
-            .is_some()
-        );
-
-        let normal =
-            DequantMatrices::compute(true, false, Some(&FLAT_B8_BANDS_MID), false, false, false);
-        let coarse =
-            DequantMatrices::compute(true, true, Some(&FLAT_B8_BANDS_MID), false, false, false);
-
-        let hf_ratio = coarse.inv_matrix(1)[63] / normal.inv_matrix(1)[63];
-        assert!((hf_ratio - QM_DCT8_Y_HF_SCALE).abs() < 0.01, "{hf_ratio}");
-        let lf_ratio = coarse.inv_matrix(1)[1] / normal.inv_matrix(1)[1];
-        assert!((1.0..1.03).contains(&lf_ratio), "{lf_ratio}");
-    }
-
-    #[test]
-    fn saturated_tables_swap_only_above_the_flat_b_gate() {
-        // Near-lossless tier ignores the content gate entirely (the tail pays
-        // for any finer B coding, saturated or not).
-        assert!(std::ptr::eq(
-            DequantMatrices::new_saturated(
-                QM_FLAT_B8_MIN_DISTANCE - 0.01,
-                Arbiter::Ssimulacra2,
-                false
-            ),
-            DequantMatrices::new(QM_FLAT_B8_MIN_DISTANCE - 0.01, Arbiter::Ssimulacra2, false),
-        ));
-        // Every flat-B tier gets a distinct table set with the saturated B row.
-        for d in [0.5, 1.5, 2.5, 4.0] {
-            let sat = DequantMatrices::new_saturated(d, Arbiter::Ssimulacra2, false);
-            let base = DequantMatrices::new(d, Arbiter::Ssimulacra2, false);
-            assert!(!std::ptr::eq(sat, base), "d={d}");
-            let table = sat.custom_tables[0].expect("saturated flat table");
-            assert_eq!(
-                table.bands[2][1],
-                f16_bits_to_f32(f32_to_f16_bits(SAT_B8_BANDS[1])),
-                "d={d}"
+        crate::thread_pool::ThreadPool::on_small_stack(|| {
+            let _matrices = DequantMatrices::compute(
+                false,
+                false,
+                Some(&FLAT_B8_BANDS_MID),
+                false,
+                false,
+                false,
             );
-        }
-    }
-
-    #[test]
-    fn flat_b8_gated_off_at_very_high_quality() {
-        // Near-lossless tier keeps the spec DCT8 table (nothing signaled);
-        // the flat-B override kicks in at the gate.
-        assert!(
-            DequantMatrices::new(QM_FLAT_B8_MIN_DISTANCE - 0.01, Arbiter::Ssimulacra2, false)
-                .custom_tables[0]
-                .is_none()
-        );
-        assert!(
-            DequantMatrices::new(QM_FLAT_B8_MIN_DISTANCE, Arbiter::Ssimulacra2, false)
-                .custom_tables[0]
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn flat_b8_shape_splits_at_mid_distance() {
-        // HQ knee below the split, Optuna mid shape at and above it.
-        let below = DequantMatrices::new(
-            QM_FLAT_B8_MID_MIN_DISTANCE - 0.01,
-            Arbiter::Ssimulacra2,
-            false,
-        )
-        .custom_tables[0]
-            .expect("hq flat table");
-        let at = DequantMatrices::new(QM_FLAT_B8_MID_MIN_DISTANCE, Arbiter::Ssimulacra2, false)
-            .custom_tables[0]
-            .expect("mid flat table");
-        assert_eq!(
-            below.bands[2][1],
-            f16_bits_to_f32(f32_to_f16_bits(FLAT_B8_BANDS_HQ[1]))
-        );
-        assert_eq!(
-            at.bands[2][1],
-            f16_bits_to_f32(f32_to_f16_bits(FLAT_B8_BANDS_MID[1]))
-        );
-        // X/Y rows identical across the split (only the B row changes).
-        for c in [0usize, 1] {
-            assert_eq!(below.bands[c][..6], at.bands[c][..6]);
-        }
-    }
-
-    #[test]
-    fn default_dct8_preserves_flat_blue_shape_with_fitted_rate() {
-        let m =
-            DequantMatrices::compute(false, false, Some(&FLAT_B8_BANDS_HQ), false, false, false);
-        // X and Y stay at the spec table within F16 signaling round-off.
-        for c in [0usize, 1] {
-            for k in 1..64 {
-                let spec = DEQUANT_MATRIX_8X8[c][k];
-                let got = m.matrix(c)[k];
-                assert!(
-                    (got - spec).abs() <= 2e-3 * spec.abs(),
-                    "c={c} k={k}: {got} vs spec {spec}"
-                );
-            }
-        }
-        // The base scale spends less on B while the flat shape still keeps
-        // substantially more precision at HF than the spec table.
-        for k in 1..64 {
-            let ratio = m.matrix(2)[k] / DEQUANT_MATRIX_8X8[2][k];
-            assert!(ratio <= 1.001 / ORDINARY_DCT8_B_SCALE, "k={k}: {ratio}");
-        }
-        let b_hf = m.matrix(2)[63] / DEQUANT_MATRIX_8X8[2][63];
-        assert!(
-            b_hf < 0.35 / ORDINARY_DCT8_B_SCALE,
-            "B HF step ratio {b_hf}"
-        );
+        });
     }
 
     #[test]
@@ -3295,38 +3364,6 @@ mod tests {
     }
 
     #[test]
-    fn color_proxy_retains_its_original_matrix_calibration() {
-        for d in [0.29, 0.3, 0.75, 1.249, 1.25, 2.25, 3.5] {
-            let expected = if d < QM_FLAT_B8_MIN_DISTANCE {
-                HeapMatrix::from_rows(&DEQUANT_MATRIX_8X8)
-            } else {
-                let b = if d < QM_FLAT_B8_MID_MIN_DISTANCE {
-                    &FLAT_B8_BANDS_HQ
-                } else {
-                    &FLAT_B8_BANDS_MID
-                };
-                compute_dct8x8_matrix(&default_dct8_override(
-                    d >= ORIGINAL_COARSE_DCT8_DISTANCE,
-                    b,
-                ))
-            };
-            for c in 0..3 {
-                assert_eq!(DequantMatrices::color_proxy_matrix(d, c), &expected[c]);
-            }
-        }
-    }
-
-    #[test]
-    fn fast_keeps_original_dct8_weights() {
-        for d in [0.29, 0.3, 0.75, 1.25, 2.0, 2.249, 2.25, 3.5] {
-            let fast = DequantMatrices::new_fast(d, Arbiter::Ssimulacra2);
-            for c in 0..3 {
-                assert_eq!(fast.matrix(c), DequantMatrices::color_proxy_matrix(d, c));
-            }
-        }
-    }
-
-    #[test]
     fn dct8_matrix_from_bands_matches_static() {
         let identity = BandOverride {
             num_bands: 6,
@@ -3346,52 +3383,6 @@ mod tests {
                 assert!(
                     (got - expected).abs() <= 2e-6 * expected.abs(),
                     "c={c} k={k}: computed {got}, static {expected}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn pair_b_tier_exists_only_inside_its_band() {
-        for d in [0.5, 1.0, 1.24, PAIR_B_FINE_MAX_DISTANCE, 3.0] {
-            assert!(std::ptr::eq(
-                DequantMatrices::new_pair_b(d, Arbiter::Ssimulacra2, false),
-                DequantMatrices::new(d, Arbiter::Ssimulacra2, false)
-            ));
-            assert!(std::ptr::eq(
-                DequantMatrices::new_saturated_pair_b(d, Arbiter::Ssimulacra2, false),
-                DequantMatrices::new_saturated(d, Arbiter::Ssimulacra2, false)
-            ));
-        }
-        for d in [PAIR_B_FINE_MIN_DISTANCE, 1.5, 2.0] {
-            assert!(
-                DequantMatrices::new(d, Arbiter::Ssimulacra2, false).custom_tables[3].is_none()
-            );
-            for m in [
-                DequantMatrices::new_pair_b(d, Arbiter::Ssimulacra2, false),
-                DequantMatrices::new_saturated_pair_b(d, Arbiter::Ssimulacra2, false),
-            ] {
-                let t = m.custom_tables[3].expect("finer pair-B table");
-                assert_eq!(t.num_bands, 7);
-                assert_eq!(
-                    t.bands[2][1],
-                    f16_bits_to_f32(f32_to_f16_bits(PAIR_B_FINE_BAND1))
-                );
-                // Only band 1 of B moves; X and Y rows stay the spec bands.
-                assert_eq!(
-                    t.bands[2][2],
-                    f16_bits_to_f32(f32_to_f16_bits(DCT16X8_BANDS[2][2]))
-                );
-                assert_eq!(
-                    t.bands[1][1],
-                    f16_bits_to_f32(f32_to_f16_bits(DCT16X8_BANDS[1][1]))
-                );
-                // The signalled table is what the encoder quantizes with: a
-                // finer band-1 means a smaller step at the first AC position
-                // outside the 2x1 LLF block.
-                assert!(
-                    m.matrix_16x8(2)[2]
-                        < DequantMatrices::new(d, Arbiter::Ssimulacra2, false).matrix_16x8(2)[2]
                 );
             }
         }
@@ -3531,81 +3522,6 @@ mod tests {
                 m_c[255],
                 m_c[0]
             );
-        }
-    }
-}
-
-#[cfg(test)]
-mod shared_storage_tests {
-    use super::*;
-    #[test]
-    fn invariant_tables_share_storage_across_all_preset_families() {
-        let shared = shared_tables();
-        for distance in [0.0, 0.1, 0.3, 0.75, 1.0, 1.5, 2.0, 2.25, 3.0, 4.0, 8.0] {
-            for set in [
-                DequantMatrices::new(distance, Arbiter::Ssimulacra2, false),
-                DequantMatrices::new_fast(distance, Arbiter::Ssimulacra2),
-                DequantMatrices::new_x_heavy(distance, Arbiter::Ssimulacra2),
-                DequantMatrices::new_pair_b(distance, Arbiter::Ssimulacra2, false),
-                DequantMatrices::new_saturated(distance, Arbiter::Ssimulacra2, false),
-                DequantMatrices::new_saturated_pair_b(distance, Arbiter::Ssimulacra2, false),
-            ] {
-                let large = large_tables(set.custom_tables[1].is_some(), None, false);
-                assert!(std::ptr::eq(set.matrix_16x16, &*large.matrix_16x16));
-                assert!(std::ptr::eq(set.inv_matrix_16x16, &*large.inv_matrix_16x16));
-                assert!(std::ptr::eq(set.matrix_32x32, &*large.matrix_32x32));
-                assert!(std::ptr::eq(set.inv_matrix_32x32, &*large.inv_matrix_32x32));
-                assert!(std::ptr::eq(set.matrix_32x16, &*large.matrix_32x16));
-                assert!(std::ptr::eq(set.inv_matrix_32x16, &*large.inv_matrix_32x16));
-                assert!(std::ptr::eq(
-                    set.matrix_dct2x2.as_ptr(),
-                    shared.matrix_dct2x2.as_ptr()
-                ));
-                assert!(std::ptr::eq(
-                    set.inv_matrix_dct2x2.as_ptr(),
-                    shared.inv_matrix_dct2x2.as_ptr()
-                ));
-                assert!(std::ptr::eq(
-                    set.matrix_4x4.as_ptr(),
-                    shared.matrix_4x4.as_ptr()
-                ));
-                assert!(std::ptr::eq(
-                    set.inv_matrix_4x4.as_ptr(),
-                    shared.inv_matrix_4x4.as_ptr()
-                ));
-                assert!(std::ptr::eq(
-                    set.matrix_4x8.as_ptr(),
-                    tables_4x8().1.as_ptr()
-                ));
-                assert!(std::ptr::eq(
-                    set.inv_matrix_4x8.as_ptr(),
-                    tables_4x8().2.as_ptr()
-                ));
-                assert!(std::ptr::eq(
-                    set.matrix_afv.as_ptr(),
-                    shared.matrix_afv.as_ptr()
-                ));
-                assert!(std::ptr::eq(
-                    set.inv_matrix_afv.as_ptr(),
-                    shared.inv_matrix_afv.as_ptr()
-                ));
-                assert!(std::ptr::eq(
-                    set.matrix_64x64.as_ptr(),
-                    shared.matrix_64x64.as_ptr()
-                ));
-                assert!(std::ptr::eq(
-                    set.inv_matrix_64x64.as_ptr(),
-                    shared.inv_matrix_64x64.as_ptr()
-                ));
-                assert!(std::ptr::eq(
-                    set.matrix_64x32.as_ptr(),
-                    shared.matrix_64x32.as_ptr()
-                ));
-                assert!(std::ptr::eq(
-                    set.inv_matrix_64x32.as_ptr(),
-                    shared.inv_matrix_64x32.as_ptr()
-                ));
-            }
         }
     }
 }

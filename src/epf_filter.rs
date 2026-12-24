@@ -40,6 +40,7 @@ use crate::dc_group_data::{AcStrategyImage, DcGroupData, STRATEGY_DCT};
 use crate::encoding_context::EncodingContext;
 use crate::image::{Image3F, Plane};
 use crate::thread_pool::ThreadPool;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 mod kernels;
@@ -53,6 +54,8 @@ const INV_SIGMA_NUM: f32 = -1.171_572_9;
 const MIN_SIGMA: f32 = -3.905_243;
 const SAD_MUL: f32 = 1.65;
 const SHARPNESS_IDS: i32 = 8;
+/// Each band recomputes 2 * (2 + 1) stage-0 and 2 stage-1 rows at its edges.
+const MIN_BAND_ROWS: usize = 32;
 
 /// Loop-filter fields as the decoder reads them.
 #[derive(Clone, Copy, Debug)]
@@ -269,6 +272,10 @@ pub(crate) struct Epf<'a> {
     inv_sigma: Vec<f32>,
     work: Vec<stream::Scratch>,
     kernels: kernels::Kernels,
+    /// Column strip width. Full rows of a wide frame spill the fused rings
+    /// out of L2 (an 8K row: 2.8 MB); much narrower strips turn the frame
+    /// reads into short strided segments the prefetcher handles poorly.
+    strip: usize,
 }
 
 impl<'a> Epf<'a> {
@@ -278,10 +285,16 @@ impl<'a> Epf<'a> {
             blocks,
             output: None,
             inv_sigma: Vec::new(),
-            work: (0..pool.num_threads().min(image.ysize()).max(1))
+            // Bands of at least MIN_BAND_ROWS keep the recomputed halos of
+            // the fused stages small.
+            work: (0..pool
+                .num_threads()
+                .min(image.ysize().div_ceil(MIN_BAND_ROWS))
+                .max(1))
                 .map(|_| stream::Scratch::default())
                 .collect(),
             kernels: kernels::selected(),
+            strip: 1024,
         }
     }
 
@@ -321,27 +334,23 @@ impl<'a> Epf<'a> {
             ],
         };
         let output = self.output.get_or_insert_with(|| Image3F::new(w, h));
-        for (i, &(stage, sm)) in stages.iter().enumerate() {
-            stream::render(
-                pool,
-                scratch,
-                if i == 0 { Some(self.image) } else { None },
-                output,
-                stage,
-                lf,
-                &self.inv_sigma,
-                self.blocks.xsize,
-                sm,
-                self.kernels,
-                &mut self.work,
-            );
-        }
+        let chain = stream::Chain {
+            stages,
+            source: self.image,
+            lf,
+            sigma: &self.inv_sigma,
+            blocks_w: self.blocks.xsize,
+            kernels: self.kernels,
+            strip: self.strip,
+        };
+        stream::render(pool, scratch, &chain, output, &mut self.work);
         output
     }
 }
 
-/// Per raw strategy: `dc = M · llf` inverted, row-major over the lowest
-/// frequencies (`v * cx + u`) by DC index (`iy * cov_x + ix`).
+/// Per raw strategy: `dc = M · llf` inverted, stored column-major: entry
+/// `k * n + j` maps DC index `k` (`iy * cov_x + ix`) to lowest frequency `j`
+/// (`v * cx + u`), so the projection kernel loads lanes of `j` contiguously.
 fn llf_from_dc(ctx: &EncodingContext, raw: u8) -> &'static [f32] {
     static TABLES: [OnceLock<Vec<f32>>; crate::dc_group_data::NUM_STRATEGIES] =
         [const { OnceLock::new() }; crate::dc_group_data::NUM_STRATEGIES];
@@ -365,7 +374,14 @@ fn llf_from_dc(ctx: &EncodingContext, raw: u8) -> &'static [f32] {
                 m[k * n + j] = dc[k];
             }
         }
-        invert(&mut m, n)
+        let inv = invert(&mut m, n);
+        let mut columns = vec![0.0f32; n * n];
+        for j in 0..n {
+            for k in 0..n {
+                columns[k * n + j] = inv[j * n + k];
+            }
+        }
+        columns
     })
 }
 
@@ -518,6 +534,41 @@ pub(crate) fn add_dc_error(
         });
 }
 
+/// Per raw strategy: the pixel image (row-major, the transform's pixel
+/// width) of a unit change of each DC cell (`iy * cov_x + ix`) of one
+/// transform, through its lowest frequencies.
+#[cfg(feature = "extraslow")]
+pub(crate) fn dc_cell_images(ctx: &EncodingContext, raw: u8) -> &'static [f32] {
+    static TABLES: [OnceLock<Vec<f32>>; crate::dc_group_data::NUM_STRATEGIES] =
+        [const { OnceLock::new() }; crate::dc_group_data::NUM_STRATEGIES];
+    TABLES[raw as usize].get_or_init(|| {
+        let (pw, ph) = crate::inflated_cost::strategy_pixel_dims(raw);
+        let pixels = pw * ph;
+        if raw == STRATEGY_DCT {
+            return vec![1.0; pixels];
+        }
+        let kernels = kernels::selected();
+        let (cov_x, cov_y) = (
+            AcStrategyImage::covered_blocks_x_of(raw),
+            AcStrategyImage::covered_blocks_y_of(raw),
+        );
+        let cx = cov_x.max(cov_y);
+        let n = cov_x * cov_y;
+        let inv = llf_from_dc(ctx, raw);
+        let mut images = vec![0.0f32; n * pixels];
+        let mut coeffs = vec![0.0f32; pixels];
+        let mut delta = vec![0.0f32; n];
+        for (slot, image) in images.chunks_exact_mut(pixels).enumerate() {
+            delta[slot] = 1.0;
+            coeffs.fill(0.0);
+            (kernels.project)(inv, &delta, cx, &mut coeffs);
+            crate::inflated_cost::reconstruct_error(ctx.idct, raw, &coeffs, image);
+            delta[slot] = 0.0;
+        }
+        images
+    })
+}
+
 fn grow(buffer: &mut Vec<f32>, len: usize) {
     if buffer.len() < len {
         buffer.resize(len, 0.0);
@@ -618,17 +669,167 @@ fn choose(distance: f32, baseline: Choice, mut score: impl FnMut(Choice) -> f32)
     rows.iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0
 }
 
+/// What later frames lay over a saved base frame, in luma: the decoder
+/// shows `base * (1 - coverage) + luma * coverage` (an ink frame blended by
+/// its coverage, crop frames replacing their boxes with coverage 1).
+pub(crate) enum EpfOverlay {
+    Ink {
+        indices: Vec<u8>,
+        coverage: Vec<u8>,
+        luma: Vec<f32>,
+    },
+    Crops {
+        coverage: Vec<u8>,
+    },
+}
+
+const fn byte_coverage() -> [f32; 256] {
+    let mut values = [0.0; 256];
+    let mut i = 0;
+    while i < values.len() {
+        values[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    values
+}
+
+impl EpfOverlay {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Ink { coverage, .. } | Self::Crops { coverage } => coverage.len(),
+        }
+    }
+
+    fn blend(&self, output: &mut [f32]) {
+        match self {
+            Self::Ink {
+                indices,
+                coverage,
+                luma,
+            } => {
+                static ALPHA: [f32; 256] = byte_coverage();
+                assert_eq!(output.len(), indices.len());
+                assert_eq!(output.len(), coverage.len());
+                for ((out, &k), &a) in output.iter_mut().zip(indices).zip(coverage) {
+                    let c = ALPHA[usize::from(if k == 0 { 0 } else { a })];
+                    *out = *out * (1.0 - c) + luma[usize::from(k)] * c;
+                }
+            }
+            Self::Crops { coverage } => {
+                assert_eq!(output.len(), coverage.len());
+                for (out, &c) in output.iter_mut().zip(coverage) {
+                    *out = *out * (1.0 - f32::from(c)) + 0.0;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LumaLayers<'a> {
+    pub(crate) additive: Option<&'a [f32]>,
+    pub(crate) patches: Option<(
+        &'a [crate::patches::PatchReference],
+        &'a crate::patches::EpfPatchAtlases,
+    )>,
+    /// Later frames over this one, applied last.
+    pub(crate) overlay: Option<&'a EpfOverlay>,
+}
+
+impl LumaLayers<'_> {
+    fn is_empty(self) -> bool {
+        self.additive.is_none() && self.patches.is_none() && self.overlay.is_none()
+    }
+
+    fn compose(mut self, base: &[f32], width: usize) -> Vec<f32> {
+        let mut output = if self.patches.is_none()
+            && let Some(layer) = self.additive.take()
+        {
+            assert_eq!(base.len(), layer.len());
+            base.iter()
+                .zip(layer)
+                .map(|(&base, &layer)| base + layer)
+                .collect()
+        } else {
+            base.to_vec()
+        };
+        self.compose_in_place(width, &mut output);
+        output
+    }
+
+    /// The decoder applies patches in dictionary order, then draws splines.
+    /// The filter itself still receives the base reconstruction.
+    fn compose_in_place(self, width: usize, output: &mut [f32]) {
+        if let Some((references, atlases)) = self.patches {
+            let glyph_step = 1.0 / crate::quant_weights::INV_DC_QUANT[1];
+            for patch in references.iter().filter(|patch| !patch.alpha_only) {
+                for &(px, py) in &patch.positions {
+                    for dy in 0..patch.height {
+                        let start = (py + dy) * width + px;
+                        let dst = &mut output[start..start + patch.width];
+                        let ay = patch.atlas_y + dy;
+                        let ax = patch.atlas_x;
+                        if patch.mul && !patch.add {
+                            // kBlendAbove: the template color over the frame by its coverage.
+                            let start = ay * atlases.glyphs.width + ax;
+                            let src = &atlases.glyphs.samples[start..start + patch.width];
+                            let coverage = atlases.glyphs.coverage.as_ref().unwrap();
+                            let alpha = &coverage[start..start + patch.width];
+                            for ((out, &value), &a) in dst.iter_mut().zip(src).zip(alpha) {
+                                let a = f32::from(a) / 255.0;
+                                *out = *out * (1.0 - a) + value as f32 * glyph_step * a;
+                            }
+                        } else if patch.add {
+                            let start = ay * atlases.glyphs.width + ax;
+                            let src = &atlases.glyphs.samples[start..start + patch.width];
+                            for (out, &value) in dst.iter_mut().zip(src) {
+                                *out += value as f32 * glyph_step;
+                            }
+                        } else {
+                            let src = atlases.tiles.as_ref().unwrap().row(ay);
+                            dst.copy_from_slice(&src[ax..ax + patch.width]);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(layer) = self.additive {
+            assert_eq!(output.len(), layer.len());
+            for (out, &value) in output.iter_mut().zip(layer) {
+                *out += value;
+            }
+        }
+        if let Some(overlay) = self.overlay {
+            overlay.blend(output);
+        }
+    }
+}
+
 pub(crate) fn fit(
     ctx: &EncodingContext,
     scratch: &mut CoderScratch,
-    source: &Image3F,
+    mut source_y: Cow<'_, Plane<f32>>,
+    layers: LumaLayers<'_>,
     reconstruction: &Image3F,
     blocks: &FrameBlocks,
     distance: f32,
     baseline: Choice,
 ) -> Choice {
-    let reference =
-        crate::epf_proxy::LumaProxy::new(source.plane_data(1), source.xsize(), source.ysize());
+    let (width, height) = (source_y.xsize(), source_y.ysize());
+    let has_layers = !layers.is_empty();
+    let composite_source;
+    let reference_y = match (&mut source_y, has_layers) {
+        (Cow::Owned(y), true) => {
+            layers.compose_in_place(width, y.as_mut_slice());
+            y.as_slice()
+        }
+        (Cow::Borrowed(y), true) => {
+            composite_source = layers.compose(y.as_slice(), width);
+            composite_source.as_slice()
+        }
+        (y, false) => y.as_slice(),
+    };
+    let reference = crate::epf_proxy::LumaProxy::new(reference_y, width, height, &ctx.thread_pool);
     let mut work = crate::epf_proxy::Scratch::default();
     let make = |choice: Choice| {
         LoopFilter::new(
@@ -639,13 +840,37 @@ pub(crate) fn fit(
         )
     };
     let mut epf = Epf::new(&ctx.thread_pool, reconstruction, blocks);
+    let mut unfiltered_score = None;
     choose(distance, baseline, |choice| {
-        let filtered = if choice.iters == 0 {
-            reconstruction
+        let unfiltered = choice.iters == 0
+            || std::ptr::eq(
+                epf.apply(&ctx.thread_pool, scratch, &make(choice), choice.sharpness),
+                reconstruction,
+            );
+        if unfiltered && let Some(score) = unfiltered_score {
+            return score;
+        }
+        let composite;
+        let candidate_y = if unfiltered {
+            let y = reconstruction.plane_data(1);
+            if has_layers {
+                composite = layers.compose(y, width);
+                composite.as_slice()
+            } else {
+                y
+            }
         } else {
-            epf.apply(&ctx.thread_pool, scratch, &make(choice), choice.sharpness)
+            // The next active render overwrites every pixel from the base,
+            // so this trial can use the renderer's luma as composition scratch.
+            let y = epf.output.as_mut().unwrap().plane_mut(1).as_mut_slice();
+            layers.compose_in_place(width, y);
+            y
         };
-        reference.compare(filtered.plane_data(1), &mut work).0
+        let score = reference.compare(candidate_y, &mut work).0;
+        if unfiltered {
+            unfiltered_score = Some(score);
+        }
+        score
     })
 }
 
@@ -653,73 +878,282 @@ pub(crate) fn fit(
 mod fit_tests {
     use super::*;
 
-    #[test]
-    fn reused_renderers_match_fresh_stages_across_strengths_and_worker_counts() {
-        let (w, h) = (35usize, 27usize);
-        let mut image = Image3F::new(w, h);
-        for c in 0..3 {
-            for y in 0..h {
-                for x in 0..w {
-                    image.plane_row_mut(c, y)[x] = 0.2 + 0.003 * ((x * 7 + y * 3 + c) % 23) as f32;
-                }
+    fn additive_scene() -> (Plane<f32>, Image3F, FrameBlocks, Vec<f32>) {
+        let (w, h) = (32usize, 24usize);
+        let mut source = Plane::new(w, h);
+        let mut recon = Image3F::new(w, h);
+        let mut layer = vec![0.0; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let value = 0.2 + 0.003 * ((x * 7 + y * 3) % 23) as f32;
+                source.row_mut(y)[x] = value;
+                recon.plane_row_mut(1, y)[x] = value + 0.004 * ((x + y) % 3) as f32;
+                recon.plane_row_mut(2, y)[x] = value;
+                layer[y * w + x] = 0.045 * (-0.5 * ((x as f32 - 15.3) / 0.8).powi(2)).exp();
             }
         }
         let blocks = FrameBlocks {
             xsize: w.div_ceil(8),
             ysize: h.div_ceil(8),
-            sigma_quant: vec![-1.; w.div_ceil(8) * h.div_ceil(8)],
+            sigma_quant: vec![-1.0; w.div_ceil(8) * h.div_ceil(8)],
         };
-        let mut expected = Vec::new();
-        for threads in [1, 4] {
-            let pool = ThreadPool::new(threads);
-            let mut scratch = CoderScratch::default();
-            let mut results = Vec::new();
-            for long in [false, true] {
-                let mut reused = Epf::new(&pool, &image, &blocks);
-                for (iters, strength, pass0) in if long {
-                    [(3, 1., Some(3.6)), (3, 0.5, Some(0.9)), (3, 2., Some(0.9))]
-                } else {
-                    [(2, 1., None), (1, 0.5, None), (2, 2., None)]
-                } {
-                    let lf = LoopFilter::new(iters, pass0, Some(0.46 * strength), None);
-                    let actual = reused.apply(&pool, &mut scratch, &lf, 7).clone();
-                    let mut fresh = Epf::new(&pool, &image, &blocks);
-                    let reference = fresh.apply(&pool, &mut scratch, &lf, 7);
-                    for c in 0..3 {
-                        assert_eq!(actual.plane_data(c), reference.plane_data(c));
-                        results.extend_from_slice(actual.plane_data(c));
-                    }
-                }
-            }
-            if threads == 1 {
-                expected = results;
-            } else {
-                assert_eq!(results, expected);
-            }
-        }
+        (source, recon, blocks, layer)
     }
 
-    #[test]
-    fn proxy_only_search_recovers_a_continuous_minimum_within_budget() {
-        let baseline = Choice {
+    fn additive_baseline() -> Choice {
+        Choice {
             iters: 2,
             quant_mul: None,
             pass0: None,
             sharpness: 5,
+        }
+    }
+
+    #[test]
+    fn luma_composite_lays_the_overlay_over_the_base_last() {
+        // An ink overlay (half covered, then fully covered) over a base that
+        // also carries an additive layer: the overlay comes last.
+        let overlay = EpfOverlay::Ink {
+            indices: vec![0, 1, 2],
+            coverage: vec![255, 128, 255],
+            luma: vec![0.0, 0.2, 0.1],
         };
-        let mut count = 0;
-        let winner = choose(2., baseline, |choice| {
-            count += 1;
-            match choice.quant_mul {
-                None => 10.,
-                Some(q) => {
-                    (choice.iters.abs_diff(2) as f32).powi(2) + (q / 0.46 / 0.8).log2().powi(2)
-                }
-            }
+        let layers = LumaLayers {
+            additive: Some(&[0.1, 0.1, 0.1]),
+            overlay: Some(&overlay),
+            ..LumaLayers::default()
+        };
+        let out = layers.compose(&[0.4, 0.4, 0.4], 3);
+        let half = 128.0 / 255.0;
+        assert_eq!(out, [0.5, 0.5 * (1.0 - half) + 0.2 * half, 0.1]);
+    }
+
+    #[test]
+    fn crop_overlay_matches_float_blend_including_signed_zero() {
+        let coverage = vec![0, 0, 1, 1];
+        let mut output = [0.4, -0.0, -0.8, -0.0];
+        let expected = output.map(f32::to_bits);
+        let overlay = EpfOverlay::Crops { coverage };
+        overlay.blend(&mut output);
+        assert_eq!(output.map(f32::to_bits), [expected[0], 0, 0, 0]);
+    }
+
+    #[test]
+    fn luma_composite_blends_glyph_templates_by_their_coverage() {
+        use crate::patches::{GlyphAtlasLuma, MODULAR_PATCH_REF_ID, PatchReference};
+
+        // A blend-above template: color Y = 51 lattice steps, coverage 1 and 0.5.
+        let template = PatchReference {
+            atlas_x: 0,
+            atlas_y: 0,
+            width: 2,
+            height: 1,
+            ref_frame: MODULAR_PATCH_REF_ID,
+            alpha_only: false,
+            add: false,
+            mul: true,
+            positions: vec![(1, 0)],
+        };
+        let atlases = crate::patches::EpfPatchAtlases {
+            glyphs: std::sync::Arc::new(GlyphAtlasLuma {
+                width: 2,
+                samples: vec![51, 51],
+                coverage: Some(vec![255, 128]),
+            }),
+            tiles: None,
+        };
+        let layers = LumaLayers {
+            patches: Some((std::slice::from_ref(&template), &atlases)),
+            ..LumaLayers::default()
+        };
+        let out = layers.compose(&[0.5, 0.5, 0.5], 3);
+        let color = 51.0 / crate::quant_weights::INV_DC_QUANT[1];
+        let half = 128.0 / 255.0;
+        assert_eq!(out[0], 0.5);
+        assert!((out[1] - color).abs() < 1e-6);
+        assert!((out[2] - (0.5 * (1.0 - half) + color * half)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn luma_composite_replaces_tiles_before_adding_glyphs_and_splines() {
+        use crate::patches::{GlyphAtlasLuma, MODULAR_PATCH_REF_ID, PATCH_REF_ID, PatchReference};
+
+        let tile = PatchReference {
+            atlas_x: 1,
+            atlas_y: 0,
+            width: 2,
+            height: 1,
+            ref_frame: PATCH_REF_ID,
+            alpha_only: false,
+            add: false,
+            mul: false,
+            positions: vec![(0, 1)],
+        };
+        let glyph = PatchReference {
+            atlas_x: 1,
+            atlas_y: 1,
+            width: 2,
+            height: 1,
+            ref_frame: MODULAR_PATCH_REF_ID,
+            alpha_only: false,
+            add: true,
+            mul: false,
+            positions: vec![(1, 0), (1, 1)],
+        };
+        let references = [
+            tile.clone(),
+            glyph,
+            PatchReference {
+                alpha_only: true,
+                positions: vec![(0, 0)],
+                ..tile
+            },
+        ];
+        let mut tiles = Plane::new(3, 1);
+        tiles.row_mut(0).copy_from_slice(&[0.2, 0.4, 0.6]);
+        let atlases = crate::patches::EpfPatchAtlases {
+            glyphs: std::sync::Arc::new(GlyphAtlasLuma {
+                width: 3,
+                samples: vec![0, 0, 0, 0, 9, -4],
+                coverage: None,
+            }),
+            tiles: Some(tiles),
+        };
+        let layers = LumaLayers {
+            additive: Some(&[0.0, 0.0, 0.0, 0.05, 0.01, 0.0]),
+            patches: Some((&references, &atlases)),
+            overlay: None,
+        };
+        let output = layers.compose(&[0.1; 6], 3);
+        let step = 1.0 / crate::quant_weights::INV_DC_QUANT[1];
+        assert_eq!(
+            output,
+            [
+                0.1,
+                0.1 + 9.0 * step,
+                0.1 - 4.0 * step,
+                0.4 + 0.05,
+                0.6 + 9.0 * step + 0.01,
+                0.1 - 4.0 * step,
+            ]
+        );
+    }
+
+    #[test]
+    fn no_additive_luma_matches_zero_layer_choice() {
+        let ctx = EncodingContext::default();
+        let (source, recon, blocks, _) = additive_scene();
+        let mut scratch = CoderScratch::default();
+        let none = fit(
+            &ctx,
+            &mut scratch,
+            Cow::Borrowed(&source),
+            LumaLayers::default(),
+            &recon,
+            &blocks,
+            2.0,
+            additive_baseline(),
+        );
+        let zero = vec![0.0; source.as_slice().len()];
+        let with_zero = fit(
+            &ctx,
+            &mut scratch,
+            Cow::Borrowed(&source),
+            LumaLayers {
+                additive: Some(&zero),
+                ..LumaLayers::default()
+            },
+            &recon,
+            &blocks,
+            2.0,
+            additive_baseline(),
+        );
+        assert_eq!(none, with_zero);
+    }
+
+    #[test]
+    fn additive_luma_is_scored_after_filtering_the_base() {
+        let ctx = EncodingContext::default();
+        let (source, recon, blocks, layer) = additive_scene();
+        let mut scratch = CoderScratch::default();
+        let actual = fit(
+            &ctx,
+            &mut scratch,
+            Cow::Borrowed(&source),
+            LumaLayers {
+                additive: Some(&layer),
+                ..LumaLayers::default()
+            },
+            &recon,
+            &blocks,
+            2.0,
+            additive_baseline(),
+        );
+        let full_source: Vec<f32> = source
+            .as_slice()
+            .iter()
+            .zip(&layer)
+            .map(|(&base, &layer)| base + layer)
+            .collect();
+        let reference = crate::epf_proxy::LumaProxy::new(
+            &full_source,
+            source.xsize(),
+            source.ysize(),
+            &ctx.thread_pool,
+        );
+        let mut work = crate::epf_proxy::Scratch::default();
+        let mut epf = Epf::new(&ctx.thread_pool, &recon, &blocks);
+        let expected = choose(2.0, additive_baseline(), |choice| {
+            let filtered = if choice.iters == 0 {
+                &recon
+            } else {
+                epf.apply(
+                    &ctx.thread_pool,
+                    &mut scratch,
+                    &LoopFilter::new(
+                        choice.iters,
+                        choice.pass0,
+                        choice.quant_mul,
+                        ctx.epf_channel_scale,
+                    ),
+                    choice.sharpness,
+                )
+            };
+            let composite: Vec<f32> = filtered
+                .plane_data(1)
+                .iter()
+                .zip(&layer)
+                .map(|(&base, &layer)| base + layer)
+                .collect();
+            reference.compare(&composite, &mut work).0
         });
-        assert_eq!(winner.iters, 2);
-        assert!((winner.quant_mul.unwrap() / 0.46 - 0.8).abs() < 1e-5);
-        assert!(count <= 9);
+        assert_eq!(actual, expected);
+
+        // Filtering the narrow additive line would change the decoder result.
+        // This detects an accidental pre-filter composition of the two layers.
+        let filter = LoopFilter::new(2, None, Some(1.8), ctx.epf_channel_scale);
+        let base_filtered = epf
+            .apply(&ctx.thread_pool, &mut scratch, &filter, 7)
+            .clone();
+        let mut precomposed = recon.clone();
+        for y in 0..source.ysize() {
+            for x in 0..source.xsize() {
+                precomposed.plane_row_mut(1, y)[x] += layer[y * source.xsize() + x];
+            }
+        }
+        let mut incorrect = Epf::new(&ctx.thread_pool, &precomposed, &blocks);
+        let filtered_layer = incorrect.apply(&ctx.thread_pool, &mut scratch, &filter, 7);
+        let largest_difference = base_filtered
+            .plane_data(1)
+            .iter()
+            .zip(&layer)
+            .zip(filtered_layer.plane_data(1))
+            .map(|((&base, &layer), &wrong)| (base + layer - wrong).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            largest_difference > 1e-4,
+            "test layer did not distinguish the pre-filter route"
+        );
     }
 
     #[test]

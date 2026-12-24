@@ -58,6 +58,8 @@ enum LeafTag {
     Refined { ctx: u8, seq: u16 },
     /// A DC leaf learned by the MA learner, carrying its tree node index.
     Ma(u32),
+    /// A metadata leaf learned by the MA learner, carrying its node index.
+    MaMeta(u32),
 }
 
 #[derive(Clone)]
@@ -145,13 +147,13 @@ fn parse_static() -> Node {
     build(&flat, 0)
 }
 
-fn serialize(root: &Node) -> (Vec<Token>, Vec<(LeafTag, u8)>, Vec<u32>) {
+fn serialize(root: &Node) -> (Vec<Token>, Vec<(LeafTag, u16)>, Vec<u32>) {
     let mut tokens = Vec::new();
-    let mut leaves: Vec<(LeafTag, u8)> = Vec::new();
+    let mut leaves: Vec<(LeafTag, u16)> = Vec::new();
     let mut leaf_preds: Vec<u32> = Vec::new();
     let mut queue: std::collections::VecDeque<&Node> = std::collections::VecDeque::new();
     queue.push_back(root);
-    let mut next_ctx = 0u8;
+    let mut next_ctx = 0u16;
     while let Some(node) = queue.pop_front() {
         match node {
             Node::Leaf {
@@ -202,112 +204,123 @@ fn static_sides() -> (Node, Node) {
 /// (d < 0.3) genuinely reach past 48, so the full width is required.
 const NUM_SYMBOLS: usize = crate::entropy::ALPHABET_SIZE;
 
-struct CellStats {
-    /// Indexed [arm][channel][bin]: symbol counts plus raw extra bits.
-    counts: Vec<[u64; NUM_SYMBOLS]>,
-    extra: Vec<u64>,
-    total: Vec<u64>,
+/// Prefix histograms per context, with a shared row for consecutive empty bins.
+/// Allocate a row only when a bin receives a token. The prefix pass then
+/// carries that row's index across empty bins.
+struct PrefixHistograms {
+    bins: Vec<u16>,
+    rows: Vec<BoxHist>,
 }
 
-impl CellStats {
-    fn new() -> Self {
-        CellStats {
-            counts: vec![[0u64; NUM_SYMBOLS]; 2 * NUM_CHANNELS * NUM_ERR_BINS],
-            extra: vec![0u64; 2 * NUM_CHANNELS * NUM_ERR_BINS],
-            total: vec![0u64; 2 * NUM_CHANNELS * NUM_ERR_BINS],
+impl PrefixHistograms {
+    fn new(contexts: usize) -> Self {
+        Self {
+            bins: vec![0; contexts * NUM_ERR_BINS],
+            rows: vec![BoxHist::default()],
         }
     }
+
     #[inline]
-    fn slot(arm: usize, ch: usize, bin: usize) -> usize {
-        (arm * NUM_CHANNELS + ch) * NUM_ERR_BINS + bin
-    }
-    #[inline]
-    fn add(&mut self, arm: usize, prop: DcProp, value: u32) {
+    fn add(&mut self, context: usize, bin: usize, value: u32) {
         let (sym, nbits, _) = uint_encode(value);
-        debug_assert!((sym as usize) < NUM_SYMBOLS);
-        let slot = Self::slot(arm, (prop >> 10) as usize, (prop & 1023) as usize);
-        self.counts[slot][sym as usize] += 1;
-        self.extra[slot] += u64::from(nbits);
-        self.total[slot] += 1;
+        let index = &mut self.bins[context * NUM_ERR_BINS + bin];
+        if *index == 0 {
+            *index = u16::try_from(self.rows.len()).expect("one histogram per occupied bin");
+            self.rows.push(BoxHist::default());
+        }
+        let row = &mut self.rows[usize::from(*index)];
+        row.counts[sym as usize] += 1;
+        row.symbols = row.symbols.max(sym as usize + 1);
+        row.extra += u64::from(nbits);
+        row.total += 1;
     }
+
     fn make_prefix_sums(&mut self) {
-        for arm in 0..2 {
-            for ch in 0..NUM_CHANNELS {
-                let mut counts = [0u64; NUM_SYMBOLS];
-                let mut extra = 0u64;
-                let mut total = 0u64;
-                for bin in 0..NUM_ERR_BINS {
-                    let slot = Self::slot(arm, ch, bin);
-                    for (sum, value) in counts.iter_mut().zip(&mut self.counts[slot]) {
-                        *sum += *value;
-                        *value = *sum;
+        for context in self.bins.as_chunks_mut::<NUM_ERR_BINS>().0 {
+            let mut prev = 0;
+            for index in context {
+                if *index == 0 {
+                    *index = prev;
+                } else {
+                    if prev != 0 {
+                        let [row, prior] = self
+                            .rows
+                            .get_disjoint_mut([usize::from(*index), usize::from(prev)])
+                            .expect("each occupied bin has a distinct histogram");
+                        for (count, &add) in
+                            row.counts.iter_mut().zip(&prior.counts[..prior.symbols])
+                        {
+                            *count += add;
+                        }
+                        row.symbols = row.symbols.max(prior.symbols);
+                        row.extra += prior.extra;
+                        row.total += prior.total;
                     }
-                    extra += self.extra[slot];
-                    self.extra[slot] = extra;
-                    total += self.total[slot];
-                    self.total[slot] = total;
+                    prev = *index;
                 }
             }
         }
     }
+
     #[inline]
-    fn range_total(&self, arm: usize, ch: usize, bins: &std::ops::Range<usize>) -> u64 {
-        debug_assert!(!bins.is_empty());
-        let high = self.total[Self::slot(arm, ch, bins.end - 1)];
-        if bins.start == 0 {
-            high
+    fn range(&self, context: usize, bins: &std::ops::Range<usize>) -> (&BoxHist, &BoxHist) {
+        let base = context * NUM_ERR_BINS;
+        let high = self.bins[base + bins.end - 1];
+        let low = if bins.start == 0 {
+            0
         } else {
-            high - self.total[Self::slot(arm, ch, bins.start - 1)]
-        }
-    }
-    #[inline]
-    fn bin_total(&self, arm: usize, ch: usize, bin: usize) -> u64 {
-        let current = self.total[Self::slot(arm, ch, bin)];
-        if bin == 0 {
-            current
-        } else {
-            current - self.total[Self::slot(arm, ch, bin - 1)]
-        }
+            self.bins[base + bins.start - 1]
+        };
+        (&self.rows[usize::from(high)], &self.rows[usize::from(low)])
     }
 }
 
-/// Aggregated histogram over a (channel range × bin range) box for one arm.
 struct BoxHist {
     counts: [u64; NUM_SYMBOLS],
+    symbols: usize,
     extra: u64,
     total: u64,
 }
 
+impl Default for BoxHist {
+    fn default() -> Self {
+        Self {
+            counts: [0; NUM_SYMBOLS],
+            symbols: 0,
+            extra: 0,
+            total: 0,
+        }
+    }
+}
+
 impl BoxHist {
-    fn gather(stats: &CellStats, arm: usize, b: &LearnBox) -> Self {
-        let mut counts = [0u64; NUM_SYMBOLS];
-        let mut extra = 0u64;
-        let mut total = 0u64;
+    #[inline]
+    fn add_range(
+        &mut self,
+        stats: &PrefixHistograms,
+        context: usize,
+        bins: &std::ops::Range<usize>,
+    ) {
+        let (high, low) = stats.range(context, bins);
+        for ((dst, &high), &low) in self
+            .counts
+            .iter_mut()
+            .zip(&high.counts[..high.symbols])
+            .zip(&low.counts)
+        {
+            *dst += high - low;
+        }
+        self.symbols = self.symbols.max(high.symbols);
+        self.extra += high.extra - low.extra;
+        self.total += high.total - low.total;
+    }
+
+    fn gather(stats: &PrefixHistograms, arm: usize, b: &LearnBox) -> Self {
+        let mut hist = Self::default();
         for ch in b.ch.clone() {
-            let high_slot = CellStats::slot(arm, ch, b.bins.end - 1);
-            if b.bins.start == 0 {
-                for (dst, &high) in counts.iter_mut().zip(&stats.counts[high_slot]) {
-                    *dst += high;
-                }
-                extra += stats.extra[high_slot];
-            } else {
-                let low_slot = CellStats::slot(arm, ch, b.bins.start - 1);
-                for ((dst, &high), &low) in counts
-                    .iter_mut()
-                    .zip(&stats.counts[high_slot])
-                    .zip(&stats.counts[low_slot])
-                {
-                    *dst += high - low;
-                }
-                extra += stats.extra[high_slot] - stats.extra[low_slot];
-            }
-            total += stats.range_total(arm, ch, &b.bins);
+            hist.add_range(stats, arm * NUM_CHANNELS + ch, &b.bins);
         }
-        BoxHist {
-            counts,
-            extra,
-            total,
-        }
+        hist
     }
     /// Shannon cost in bits: token entropy plus raw extra bits.
     fn cost(&self) -> f64 {
@@ -315,8 +328,7 @@ impl BoxHist {
             return 0.0;
         }
         let total = self.total as f64;
-        let entropy: f64 = self
-            .counts
+        let entropy: f64 = self.counts[..self.symbols]
             .iter()
             .filter(|&&n| n != 0)
             .map(|&n| n as f64 * f_log2(total / n as f64))
@@ -346,16 +358,20 @@ struct LearnBox {
 }
 
 /// Leaf cost under the better predictor, honoring the margin rules.
-fn leaf_cost(stats: &CellStats, b: &LearnBox) -> (f64, bool) {
+fn leaf_cost(stats: &PrefixHistograms, b: &LearnBox) -> (f64, bool, u64) {
     let wp = BoxHist::gather(stats, 0, b);
     let grad = BoxHist::gather(stats, 1, b);
     let (wp_cost, grad_cost) = (wp.cost(), grad.cost());
     let use_grad = wp.total >= MIN_LEAF_POPULATION && grad_cost < wp_cost * PREDICTOR_MARGIN;
-    (if use_grad { grad_cost } else { wp_cost }, use_grad)
+    (
+        if use_grad { grad_cost } else { wp_cost },
+        use_grad,
+        wp.total,
+    )
 }
 
-fn learn_subtree(stats: &CellStats, b: LearnBox, leaves_left: &mut usize) -> Node {
-    let (base_cost, use_grad) = leaf_cost(stats, &b);
+fn learn_subtree(stats: &PrefixHistograms, b: LearnBox, leaves_left: &mut usize) -> Node {
+    let (base_cost, use_grad, population) = leaf_cost(stats, &b);
     let leaf = |use_grad: bool| Node::Leaf {
         tag: LeafTag::Dc,
         pred: if use_grad {
@@ -367,7 +383,6 @@ fn learn_subtree(stats: &CellStats, b: LearnBox, leaves_left: &mut usize) -> Nod
         mul_log: 0,
         mul_bits: 0,
     };
-    let population = BoxHist::gather(stats, 0, &b).total;
     if *leaves_left <= 1 || population < MIN_SPLIT_POPULATION {
         return leaf(use_grad);
     }
@@ -398,16 +413,21 @@ fn learn_subtree(stats: &CellStats, b: LearnBox, leaves_left: &mut usize) -> Nod
 
     // Error splits (property 15) on a population-quantile candidate grid.
     // Boundary B means "> splitval" side = bins >= B, so splitval = B - 513.
-    let mut cum = vec![0u64; b.bins.len() + 1];
-    for (k, bin) in b.bins.clone().enumerate() {
-        let n: u64 = b.ch.clone().map(|ch| stats.bin_total(0, ch, bin)).sum();
-        cum[k + 1] = cum[k] + n;
+    let mut cum = Vec::with_capacity(b.bins.len());
+    for bin in b.bins.clone() {
+        let n: u64 =
+            b.ch.clone()
+                .map(|ch| {
+                    let (high, low) = stats.range(ch, &(b.bins.start..bin + 1));
+                    high.total - low.total
+                })
+                .sum();
+        cum.push(n);
     }
-    let total = *cum.last().unwrap();
     let mut candidates: Vec<usize> = (1..=64u64)
         .map(|q| {
-            let target = total * q / 65;
-            b.bins.start + cum.partition_point(|&c| c <= target).saturating_sub(1)
+            let target = population * q / 65;
+            b.bins.start + cum.partition_point(|&c| c <= target)
         })
         .filter(|&boundary| boundary > b.bins.start && boundary < b.bins.end)
         .collect();
@@ -468,9 +488,9 @@ fn bfs_dc_leaves(root: &Node) -> Vec<*const Node> {
 pub(crate) struct LearnedDcTree {
     pub(crate) tokens: Vec<Token>,
     /// `(channel << 10) | bin` -> context id.
-    pub(crate) dc_context: Vec<u8>,
+    pub(crate) dc_context: Vec<u16>,
     /// `(static metadata context << 10) | West bin` -> context id.
-    pub(crate) meta_context: Vec<u8>,
+    pub(crate) meta_context: Vec<u16>,
     /// Context id -> serve the gradient predictor (meaningful for DC leaves).
     pub(crate) leaf_gradient: Vec<bool>,
     pub(crate) num_contexts: usize,
@@ -487,11 +507,17 @@ static WP_FIXED_DC_CUTOFFS: [i32; 33] = [
 /// `8 * (14 - ceil(log2(samples)))` cutoffs, so small images do not pay for a
 /// 34-leaf tree their few samples cannot use. `None` at full size, where the
 /// static tree is that same tree.
-pub(crate) fn fixed_wp_dc_tree(num_dc_groups: usize, dc_samples: usize) -> Option<LearnedDcTree> {
-    let log_px = dc_samples.max(1).next_power_of_two().trailing_zeros() as usize;
-    if log_px >= 14 {
-        return None;
-    }
+///
+/// `used_meta` marks the static metadata contexts that carry tokens; the
+/// leaves of the others are dropped, each split with one live side becoming
+/// that side. A JPEG transcode's metadata is constant, so about half of the
+/// metadata side goes.
+pub(crate) fn fixed_wp_dc_tree(
+    num_dc_groups: usize,
+    dc_samples: usize,
+    used_meta: &[bool; NUM_META_CONTEXTS],
+) -> Option<LearnedDcTree> {
+    let log_px = small_dc_tree_log(dc_samples)?;
     let min_gap = 8 * (14 - log_px);
     fn build(begin: usize, end: usize, min_gap: usize) -> Node {
         if begin + min_gap >= end {
@@ -512,7 +538,35 @@ pub(crate) fn fixed_wp_dc_tree(num_dc_groups: usize, dc_samples: usize) -> Optio
         }
     }
     let dc_root = build(0, WP_FIXED_DC_CUTOFFS.len(), min_gap);
-    let (meta_side, _) = static_sides();
+    fn prune(node: Node, used: &[bool; NUM_META_CONTEXTS]) -> Option<Node> {
+        match node {
+            Node::Leaf {
+                tag: LeafTag::Static(id),
+                ..
+            } => used
+                .get(id as usize)
+                .copied()
+                .unwrap_or(true)
+                .then_some(node),
+            Node::Leaf { .. } => Some(node),
+            Node::Split {
+                prop,
+                splitval,
+                gt,
+                le,
+            } => match (prune(*gt, used), prune(*le, used)) {
+                (Some(gt), Some(le)) => Some(Node::Split {
+                    prop,
+                    splitval,
+                    gt: Box::new(gt),
+                    le: Box::new(le),
+                }),
+                (side, None) | (None, side) => side,
+            },
+        }
+    }
+    let (static_meta, _) = static_sides();
+    let meta_side = prune(static_meta.clone(), used_meta).unwrap_or(static_meta);
     let root = Node::Split {
         prop: 1,
         splitval: 1 + num_dc_groups as i32,
@@ -520,6 +574,12 @@ pub(crate) fn fixed_wp_dc_tree(num_dc_groups: usize, dc_samples: usize) -> Optio
         le: Box::new(dc_root),
     };
     Some(learned_from_root(root))
+}
+
+/// `ceil(log2(dc_samples))` where `fixed_wp_dc_tree` prunes the static tree.
+pub(crate) fn small_dc_tree_log(dc_samples: usize) -> Option<usize> {
+    let log_px = dc_samples.max(1).next_power_of_two().trailing_zeros() as usize;
+    (log_px < 14).then_some(log_px)
 }
 
 /// Learn a per-image tree from both predictor arms of the DC tokens.
@@ -533,12 +593,14 @@ pub(crate) fn learn_dc_tree(
     meta_tokens: &[Vec<Token>],
     meta_props: &[Vec<DcProp>],
 ) -> LearnedDcTree {
-    let mut stats = CellStats::new();
+    let mut stats = PrefixHistograms::new(2 * NUM_CHANNELS);
     for ((wp, grad), pr) in wp_tokens.iter().zip(grad_tokens).zip(props) {
         debug_assert_eq!(wp.len(), pr.len());
         for ((w, g), &p) in wp.iter().zip(grad).zip(pr) {
-            stats.add(0, p, w.value);
-            stats.add(1, p, g.value);
+            let channel = usize::from(p >> 10);
+            let bin = usize::from(p & 1023);
+            stats.add(channel, bin, w.value);
+            stats.add(NUM_CHANNELS + channel, bin, g.value);
         }
     }
     stats.make_prefix_sums();
@@ -574,38 +636,27 @@ fn learned_from_root(root: Node) -> LearnedDcTree {
 
     // DC context lookup: decoder-faithful walk, leaves matched through their
     // relative BFS order (identical in the full tree and the subtree alone).
-    let dc_leaf_ctx: Vec<u8> = leaves
+    let dc_leaf_ctx: Vec<u16> = leaves
         .iter()
         .filter(|(tag, _)| *tag == LeafTag::Dc)
         .map(|&(_, ctx)| ctx)
         .collect();
     let dc_leaves = bfs_dc_leaves(dc_root);
     debug_assert_eq!(dc_leaves.len(), dc_leaf_ctx.len());
-    let mut dc_context = vec![0u8; NUM_CHANNELS * NUM_ERR_BINS];
-    for ch in 0..NUM_CHANNELS {
-        for bin in 0..NUM_ERR_BINS {
-            let err = bin as i32 - 512;
-            let mut node = dc_root;
-            loop {
-                match node {
-                    Node::Leaf { .. } => break,
-                    Node::Split {
-                        prop,
-                        splitval,
-                        gt,
-                        le,
-                    } => {
-                        let v = if *prop == 0 { ch as i32 } else { err };
-                        node = if v > *splitval { gt } else { le };
-                    }
-                }
-            }
+    let mut dc_context = vec![0u16; NUM_CHANNELS * NUM_ERR_BINS];
+    for (ch, lookup) in dc_context
+        .as_chunks_mut::<NUM_ERR_BINS>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        fill_context_range(dc_root, ch, 0, lookup, &|node| {
             let idx = dc_leaves
                 .iter()
                 .position(|&p| std::ptr::eq(p, node))
                 .expect("resolved leaf must be a DC leaf");
-            dc_context[(ch << 10) | bin] = dc_leaf_ctx[idx];
-        }
+            dc_leaf_ctx[idx]
+        });
     }
 
     let meta_context = meta_context_lookup(meta_root, &leaves);
@@ -630,23 +681,24 @@ fn learned_from_root(root: Node) -> LearnedDcTree {
 /// machinery serves; splits emit property 7 and never cross contexts, which
 /// keeps every token's residual valid under its inherited predictor.
 fn refined_meta_side(meta_tokens: &[Vec<Token>], meta_props: &[Vec<DcProp>]) -> Node {
-    let mut meta_stats = MetaStats::new();
+    let mut meta_stats = PrefixHistograms::new(NUM_META_CONTEXTS);
     for (group, pr) in meta_tokens.iter().zip(meta_props) {
         debug_assert_eq!(group.len(), pr.len());
         for (t, &p) in group.iter().zip(pr) {
-            meta_stats.add(t.context as usize, p, t.value);
+            meta_stats.add(t.context as usize, usize::from(p & 1023), t.value);
         }
     }
+    meta_stats.make_prefix_sums();
     let (meta_side, _static_dc) = static_sides();
     refine_meta(meta_side, &meta_stats)
 }
 
 /// Metadata context lookup: static context -> (possibly refined) context per
 /// West bin. Unrefined contexts map to a single id for every bin.
-fn meta_context_lookup(meta_root: &Node, leaves: &[(LeafTag, u8)]) -> Vec<u8> {
-    let mut refined_ctx: std::collections::HashMap<(u8, u16), u8> =
+fn meta_context_lookup(meta_root: &Node, leaves: &[(LeafTag, u16)]) -> Vec<u16> {
+    let mut refined_ctx: std::collections::HashMap<(u8, u16), u16> =
         std::collections::HashMap::new();
-    let mut static_ctx: Vec<Option<u8>> = vec![None; NUM_META_CONTEXTS];
+    let mut static_ctx: Vec<Option<u16>> = vec![None; NUM_META_CONTEXTS];
     for &(tag, ctx) in leaves {
         match tag {
             LeafTag::Refined { ctx: sc, seq } => {
@@ -658,35 +710,63 @@ fn meta_context_lookup(meta_root: &Node, leaves: &[(LeafTag, u8)]) -> Vec<u8> {
             _ => {}
         }
     }
-    let mut meta_context = vec![0u8; NUM_META_CONTEXTS * NUM_ERR_BINS];
+    let mut meta_context = vec![0u16; NUM_META_CONTEXTS * NUM_ERR_BINS];
     let refinements = collect_refinements(meta_root);
-    for sc in 0..NUM_META_CONTEXTS {
-        for bin in 0..NUM_ERR_BINS {
-            let ctx = match refinements.get(&(sc as u8)) {
-                Some(sub) => {
-                    let w = bin as i32 - 512;
-                    let mut node = *sub;
-                    loop {
-                        match node {
-                            Node::Leaf {
-                                tag: LeafTag::Refined { ctx: c, seq },
-                                ..
-                            } => break refined_ctx[&(*c, *seq)],
-                            Node::Leaf { .. } => unreachable!("refinement leaves are tagged"),
-                            Node::Split {
-                                splitval, gt, le, ..
-                            } => {
-                                node = if w > *splitval { gt } else { le };
-                            }
-                        }
-                    }
-                }
-                None => static_ctx[sc].expect("unrefined static context must exist"),
-            };
-            meta_context[(sc << 10) | bin] = ctx;
+    for (sc, lookup) in meta_context
+        .as_chunks_mut::<NUM_ERR_BINS>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        if let Some(sub) = refinements.get(&(sc as u8)) {
+            fill_context_range(sub, 0, 0, lookup, &|node| match node {
+                Node::Leaf {
+                    tag: LeafTag::Refined { ctx, seq },
+                    ..
+                } => refined_ctx[&(*ctx, *seq)],
+                _ => unreachable!("refinement leaves are tagged"),
+            });
+        } else {
+            // A pruned tree has no leaf for a context without tokens.
+            lookup.fill(static_ctx[sc].unwrap_or(0));
         }
     }
     meta_context
+}
+
+/// Fill a channel's contiguous property bins by following the splits once.
+fn fill_context_range(
+    node: &Node,
+    channel: usize,
+    first_bin: usize,
+    lookup: &mut [u16],
+    leaf_context: &impl Fn(&Node) -> u16,
+) {
+    if lookup.is_empty() {
+        return;
+    }
+    match node {
+        Node::Leaf { .. } => lookup.fill(leaf_context(node)),
+        Node::Split {
+            prop: 0,
+            splitval,
+            gt,
+            le,
+        } => {
+            let child = if channel as i32 > *splitval { gt } else { le };
+            fill_context_range(child, channel, first_bin, lookup, leaf_context);
+        }
+        Node::Split {
+            splitval, gt, le, ..
+        } => {
+            // Bin zero represents -512. The GT side starts at splitval + 1.
+            let boundary = splitval.saturating_add(513).max(0) as usize;
+            let left_len = boundary.saturating_sub(first_bin).min(lookup.len());
+            let (left, right) = lookup.split_at_mut(left_len);
+            fill_context_range(le, channel, first_bin, left, leaf_context);
+            fill_context_range(gt, channel, first_bin + left_len, right, leaf_context);
+        }
+    }
 }
 
 /// Everything the DC write path needs to use an MA-learned DC side.
@@ -695,8 +775,74 @@ pub(crate) struct MaDcTree {
     /// Context id per node of the MA tree (meaningful for its leaves).
     pub(crate) leaf_ctx: Vec<u32>,
     /// `(static metadata context << 10) | West bin` -> context id.
-    pub(crate) meta_context: Vec<u8>,
+    pub(crate) meta_context: Vec<u16>,
     pub(crate) num_contexts: usize,
+}
+
+/// An MA-learned tree as a `Node` subtree; `offsets[node]` is the predictor
+/// offset of each leaf (zeros for a metadata tree).
+fn ma_subtree(nodes: &[crate::ma_tree::MaNode], offsets: &[i32], i: u32, meta: bool) -> Node {
+    match nodes[i as usize] {
+        crate::ma_tree::MaNode::Split { prop, val, gt, le } => Node::Split {
+            prop: u32::from(prop),
+            splitval: val,
+            gt: Box::new(ma_subtree(nodes, offsets, gt, meta)),
+            le: Box::new(ma_subtree(nodes, offsets, le, meta)),
+        },
+        crate::ma_tree::MaNode::Leaf { pred, .. } => Node::Leaf {
+            tag: if meta {
+                LeafTag::MaMeta(i)
+            } else {
+                LeafTag::Ma(i)
+            },
+            pred,
+            offset: pack_signed(offsets[i as usize]),
+            mul_log: 0,
+            mul_bits: 0,
+        },
+    }
+}
+
+/// The DC write path's view of a tree whose DC and metadata sides are both
+/// MA-learned: context id per node of either tree (meaningful for leaves).
+pub(crate) struct MaDcMetaTree {
+    pub(crate) tokens: Vec<Token>,
+    pub(crate) dc_leaf_ctx: Vec<u32>,
+    pub(crate) meta_leaf_ctx: Vec<u32>,
+    pub(crate) num_contexts: usize,
+}
+
+/// Graft MA-learned DC and metadata subtrees under the stream-routing root
+/// and number every leaf in global BFS order.
+pub(crate) fn graft_ma_dc_meta_tree(
+    num_dc_groups: usize,
+    dc: &crate::ma_tree::LearnedTree,
+    dc_offsets: &[i32],
+    meta: &crate::ma_tree::LearnedTree,
+) -> MaDcMetaTree {
+    let meta_offsets = vec![0i32; meta.nodes.len()];
+    let root = Node::Split {
+        prop: 1,
+        splitval: 1 + num_dc_groups as i32,
+        gt: Box::new(ma_subtree(&meta.nodes, &meta_offsets, 0, true)),
+        le: Box::new(ma_subtree(&dc.nodes, dc_offsets, 0, false)),
+    };
+    let (tokens, leaves, leaf_preds) = serialize(&root);
+    let mut dc_leaf_ctx = vec![u32::MAX; dc.nodes.len()];
+    let mut meta_leaf_ctx = vec![u32::MAX; meta.nodes.len()];
+    for &(tag, ctx) in &leaves {
+        match tag {
+            LeafTag::Ma(i) => dc_leaf_ctx[i as usize] = u32::from(ctx),
+            LeafTag::MaMeta(i) => meta_leaf_ctx[i as usize] = u32::from(ctx),
+            _ => {}
+        }
+    }
+    MaDcMetaTree {
+        tokens,
+        dc_leaf_ctx,
+        meta_leaf_ctx,
+        num_contexts: leaf_preds.len(),
+    }
 }
 
 /// Graft an MA-learned DC subtree under the stream-routing root, beside the
@@ -709,28 +855,11 @@ pub(crate) fn graft_ma_dc_tree(
     meta_tokens: &[Vec<Token>],
     meta_props: &[Vec<DcProp>],
 ) -> MaDcTree {
-    fn convert(nodes: &[crate::ma_tree::MaNode], offsets: &[i32], i: u32) -> Node {
-        match nodes[i as usize] {
-            crate::ma_tree::MaNode::Split { prop, val, gt, le } => Node::Split {
-                prop: u32::from(prop),
-                splitval: val,
-                gt: Box::new(convert(nodes, offsets, gt)),
-                le: Box::new(convert(nodes, offsets, le)),
-            },
-            crate::ma_tree::MaNode::Leaf { pred, .. } => Node::Leaf {
-                tag: LeafTag::Ma(i),
-                pred,
-                offset: pack_signed(offsets[i as usize]),
-                mul_log: 0,
-                mul_bits: 0,
-            },
-        }
-    }
     let root = Node::Split {
         prop: 1,
         splitval: 1 + num_dc_groups as i32,
         gt: Box::new(refined_meta_side(meta_tokens, meta_props)),
-        le: Box::new(convert(&ma.nodes, offsets, 0)),
+        le: Box::new(ma_subtree(&ma.nodes, offsets, 0, false)),
     };
     let (tokens, leaves, leaf_preds) = serialize(&root);
     let mut leaf_ctx = vec![u32::MAX; ma.nodes.len()];
@@ -748,6 +877,33 @@ pub(crate) fn graft_ma_dc_tree(
         leaf_ctx,
         meta_context: meta_context_lookup(meta_root, &leaves),
         num_contexts: leaf_preds.len(),
+    }
+}
+
+/// Update the DC leaves of a grafted tree without changing the topology or
+/// the context IDs. Predictor and offset are independent of BFS numbering.
+pub(crate) fn rewrite_ma_dc_leaves(
+    tokens: &mut [Token],
+    dc: &crate::ma_tree::LearnedTree,
+    leaf_ctx: &[u32],
+    offsets: &[i32],
+) {
+    let mut leaf_positions = Vec::new();
+    let mut pos = 0;
+    while pos < tokens.len() {
+        if tokens[pos].value == 0 {
+            leaf_positions.push(pos + 1);
+            pos += 5;
+        } else {
+            pos += 2;
+        }
+    }
+    for (node, leaf) in dc.nodes.iter().enumerate() {
+        if let crate::ma_tree::MaNode::Leaf { pred, .. } = *leaf {
+            let pos = leaf_positions[leaf_ctx[node] as usize];
+            tokens[pos].value = pred;
+            tokens[pos + 1].value = pack_signed(offsets[node]);
+        }
     }
 }
 
@@ -804,57 +960,17 @@ fn subtree_refined_ctx(n: &Node) -> Option<u8> {
 /// Number of static metadata contexts (leaves 0..=10).
 pub(crate) const NUM_META_CONTEXTS: usize = 11;
 
-/// Single-arm stats for metadata refinement, keyed by (static context, bin).
-struct MetaStats {
-    counts: Vec<[u32; NUM_SYMBOLS]>,
-    extra: Vec<u64>,
-}
-
-impl MetaStats {
-    fn new() -> Self {
-        MetaStats {
-            counts: vec![[0u32; NUM_SYMBOLS]; NUM_META_CONTEXTS * NUM_ERR_BINS],
-            extra: vec![0u64; NUM_META_CONTEXTS * NUM_ERR_BINS],
-        }
-    }
-    #[inline]
-    fn add(&mut self, static_ctx: usize, prop: DcProp, value: u32) {
-        debug_assert!(static_ctx < NUM_META_CONTEXTS);
-        let (sym, nbits, _) = uint_encode(value);
-        let slot = static_ctx * NUM_ERR_BINS + (prop & 1023) as usize;
-        self.counts[slot][sym as usize] += 1;
-        self.extra[slot] += u64::from(nbits);
-    }
-    fn range_hist(&self, static_ctx: usize, bins: std::ops::Range<usize>) -> BoxHist {
-        let mut counts = [0u64; NUM_SYMBOLS];
-        let mut extra = 0u64;
-        for bin in bins {
-            let slot = static_ctx * NUM_ERR_BINS + bin;
-            for (dst, src) in counts.iter_mut().zip(&self.counts[slot]) {
-                *dst += u64::from(*src);
-            }
-            extra += self.extra[slot];
-        }
-        let total = counts.iter().sum();
-        BoxHist {
-            counts,
-            extra,
-            total,
-        }
-    }
-}
-
 /// Cap on extra contexts the metadata refinement may add.
 const MAX_META_EXTRA_LEAVES: usize = 12;
 
 /// Replace static metadata leaves with learned West-property refinements
 /// where the split gain clears the same bar as the DC learner.
-fn refine_meta(meta_side: Node, stats: &MetaStats) -> Node {
+fn refine_meta(meta_side: Node, stats: &PrefixHistograms) -> Node {
     let mut extra_leaves = MAX_META_EXTRA_LEAVES;
     refine_meta_node(meta_side, stats, &mut extra_leaves)
 }
 
-fn refine_meta_node(node: Node, stats: &MetaStats, extra: &mut usize) -> Node {
+fn refine_meta_node(node: Node, stats: &PrefixHistograms, extra: &mut usize) -> Node {
     match node {
         Node::Split {
             prop,
@@ -901,7 +1017,7 @@ fn refine_meta_node(node: Node, stats: &MetaStats, extra: &mut usize) -> Node {
 }
 
 fn refine_leaf(
-    stats: &MetaStats,
+    stats: &PrefixHistograms,
     static_ctx: u8,
     template: (u32, u32, u32, u32),
     bins: std::ops::Range<usize>,
@@ -923,40 +1039,35 @@ fn refine_leaf(
         *seq += 1;
         leaf
     };
-    let base = stats.range_hist(static_ctx as usize, bins.clone());
-    if *extra == 0 || base.total < MIN_SPLIT_POPULATION {
+    let static_ctx_idx = usize::from(static_ctx);
+    let (high, low) = stats.range(static_ctx_idx, &bins);
+    let population = high.total - low.total;
+    if *extra == 0 || population < MIN_SPLIT_POPULATION {
         return make_leaf(seq);
     }
 
-    // Population-quantile candidate boundaries over the West bins.
-    let mut cum = vec![0u64; bins.len() + 1];
-    for (k, bin) in bins.clone().enumerate() {
-        let slot = static_ctx as usize * NUM_ERR_BINS + bin;
-        let n: u64 = stats.counts[slot].iter().map(|&c| u64::from(c)).sum();
-        cum[k + 1] = cum[k] + n;
-    }
-    let total = *cum.last().unwrap();
+    // Select boundaries on the cumulative population in this context.
+    let base_slot = static_ctx_idx * NUM_ERR_BINS;
+    let prefix = &stats.bins[base_slot + bins.start..base_slot + bins.end];
     let mut candidates: Vec<usize> = (1..=32u64)
         .map(|q| {
-            let target = total * q / 33;
-            bins.start + cum.partition_point(|&c| c <= target).saturating_sub(1)
+            let target = low.total + population * q / 33;
+            bins.start + prefix.partition_point(|&i| stats.rows[usize::from(i)].total <= target)
         })
         .filter(|&b| b > bins.start && b < bins.end)
         .collect();
-    candidates.sort_unstable();
     candidates.dedup();
 
+    let mut base = BoxHist::default();
+    base.add_range(stats, static_ctx_idx, &bins);
     let base_cost = base.cost();
     let mut best: Option<(f64, usize)> = None;
     for boundary in candidates {
-        let gain = base_cost
-            - stats
-                .range_hist(static_ctx as usize, bins.start..boundary)
-                .cost()
-            - stats
-                .range_hist(static_ctx as usize, boundary..bins.end)
-                .cost()
-            - SPLIT_COST_BITS * SPLIT_GAIN_MARGIN;
+        let mut low = BoxHist::default();
+        low.add_range(stats, static_ctx_idx, &(bins.start..boundary));
+        let mut high = BoxHist::default();
+        high.add_range(stats, static_ctx_idx, &(boundary..bins.end));
+        let gain = base_cost - low.cost() - high.cost() - SPLIT_COST_BITS * SPLIT_GAIN_MARGIN;
         if gain > 0.0 && best.is_none_or(|(g, _)| gain > g) {
             best = Some((gain, boundary));
         }
@@ -1021,13 +1132,13 @@ pub(crate) fn median_leaf_offsets(tokens: &[Vec<Token>], num_contexts: usize) ->
         .collect()
 }
 
-/// Subtract each token's context offset from its residual.
-pub(crate) fn apply_leaf_offsets(tokens: &mut [Vec<Token>], offsets: &[i32]) {
-    for t in tokens.iter_mut().flatten() {
-        let off = offsets[t.context as usize];
-        if off != 0 {
-            t.value = pack_signed(unpack_signed(t.value) - off);
-        }
+/// Subtract an offset from a packed DC residual.
+#[inline]
+pub(crate) fn offset_dc_residual(value: u32, offset: i32) -> u32 {
+    if offset == 0 {
+        value
+    } else {
+        pack_signed(unpack_signed(value) - offset)
     }
 }
 
@@ -1035,80 +1146,94 @@ pub(crate) fn apply_leaf_offsets(tokens: &mut [Vec<Token>], offsets: &[i32]) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn fixed_dc_tree_shrinks_with_the_image() {
-        let dc_leaves = |samples: usize| {
-            let tree = fixed_wp_dc_tree(1, samples).unwrap();
-            let mut ctx: Vec<u8> = (0..NUM_ERR_BINS).map(|b| tree.dc_context[b]).collect();
-            ctx.dedup();
-            ctx.len()
-        };
-        // libjxl's MakeFixedTree: one leaf at 64x64, a single split at 2^12.
-        assert_eq!(dc_leaves(8 * 8 * 3), 1);
-        assert_eq!(dc_leaves(1 << 12), 2);
-        assert!(dc_leaves(1 << 13) > 2);
-        // Full size is the static tree, which needs no rebuilding.
-        assert!(fixed_wp_dc_tree(1, 1 << 14).is_none());
-    }
     use crate::static_entropy_codes::K_GRADIENT_CONTEXT_LUT;
 
     #[test]
-    fn prefix_histograms_match_direct_ranges() {
-        let mut stats = CellStats::new();
-        for arm in 0..2 {
-            for ch in 0..NUM_CHANNELS {
-                for bin in [0, 1, 17, 511, 512, 900, 1023] {
-                    for i in 0..=(arm + ch + bin % 3) {
-                        stats.add(arm, dc_prop(ch, bin), (bin + 31 * i + 7 * ch) as u32);
+    fn rewriting_dc_leaves_matches_a_fresh_graft() {
+        use crate::ma_tree::{LearnedTree, MaNode};
+
+        let original = LearnedTree {
+            nodes: vec![
+                MaNode::Split {
+                    prop: 0,
+                    val: 1,
+                    gt: 2,
+                    le: 1,
+                },
+                MaNode::Leaf { pred: 6, offset: 0 },
+                MaNode::Leaf { pred: 5, offset: 0 },
+            ],
+            est_bits: 0.0,
+            flat_bits: 0.0,
+        };
+        let mut repicked = original.clone();
+        repicked.nodes[1] = MaNode::Leaf { pred: 3, offset: 0 };
+        let offsets = [0, -2, 7];
+        let values = |tokens: Vec<Token>| {
+            tokens
+                .into_iter()
+                .map(|t| (t.context, t.value))
+                .collect::<Vec<_>>()
+        };
+
+        let mut base = graft_ma_dc_tree(2, &original, &[0; 3], &[], &[]);
+        let expected = graft_ma_dc_tree(2, &repicked, &offsets, &[], &[]);
+        rewrite_ma_dc_leaves(&mut base.tokens, &repicked, &base.leaf_ctx, &offsets);
+        assert_eq!(values(base.tokens), values(expected.tokens));
+        assert_eq!(base.leaf_ctx, expected.leaf_ctx);
+        assert_eq!(base.meta_context, expected.meta_context);
+
+        let mut base = graft_ma_dc_meta_tree(2, &original, &[0; 3], &original);
+        let expected = graft_ma_dc_meta_tree(2, &repicked, &offsets, &original);
+        rewrite_ma_dc_leaves(&mut base.tokens, &repicked, &base.dc_leaf_ctx, &offsets);
+        assert_eq!(values(base.tokens), values(expected.tokens));
+        assert_eq!(base.dc_leaf_ctx, expected.dc_leaf_ctx);
+        assert_eq!(base.meta_leaf_ctx, expected.meta_leaf_ctx);
+    }
+
+    #[test]
+    fn sparse_prefix_histograms_match_token_counts_over_empty_bins() {
+        let tokens = [
+            (0, 1023, u32::MAX),
+            (0, 0, 2),
+            (1, 0, 13),
+            (0, 534, 70),
+            (1, 49, 0),
+            (0, 0, 2),
+        ];
+        let mut stats = PrefixHistograms::new(3);
+        for (context, bin, value) in tokens {
+            stats.add(context, bin, value);
+        }
+        stats.make_prefix_sums();
+        assert_eq!(stats.rows.len(), 6);
+        for context in 0..3 {
+            for bins in [
+                0..1,
+                0..NUM_ERR_BINS,
+                1..534,
+                48..535,
+                535..1023,
+                1023..1024,
+            ] {
+                let mut expected = BoxHist::default();
+                for (ctx, bin, value) in tokens {
+                    if ctx == context && bins.contains(&bin) {
+                        let (sym, raw, _) = uint_encode(value);
+                        expected.counts[sym as usize] += 1;
+                        expected.symbols = expected.symbols.max(sym as usize + 1);
+                        expected.extra += u64::from(raw);
+                        expected.total += 1;
                     }
                 }
+
+                let mut gathered = BoxHist::default();
+                gathered.add_range(&stats, context, &bins);
+                assert_eq!(gathered.counts, expected.counts);
+                assert_eq!(gathered.total, expected.total);
+                assert_eq!(gathered.extra, expected.extra);
+                assert_eq!(gathered.cost().to_bits(), expected.cost().to_bits());
             }
-        }
-
-        let boxes = [
-            LearnBox {
-                ch: 0..NUM_CHANNELS,
-                bins: 0..NUM_ERR_BINS,
-            },
-            LearnBox {
-                ch: 1..3,
-                bins: 1..513,
-            },
-            LearnBox {
-                ch: 0..1,
-                bins: 512..1024,
-            },
-        ];
-        let stats_ref = &stats;
-        let expected: Vec<_> = (0..2)
-            .flat_map(|arm| {
-                boxes.iter().map(move |b| {
-                    let mut counts = [0u64; NUM_SYMBOLS];
-                    let mut extra = 0u64;
-                    for ch in b.ch.clone() {
-                        for bin in b.bins.clone() {
-                            let slot = CellStats::slot(arm, ch, bin);
-                            for (dst, &src) in counts.iter_mut().zip(&stats_ref.counts[slot]) {
-                                *dst += src;
-                            }
-                            extra += stats_ref.extra[slot];
-                        }
-                    }
-                    let total = counts.iter().sum();
-                    (counts, extra, total)
-                })
-            })
-            .collect();
-
-        stats.make_prefix_sums();
-        for ((arm, b), (counts, extra, total)) in (0..2)
-            .flat_map(|arm| boxes.iter().map(move |b| (arm, b)))
-            .zip(expected)
-        {
-            let actual = BoxHist::gather(&stats, arm, b);
-            assert_eq!(actual.counts, counts);
-            assert_eq!(actual.extra, extra);
-            assert_eq!(actual.total, total);
         }
     }
 
@@ -1124,7 +1249,7 @@ mod tests {
         }
         // Static leaves keep their identity numbering in a pure round trip.
         for (tag, ctx) in &leaves {
-            assert_eq!(*tag, LeafTag::Static(*ctx));
+            assert_eq!(*tag, LeafTag::Static(*ctx as u8));
         }
     }
 
@@ -1268,10 +1393,10 @@ mod tests {
             9 | 15 => 1,
             _ => 1,
         });
-        let meta_ctxs: std::collections::HashSet<u8> =
+        let meta_ctxs: std::collections::HashSet<u16> =
             learned.meta_context.iter().copied().collect();
         assert!(
-            meta_ctxs.contains(&(meta_ctx as u8)),
+            meta_ctxs.contains(&(meta_ctx as u16)),
             "metadata walk landed outside the remapped metadata contexts"
         );
         // The synthetic QF stream must have been split on West: the two West

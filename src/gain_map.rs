@@ -256,7 +256,7 @@ impl GainMap {
         self
     }
 
-    fn validate(&self) -> Result<(), EncodeError> {
+    pub(crate) fn validate(&self) -> Result<(), EncodeError> {
         if self.width == 0 || self.height == 0 {
             return Err(EncodeError::GainMap("gain map dimensions must be non-zero"));
         }
@@ -322,12 +322,21 @@ pub(crate) fn encode_gain_map(base: &EncodeConfig) -> Result<Option<EncodedGainM
         brotli_compression: None,
         orientation: base.orientation,
         lossless: gm.lossless,
+        lossless_slow_region_policy: false,
+        lossless_extraslow_region_policy: false,
         fill_invisible: base.fill_invisible,
         alpha_distance: None,
+        function_fields: false,
+        function_fields_portable: false,
         progressive: false,
         patches: base.patches,
+        patches_lite: base.patches_lite,
+        lossy_fallback: base.lossy_fallback,
+        patch_epf: false,
         #[cfg(feature = "splines")]
         splines: false,
+        #[cfg(feature = "splines")]
+        edge_splines: false,
         #[cfg(feature = "splines")]
         dots: false,
         progressive_passes: None,
@@ -340,9 +349,14 @@ pub(crate) fn encode_gain_map(base: &EncodeConfig) -> Result<Option<EncodedGainM
         speed: base.speed,
         arbiter: base.arbiter,
         decoding_speed: base.decoding_speed,
+        near_lossless: 0,
+        upsampling: false,
         lossy_modular: base.lossy_modular,
+        modular_vertical_first: base.modular_vertical_first,
         ink_layer: false,
         vector_layers: false,
+        crop_frames: false,
+        glyph_templates: false,
         progressive_dc: false,
         progressive_dc_levels: None,
         group_order: crate::GroupOrder::Scanline,
@@ -350,6 +364,9 @@ pub(crate) fn encode_gain_map(base: &EncodeConfig) -> Result<Option<EncodedGainM
         gain_map: None,
         grain: crate::Grain::Off,
         coding_transform: crate::CodingTransform::Xyb,
+        templates_active: false,
+        templates_ground_only: false,
+        template_probe: None,
     };
 
     let (w, h) = (gm.width, gm.height);
@@ -383,7 +400,7 @@ pub(crate) fn encode_gain_map(base: &EncodeConfig) -> Result<Option<EncodedGainM
 }
 
 /// JXL signature box that opens every container file.
-static CONTAINER_SIGNATURE: [u8; 12] = [
+pub(crate) static CONTAINER_SIGNATURE: [u8; 12] = [
     0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
 ];
 
@@ -391,7 +408,7 @@ static CONTAINER_SIGNATURE: [u8; 12] = [
 /// returned as is; a container is scanned for its `jxlc` box and the level
 /// declared by `jxll` (the encoder only wraps when level 10 is required, or
 /// for metadata boxes, which the gain map config never requests).
-fn strip_container(bytes: Vec<u8>) -> Result<(Vec<u8>, bool), EncodeError> {
+pub(crate) fn strip_container(bytes: Vec<u8>) -> Result<(Vec<u8>, bool), EncodeError> {
     if !bytes.starts_with(&CONTAINER_SIGNATURE) {
         return Ok((bytes, false));
     }

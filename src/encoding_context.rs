@@ -29,6 +29,7 @@
 
 use crate::afv;
 use crate::quant_weights::DequantMatrices;
+use crate::simd::scaled_add::{AddScaledFn, selected_add_scaled_fn};
 use crate::thread_pool::ThreadPool;
 use crate::{
     Speed, ac_strategy, adaptive_quant, color_correlation, dct, frame, group, inflated_cost, xyb,
@@ -59,17 +60,24 @@ pub(crate) enum FrameRole {
     /// The only frame.
     #[default]
     Last,
-    /// First frame, saved to reference slot 0 after the colour transform;
+    /// First frame, saved to reference slot 0 after the color transform;
     /// the ink frame is blended over it.
     SavedFirst,
+    /// Last frame whose extra channel and color are added to the frame saved
+    /// in slot 0, whose color is black.
+    LastExtraAdd,
 }
 
 pub(crate) struct EncodingContext {
     pub(crate) thread_pool: ThreadPool,
     pub(crate) speed: Speed,
     pub(crate) frame_role: FrameRole,
+    /// The saved first frame is the base of a crop stack: a whole image
+    /// with some rectangles filled flat, not an ink stack's base.
+    pub(crate) crop_base: bool,
     /// Lossy arm selection from the public config
     pub(crate) lossy_modular: crate::LossyModular,
+    pub(crate) modular_vertical_first: bool,
     /// Code VarDCT frames' DC as a separate DC frame (see
     /// `EncodeConfig::progressive_dc`).
     pub(crate) progressive_dc: bool,
@@ -85,22 +93,22 @@ pub(crate) struct EncodingContext {
     /// Experimental spline coding (see `EncodeConfig::splines`).
     #[cfg(feature = "splines")]
     pub(crate) splines: bool,
+    #[cfg(feature = "splines")]
+    pub(crate) edge_splines: bool,
+    /// Bits an edge pair's side cost must be outsaved by, as a multiple
+    /// (see `splines::edge_select`).
+    #[cfg(feature = "splines")]
+    pub(crate) edge_side_margin: f64,
     /// Experimental bright/dark dot coding (see `EncodeConfig::dots`).
     #[cfg(feature = "splines")]
     pub(crate) dots: bool,
     #[cfg(feature = "splines")]
-    pub(crate) spline_continuous_idct: crate::splines::ContinuousIdctFn,
-    #[cfg(feature = "splines")]
-    pub(crate) spline_render_row: crate::splines::RenderRowFn,
-    #[cfg(feature = "splines")]
-    pub(crate) spline_distance: crate::splines::SegmentDistanceFn,
-    #[cfg(feature = "splines")]
-    pub(crate) spline_ridge_row: crate::splines::RidgeRowFn,
+    pub(crate) spline_kernels: &'static crate::splines::SplinesContext,
     pub(crate) xyb: xyb::XybMatrix,
     /// Color transform of lossy VarDCT frames.
     pub(crate) coding: crate::coding::CodingTransform,
     /// Per-channel AC dequantization the header signals for `xyb` and `coding`.
-    dequant_bias: [crate::group::DequantBias; 3],
+    dequant_bias: [group::DequantBias; 3],
     /// Resolved EPF channel scales; `None` uses the spec XYB weights.
     pub(crate) epf_channel_scale: Option<[f32; 3]>,
     /// Tables of the non-XYB frame, resolved from its coded planes; unset
@@ -115,14 +123,77 @@ pub(crate) struct EncodingContext {
     /// Lattice step of the extra channel (1 = lossless); the plane must be
     /// snapped with `modular::snap_to_lattice` first.
     pub(crate) extra_step: u32,
+    /// The extra channel is CMYK's black plate (stored inverted: 0 = full
+    /// ink), whose no-ink value must survive a lossy palette exactly.
+    pub(crate) extra_black: bool,
     /// Squeeze-quantize the extra channel at this luma-quantizer distance
     /// (0 = off; takes precedence over `extra_step`).
     pub(crate) extra_squeeze_distance: f32,
     /// Learned MA trees for the squeezed extra channel.
     pub(crate) extra_learned_trees: bool,
+    /// The learned frame-wide tree of a losslessly coded extra channel, at
+    /// this budget; None keeps the fixed per-group coding.
+    pub(crate) extra_plane_tree: Option<crate::lossless::PlaneTreeBudget>,
+    /// Fixed context trees (neighbor-activity splits, Zero prediction of the
+    /// residuals) instead of one Gradient leaf per squeezed channel.
+    pub(crate) extra_context_trees: bool,
+    /// Permit repeated coverage masks to use their own patch atlas. Follows
+    /// the public patch setting; exact extra-channel coding is independent.
+    pub(crate) alpha_patches: bool,
+    /// Fit the edge-preserving filter with glyph patches included.
+    pub(crate) patch_epf: bool,
+    /// Later frames over this saved base frame (ink or crop frames), for
+    /// the edge-preserving filter fit (see `EncodeConfig::patch_epf`).
+    pub(crate) epf_overlay: Option<crate::epf_filter::EpfOverlay>,
+    /// The page of flat art the frame copies its ground from (see
+    /// `palette_base`): written ahead of the frame, which takes no other
+    /// patches.
+    pub(crate) patch_page: Option<crate::patches::PatchPage>,
+    /// Glyphs recurring over different backgrounds share one blend-above
+    /// template (color and coverage) in frames that carry an 8-bit alpha
+    /// channel (see `EncodeConfig::glyph_templates`).
+    pub(crate) glyph_templates: bool,
+    /// Patches were turned on by the speed tier's lite default
+    /// (`Effort::patches_lite_default`): no lattice search, and unrepeated
+    /// glyphs race only in frames that have repeated ones.
+    pub(crate) patch_lite: bool,
+    /// Receives the most atlas area (pixels) any glyph search's templates
+    /// would save over exact patches.
+    pub(crate) template_probe: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// The probe counts only frames whose glyphs sit on smooth ground (see
+    /// `EncodeConfig::templates_ground_only`).
+    pub(crate) template_ground_only: bool,
+    /// A glyph search of this encode found the frame to be smooth ground
+    /// under its ink (see `patches::glyphs`).
+    pub(crate) smooth_ground: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Native coherent extra-channel function fields.
+    pub(crate) function_fields: bool,
+    /// Function fields may use a second frame (function base + residual).
+    /// libjxl cannot blend onto a saved frame when the image carries an ICC
+    /// profile (djxl fails to decode; jxl-rs accepts it), so those images
+    /// keep to single-frame functions.
+    pub(crate) function_fields_layered: bool,
+    /// Gate function fields with SSIMULACRA2 and CVVDP instead of the proxy:
+    /// the slowest tier, on SDR sRGB input (what their composites assume).
+    pub(crate) function_fields_exact: bool,
+    /// Code a function's coordinate plane directly under one Palette instead
+    /// of through a second Palette with explicit deltas, which jxl-oxide 0.12
+    /// cannot read.
+    pub(crate) function_fields_portable: bool,
     /// XYB rendition of a non-XYB frame. Adaptive quantization reads its
     /// luma instead of the coded planes.
     pub(crate) aq_source: std::sync::OnceLock<crate::image::Image3F>,
+    /// Per-block quant-field multipliers from the frame's alpha (blocks per
+    /// row, row-major factors): color under low alpha is coarser.
+    pub(crate) alpha_aq: std::sync::OnceLock<(usize, Vec<f32>)>,
+    /// The frame's opacity for the closed-loop judges (`ExtraSlow`): their
+    /// errors count as much as the composite shows them.
+    #[cfg(feature = "extraslow")]
+    pub(crate) judge_alpha: std::sync::OnceLock<crate::ssimulacra2::JudgeAlpha>,
+    /// Coverage (0..1) of the layer blended over this frame, per pixel: the
+    /// final image shows `1 - coverage` of this frame's colors.
+    #[cfg(feature = "splines")]
+    pub(crate) overlay_coverage: Option<Vec<f32>>,
     /// Cached with the matrix, including a later adaptive yellow selection.
     channel_weights: [f32; 3],
     /// Transform-merge knobs resolved at this encodes distance.
@@ -141,6 +212,15 @@ pub(crate) struct EncodingContext {
     /// Set once per frame (post-XYB, before any table use) by the
     /// chroma-saturation gate in `frame::encode_frame`.
     chroma_heavy: std::sync::atomic::AtomicBool,
+    /// Luma gradient density of the frame (mean |∇Y| per sampled pixel pair,
+    /// `frame::chroma`); gates the ExtraSlow selection-scale race.
+    luma_texture: std::sync::atomic::AtomicU32,
+    /// Selection-only table sets (16/32 family scaled) in force while a
+    /// transform-selection race arm sets up its DC groups; `None` otherwise.
+    /// Only immutable, process-lifetime sets from `selection_sets` are stored;
+    /// null restores the coding tables. Readers never modify the pointee.
+    #[cfg(feature = "extraslow")]
+    selection_tables: std::sync::atomic::AtomicPtr<[&'static DequantMatrices; 4]>,
     point_chroma: std::sync::atomic::AtomicBool,
     x_heavy: std::sync::atomic::AtomicBool,
     pair_b_fine: std::sync::atomic::AtomicBool,
@@ -169,15 +249,14 @@ pub(crate) struct EncodingContext {
     pub(crate) quantize_dc_i32: group::QuantizeDcI32Fn,
     pub(crate) quantize_dc_cfl_i32: group::QuantizeDcCflI32Fn,
     pub(crate) dc_rows: crate::dc_ops::DcRowKernels,
+    pub(crate) add_scaled: AddScaledFn,
     pub(crate) apply_cfl: ac_strategy::ApplyCflFn,
     pub(crate) mosaic_seam_stats: crate::mosaic_seam::MosaicSeamStatsFn,
-    pub(crate) gradient_region_stats: ac_strategy::GradientRegionStatsFn,
-    pub(crate) gradient_region_stats_with_chroma: ac_strategy::GradientRegionStatsFn,
     pub(crate) cfl_regression: color_correlation::CflRegressionFn,
     pub(crate) cfl_rdo_block: color_correlation::CflRdoBlockFn,
     pub(crate) cfl_rdo_refill: color_correlation::CflRdoRefillFn,
     pub(crate) cfl_rdo_stats: color_correlation::CflRdoStatsFn,
-    pub(crate) cfl_rd_cost: color_correlation::CflRdCostFn,
+    pub(crate) cfl_rd_costs: color_correlation::CflRdCostsFn,
     pub(crate) noise_kernels: crate::noise::NoiseKernels,
     pub(crate) chroma_gradient_sums: frame::ChromaGradientSumsFn,
     pub(crate) fill_ytob_row: color_correlation::FillYtobRowFn,
@@ -198,8 +277,11 @@ pub(crate) struct EncodingContext {
     pub(crate) dct64x64: &'static dct::DctFn<64, 64, 4096>,
     pub(crate) dct64x32: &'static dct::DctFn<32, 64, 2048>,
     pub(crate) dct32x64: &'static dct::DctFn<64, 32, 2048>,
+    #[cfg(feature = "extraslow")]
     pub(crate) dct128x128: &'static dct::DctFn<128, 128, 16384>,
+    #[cfg(feature = "extraslow")]
     pub(crate) dct128x64: &'static dct::DctFn<64, 128, 8192>,
+    #[cfg(feature = "extraslow")]
     pub(crate) dct64x128: &'static dct::DctFn<128, 64, 8192>,
     pub(crate) dct32x16: &'static dct::DctFn<16, 32, 512>,
     pub(crate) dct16x32: &'static dct::DctFn<32, 16, 512>,
@@ -212,8 +294,11 @@ pub(crate) struct EncodingContext {
     pub(crate) dc_from_dct64x64: dct::DcFromDct64x64Fn,
     pub(crate) dc_from_dct64x32: dct::DcFromDct64x32Fn,
     pub(crate) dc_from_dct32x64: dct::DcFromDct32x64Fn,
+    #[cfg(feature = "extraslow")]
     pub(crate) dc_from_dct128x128: dct::DcFromDct128x128Fn,
+    #[cfg(feature = "extraslow")]
     pub(crate) dc_from_dct128x64: dct::DcFromDct128x64Fn,
+    #[cfg(feature = "extraslow")]
     pub(crate) dc_from_dct64x128: dct::DcFromDct64x128Fn,
     pub(crate) afv0: afv::AfvFn,
     pub(crate) afv1: afv::AfvFn,
@@ -237,6 +322,12 @@ impl EncodingContext {
         );
         if let Some(&plain) = plain {
             plain
+        } else if let Some(sets) = self.selection_matrices()
+            && !self.x_heavy.load(Relaxed)
+            && self.point_chroma_hq_matrices().is_none()
+        {
+            sets[usize::from(self.chroma_heavy.load(Relaxed))
+                + 2 * usize::from(self.pair_b_fine.load(Relaxed))]
         } else if self.x_heavy.load(Relaxed) {
             self.x_heavy_matrices
         } else if let Some(matrices) = self.point_chroma_hq_matrices() {
@@ -251,6 +342,24 @@ impl EncodingContext {
                 (false, true) => self.pair_b_matrices,
                 (false, false) => self.base_matrices,
             }
+        }
+    }
+
+    #[inline]
+    fn selection_matrices(&self) -> Option<&'static [&'static DequantMatrices; 4]> {
+        #[cfg(feature = "extraslow")]
+        {
+            let sets = self
+                .selection_tables
+                .load(std::sync::atomic::Ordering::Acquire);
+            // SAFETY: set_selection_family publishes only immutable, leaked
+            // table sets with release ordering. They remain valid even after
+            // another set is published or the override is cleared.
+            unsafe { sets.as_ref() }
+        }
+        #[cfg(not(feature = "extraslow"))]
+        {
+            None
         }
     }
 
@@ -278,6 +387,42 @@ impl EncodingContext {
     pub(crate) fn set_pair_b_fine(&self, fine: bool) {
         self.pair_b_fine
             .store(fine, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Scale the 16/32 family tables seen by transform selection by `family`
+    /// (`None` restores the coding tables). Coding, header accounting and
+    /// signalling always use the coding tables.
+    #[cfg(feature = "extraslow")]
+    pub(crate) fn set_selection_family(&self, distance: f32, family: Option<f32>) {
+        let effort = self.speed.effort();
+        let sets = family.filter(|&f| f != 1.0).map(|f| {
+            DequantMatrices::selection_sets(
+                distance,
+                self.arbiter,
+                effort.rectangles,
+                effort.layout_retile && !effort.layout_loop(),
+                f,
+            )
+        });
+        self.selection_tables.store(
+            sets.map_or(std::ptr::null_mut(), |sets| {
+                std::ptr::from_ref(sets).cast_mut()
+            }),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    pub(crate) fn set_luma_texture(&self, stat: f32) {
+        self.luma_texture
+            .store(stat.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn luma_texture(&self) -> f32 {
+        f32::from_bits(self.luma_texture.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(crate) fn chroma_heavy(&self) -> bool {
+        self.chroma_heavy.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn set_chroma_heavy(&self, heavy: bool) {
@@ -328,6 +473,7 @@ impl EncodingContext {
             .fetch_max(scale.clamp(2, 7), std::sync::atomic::Ordering::Relaxed);
     }
 
+    #[cfg(feature = "extraslow")]
     /// Frame-level race result: replaces the gate-raised scale.
     pub(crate) fn set_b_qm_scale(&self, scale: u32) {
         self.b_qm_scale
@@ -373,6 +519,7 @@ impl EncodingContext {
             #[cfg(feature = "splines")]
             {
                 self.splines = false;
+                self.edge_splines = false;
                 self.dots = false;
             }
         }
@@ -388,20 +535,20 @@ impl EncodingContext {
                 self.arbiter,
                 self.coding,
                 self.coding.plane_scale(coded),
-                effort.layout_retile && !effort.layout_loop,
+                effort.layout_retile && !effort.layout_loop(),
             )
         });
     }
 
     /// The frame's chroma-from-luma parameters.
     #[inline]
-    pub(crate) fn cfl_frame(&self) -> crate::color_correlation::CflFrame {
+    pub(crate) fn cfl_frame(&self) -> color_correlation::CflFrame {
         use std::sync::atomic::Ordering::Relaxed;
         let [x, b, f] = self
             .cfl_frame
             .each_ref()
             .map(|v| f32::from_bits(v.load(Relaxed)));
-        crate::color_correlation::CflFrame {
+        color_correlation::CflFrame {
             base_x: x,
             base_b: b,
             color_factor: f,
@@ -482,7 +629,7 @@ impl EncodingContext {
         let dc_from_dct = dct::selected_dc_from_dct_methods();
         let afv = afv::selected_afv_methods();
         let effort = speed.effort();
-        let retile = effort.layout_retile && !effort.layout_loop;
+        let retile = effort.layout_retile && !effort.layout_loop();
         let base_matrices = if effort.rectangles {
             DequantMatrices::new(distance, arbiter, retile)
         } else {
@@ -492,7 +639,9 @@ impl EncodingContext {
             thread_pool: ThreadPool::new(num_threads),
             speed,
             frame_role: FrameRole::Last,
+            crop_base: false,
             lossy_modular: crate::LossyModular::Off,
+            modular_vertical_first: false,
             progressive_dc: false,
             progressive_dc_levels: None,
             group_order: crate::GroupOrder::Scanline,
@@ -501,10 +650,14 @@ impl EncodingContext {
             #[cfg(feature = "splines")]
             splines: false,
             #[cfg(feature = "splines")]
+            edge_splines: false,
+            #[cfg(feature = "splines")]
+            edge_side_margin: crate::splines::EDGE_SIDE_MARGIN,
+            #[cfg(feature = "splines")]
             dots: false,
             xyb,
             coding: crate::coding::CodingTransform::Xyb,
-            dequant_bias: crate::group::DequantBias::channels(!xyb.is_decoder_default()),
+            dequant_bias: group::DequantBias::channels(!xyb.is_decoder_default()),
             epf_channel_scale: None,
             plain_matrices: std::sync::OnceLock::new(),
             plain_distance: 0.0,
@@ -514,11 +667,32 @@ impl EncodingContext {
                 std::sync::atomic::AtomicU32::new(84.0f32.to_bits()),
             ],
             aq_source: std::sync::OnceLock::new(),
+            alpha_aq: std::sync::OnceLock::new(),
+            #[cfg(feature = "extraslow")]
+            judge_alpha: std::sync::OnceLock::new(),
+            #[cfg(feature = "splines")]
+            overlay_coverage: None,
             extra_step: 1,
+            extra_black: false,
             extra_squeeze_distance: 0.0,
             extra_learned_trees: false,
+            extra_plane_tree: None,
+            extra_context_trees: false,
+            alpha_patches: false,
+            patch_epf: false,
+            epf_overlay: None,
+            patch_page: None,
+            glyph_templates: false,
+            patch_lite: false,
+            template_probe: None,
+            template_ground_only: false,
+            smooth_ground: Default::default(),
+            function_fields: false,
+            function_fields_layered: false,
+            function_fields_exact: false,
+            function_fields_portable: false,
             channel_weights: channel_weights_for_bias(xyb.fwd[8], distance),
-            merge: ac_strategy::MergeTuning::new(distance, arbiter),
+            merge: ac_strategy::MergeTuning::new(distance, arbiter, speed),
             learned_rate: false,
             base_matrices,
             point_chroma_hq_matrices: (effort.chroma_policy
@@ -543,6 +717,9 @@ impl EncodingContext {
                 DequantMatrices::new(0.0, arbiter, retile)
             },
             chroma_heavy: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "extraslow")]
+            selection_tables: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            luma_texture: std::sync::atomic::AtomicU32::new(0),
             point_chroma: std::sync::atomic::AtomicBool::new(false),
             x_heavy: std::sync::atomic::AtomicBool::new(false),
             pair_b_fine: std::sync::atomic::AtomicBool::new(false),
@@ -551,13 +728,7 @@ impl EncodingContext {
             b_qm_scale: std::sync::atomic::AtomicU32::new(2),
             x_qm_scale_floor: std::sync::atomic::AtomicU32::new(2),
             #[cfg(feature = "splines")]
-            spline_continuous_idct: crate::splines::select_continuous_idct_fn(),
-            #[cfg(feature = "splines")]
-            spline_render_row: crate::splines::select_render_row_fn(),
-            #[cfg(feature = "splines")]
-            spline_distance: crate::splines::select_segment_distance_fn(),
-            #[cfg(feature = "splines")]
-            spline_ridge_row: crate::splines::select_ridge_row_fn(),
+            spline_kernels: crate::splines::SplinesContext::get(),
             to_xyb_band: xyb::selected_to_xyb_band_fn(),
             round_lattice_pow2: xyb::selected_round_lattice_pow2_fn(),
             fill_quant_field: adaptive_quant::selected_fill_quant_field_fn(),
@@ -567,8 +738,6 @@ impl EncodingContext {
             recon_luma_phase: inflated_cost::select_recon_luma_phase_fn(),
             recon_chroma_phase: inflated_cost::select_recon_chroma_phase_fn(),
             recon_error_kernels: inflated_cost::ReconErrorKernels {
-                gradient_energy: inflated_cost::select_error_gradient_energy_fn(),
-                gradient_peak_energy: inflated_cost::select_error_gradient_peak_energy_fn(),
                 combine: inflated_cost::select_combine_error_fn(),
                 rgb_hue_chroma_edge_loss: inflated_cost::select_rgb_hue_chroma_edge_loss_fn(),
             },
@@ -579,16 +748,14 @@ impl EncodingContext {
             quantize_dc_i32: quantize_dc.quantize_i32,
             quantize_dc_cfl_i32: quantize_dc.quantize_cfl_i32,
             dc_rows: crate::dc_ops::selected_dc_row_kernels(),
+            add_scaled: selected_add_scaled_fn(),
             apply_cfl: ac_strategy::selected_apply_cfl_fn(),
             mosaic_seam_stats: crate::mosaic_seam::select_mosaic_seam_stats_fn(),
-            gradient_region_stats: ac_strategy::select_gradient_region_stats_fn(),
-            gradient_region_stats_with_chroma:
-                ac_strategy::select_gradient_region_stats_with_chroma_fn(),
             cfl_regression: color_correlation::selected_cfl_regression_fn(),
             cfl_rdo_block: color_correlation::selected_cfl_rdo_block_fn(),
             cfl_rdo_refill: color_correlation::selected_cfl_rdo_refill_fn(),
             cfl_rdo_stats: color_correlation::selected_cfl_rdo_stats_fn(),
-            cfl_rd_cost: color_correlation::selected_cfl_rd_cost_fn(),
+            cfl_rd_costs: color_correlation::selected_cfl_rd_costs_fn(),
             noise_kernels: crate::noise::selected_noise_kernels(),
             chroma_gradient_sums: frame::selected_chroma_gradient_sums_fn(),
             fill_ytob_row: color_correlation::selected_fill_ytob_row_fn(),
@@ -609,8 +776,11 @@ impl EncodingContext {
             dct64x64: dct::selected_dct64x64(),
             dct64x32: dct::selected_dct64x32(),
             dct32x64: dct::selected_dct32x64(),
+            #[cfg(feature = "extraslow")]
             dct128x128: crate::dct128::selected_dct128x128(),
+            #[cfg(feature = "extraslow")]
             dct128x64: crate::dct128::selected_dct128x64(),
+            #[cfg(feature = "extraslow")]
             dct64x128: crate::dct128::selected_dct64x128(),
             dct32x16: dct::selected_dct32x16(),
             dct16x32: dct::selected_dct16x32(),
@@ -623,8 +793,11 @@ impl EncodingContext {
             dc_from_dct64x64: dc_from_dct.dct64x64,
             dc_from_dct64x32: dc_from_dct.dct64x32,
             dc_from_dct32x64: dc_from_dct.dct32x64,
+            #[cfg(feature = "extraslow")]
             dc_from_dct128x128: dc_from_dct.dct128x128,
+            #[cfg(feature = "extraslow")]
             dc_from_dct128x64: dc_from_dct.dct128x64,
+            #[cfg(feature = "extraslow")]
             dc_from_dct64x128: dc_from_dct.dct64x128,
             afv0: afv.afv0,
             afv1: afv.afv1,
@@ -651,95 +824,76 @@ impl Default for EncodingContext {
 mod tests {
     use super::channel_weights_for_bias;
 
+    #[cfg(feature = "extraslow")]
     #[test]
-    fn point_chroma_tables_preserve_existing_class_precedence() {
+    fn selection_family_switches_and_restores_each_content_class() {
         use super::{DequantMatrices, EncodingContext, Speed, xyb};
-        for distance in [0.295, 0.299, 0.3, 1.25, 2.25] {
-            let ctx = EncodingContext::new(
-                Speed::Slow,
-                crate::Arbiter::Ssimulacra2,
-                xyb::XybMatrix::SPEC,
-                distance,
-                1,
-            );
-            ctx.set_chroma_heavy(true);
-            ctx.set_pair_b_fine(true);
-            let previous = ctx.matrices();
-            ctx.set_point_chroma(true);
-            let expected = if distance < 0.3 {
-                DequantMatrices::new(0.3, crate::Arbiter::Ssimulacra2, false)
-            } else {
-                previous
-            };
-            assert!(std::ptr::eq(ctx.matrices(), expected));
-            ctx.set_x_heavy(true);
-            assert!(std::ptr::eq(
-                ctx.matrices(),
-                DequantMatrices::new_x_heavy(distance, crate::Arbiter::Ssimulacra2)
-            ));
-            assert!(ctx.point_chroma_hq_matrices().is_none());
-            ctx.set_x_heavy(false);
-            ctx.set_point_chroma(false);
-            assert!(std::ptr::eq(ctx.matrices(), previous));
+        let distance = 1.0;
+        let ctx = EncodingContext::new(
+            Speed::ExtraSlow,
+            crate::Arbiter::Ssimulacra2,
+            xyb::XybMatrix::SPEC,
+            distance,
+            2,
+        );
+        let effort = ctx.speed.effort();
+        for (class, (chroma, pair_b)) in
+            [(false, false), (true, false), (false, true), (true, true)]
+                .into_iter()
+                .enumerate()
+        {
+            ctx.set_chroma_heavy(chroma);
+            ctx.set_pair_b_fine(pair_b);
+            let coding = ctx.matrices();
+            for family in [Some(1.25), Some(0.85), None, Some(1.25), Some(1.0)] {
+                let expected = match family {
+                    Some(scale) if scale != 1.0 => DequantMatrices::selection_sets(
+                        distance,
+                        ctx.arbiter,
+                        effort.rectangles,
+                        effort.layout_retile && !effort.layout_loop(),
+                        scale,
+                    )[class],
+                    _ => coding,
+                };
+                ctx.set_selection_family(distance, family);
+                // Workers see each publication, including replacement and
+                // both ways of restoring the coding tables.
+                ctx.thread_pool.map(4, |_| {
+                    assert!(std::ptr::eq(ctx.matrices(), expected));
+                });
+            }
         }
+    }
+
+    #[cfg(feature = "extraslow")]
+    #[test]
+    fn selection_family_preserves_point_and_x_overrides() {
+        use super::{EncodingContext, Speed, xyb};
+        let distance = 0.295;
         let ctx = EncodingContext::new(
-            Speed::Fast,
+            Speed::ExtraSlow,
             crate::Arbiter::Ssimulacra2,
             xyb::XybMatrix::SPEC,
-            0.295,
+            distance,
             1,
         );
-        let previous = ctx.matrices();
         ctx.set_point_chroma(true);
-        assert!(std::ptr::eq(ctx.matrices(), previous));
-        assert!(ctx.point_chroma_hq_matrices().is_none());
-    }
-
-    #[test]
-    fn hue_tables_require_the_frame_content_gate() {
-        use super::{DequantMatrices, EncodingContext, Speed, xyb};
-        let ctx = EncodingContext::new(
-            Speed::Slow,
-            crate::Arbiter::Ssimulacra2,
-            xyb::XybMatrix::SPEC,
-            1.0,
-            1,
-        );
-        assert!(std::ptr::eq(
-            ctx.matrices(),
-            DequantMatrices::new(1.0, crate::Arbiter::Ssimulacra2, false)
-        ));
-        ctx.set_chroma_heavy(true);
-        assert!(std::ptr::eq(
-            ctx.matrices(),
-            DequantMatrices::new_saturated(1.0, crate::Arbiter::Ssimulacra2, false)
-        ));
+        let point = ctx.matrices();
         ctx.set_x_heavy(true);
-        assert!(std::ptr::eq(
-            ctx.matrices(),
-            DequantMatrices::new_x_heavy(1.0, crate::Arbiter::Ssimulacra2)
-        ));
+        let x = ctx.matrices();
+        assert!(!std::ptr::eq(point, x));
+
+        ctx.set_selection_family(distance, Some(1.25));
+        assert!(std::ptr::eq(ctx.matrices(), x));
         ctx.set_x_heavy(false);
-        assert!(std::ptr::eq(
-            ctx.matrices(),
-            DequantMatrices::new_saturated(1.0, crate::Arbiter::Ssimulacra2, false)
-        ));
-    }
-
-    #[test]
-    fn channel_weights_follow_the_opsin_b_row() {
-        assert_eq!(
-            channel_weights_for_bias(crate::xyb::B_BIAS, 1.0),
-            [0.30, 1.0, 0.28]
-        );
-        let strong = channel_weights_for_bias(0.85, 1.0);
-        assert!((strong[0] - 0.10).abs() < 1e-6);
-        assert_eq!(strong[1], 1.0);
-        assert!((strong[2] - 0.83).abs() < 1e-6);
-
-        let mid = channel_weights_for_bias((crate::xyb::B_BIAS + 0.85) * 0.5, 1.0);
-        assert!((mid[0] - 0.20).abs() < 1e-6);
-        assert!((mid[2] - 0.555).abs() < 1e-6);
+        assert!(std::ptr::eq(ctx.matrices(), point));
+        ctx.set_point_chroma(false);
+        let selection = ctx.matrices();
+        assert!(!std::ptr::eq(selection, point));
+        assert!(!std::ptr::eq(selection, x));
+        ctx.set_selection_family(distance, None);
+        assert!(!std::ptr::eq(ctx.matrices(), selection));
     }
 
     #[test]

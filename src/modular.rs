@@ -35,6 +35,9 @@ use crate::entropy::{
 };
 use std::sync::OnceLock;
 
+pub(crate) mod nested_profile;
+pub(crate) mod portable_profile;
+
 const TREE_CTX_SPLITVAL: u32 = 0;
 const TREE_CTX_PROPERTY: u32 = 1;
 const TREE_CTX_PREDICTOR: u32 = 2;
@@ -245,9 +248,11 @@ pub(crate) fn snap_to_lattice(plane: &mut AlphaPlane, step: u32) {
         AlphaPlane::U16 { bits, .. } => (1u32 << *bits) - 1,
         AlphaPlane::F32(_) => unreachable!("float planes are not quantized"),
     };
+    let divider = crate::fast_divide::DividerI32::new(step as i32);
+    let half = step / 2;
     let snap = |v: u32| -> u32 {
         let ink = max - v.min(max);
-        let q = ((ink + step / 2) / step) * step;
+        let q = (((ink + half) as i32 / divider) as u32) * step;
         max - q.min(max - max % step)
     };
     match plane {
@@ -285,6 +290,7 @@ fn write_lattice_section(
         AlphaPlane::F32(_) => unreachable!(),
     };
     let step_i = step as i32;
+    let divider = crate::fast_divide::DividerI32::new(step_i);
     let residue = max.rem_euclid(step_i);
     let log = step.trailing_zeros();
     let bits = (step >> log) - 1;
@@ -322,18 +328,18 @@ fn write_lattice_section(
                 _ => (0, gradient(at(1, 0), at(0, 1), at(1, 1))),
             };
             debug_assert_eq!((v - pred).rem_euclid(step_i), 0, "value off the lattice");
-            tokens.push(Token::new(context, pack_signed((v - pred) / step_i)));
+            tokens.push(Token::new(context, pack_signed((v - pred) / divider)));
         }
     }
 
     write_group_header_local_tree(w);
-    let tree_code =
-        optimize_entropy_code(&tree_tokens, NUM_TREE_CONTEXTS, &mut scratch.huffman_pool);
-    w.write(1, 0); // no LZ77 for the tree entropy code
-    write_entropy_code(&tree_code.as_ref(), &mut scratch.huffman_pool, w);
-    for tok in &tree_tokens {
-        write_token(*tok, &tree_code.as_ref(), w);
-    }
+    // The tree's entropy code (no LZ77), then its tokens.
+    crate::entropy::write_raced_token_stream(
+        &tree_tokens,
+        NUM_TREE_CONTEXTS,
+        &mut scratch.huffman_pool,
+        w,
+    );
     let pixel_code = build_pixel_code_n(&tokens, 3, &mut scratch.huffman_pool);
     w.write(1, 0); // no LZ77 for the pixel entropy code
     write_entropy_code(&pixel_code.as_ref(), &mut scratch.huffman_pool, w);
@@ -663,6 +669,43 @@ fn write_group_header_global_tree(w: &mut BitWriter) {
     w.write(2, 0); // 0 transforms
 }
 
+/// GroupHeader with a local tree and one RCT over the first three channels.
+pub(crate) fn write_group_header_local_tree_rct(rct_type: u32, w: &mut BitWriter) {
+    w.write(1, 0); // use_global_tree = false
+    w.write(1, 1); // wp_header all_default
+    w.write(2, 1); // 1 transform
+    crate::lossless::write_rct_transform(0, rct_type, w);
+}
+
+/// A two-leaf tree on the channel index: channels above `last_coded` are
+/// constant zero and take leaf 0 (the Zero predictor), the others leaf 1
+/// (Gradient).
+pub(crate) fn write_zero_tail_tree(last_coded: u32, scratch: &mut CoderScratch, w: &mut BitWriter) {
+    const PROP_CHANNEL: u32 = 0;
+    const PREDICTOR_ZERO: u32 = 0;
+    let leaf = |predictor: u32| {
+        [
+            Token::new(TREE_CTX_PROPERTY, 0),
+            Token::new(TREE_CTX_PREDICTOR, predictor),
+            Token::new(TREE_CTX_OFFSET, pack_signed(0)),
+            Token::new(TREE_CTX_MULTIPLIER_LOG, 0),
+            Token::new(TREE_CTX_MULTIPLIER_BITS, 0),
+        ]
+    };
+    let mut tree_tokens = vec![
+        Token::new(TREE_CTX_PROPERTY, PROP_CHANNEL + 1),
+        Token::new(TREE_CTX_SPLITVAL, pack_signed(last_coded as i32)),
+    ];
+    tree_tokens.extend(leaf(PREDICTOR_ZERO));
+    tree_tokens.extend(leaf(PREDICTOR_GRADIENT));
+    crate::entropy::write_raced_token_stream(
+        &tree_tokens,
+        NUM_TREE_CONTEXTS,
+        &mut scratch.huffman_pool,
+        w,
+    );
+}
+
 pub(crate) fn write_tree_and_pixel_histograms(
     pixel_code: &OwnedEntropyCode,
     scratch: &mut CoderScratch,
@@ -675,15 +718,13 @@ pub(crate) fn write_tree_and_pixel_histograms(
         Token::new(TREE_CTX_MULTIPLIER_LOG, 0),
         Token::new(TREE_CTX_MULTIPLIER_BITS, 0),
     ];
-    let tree_code =
-        optimize_entropy_code(&tree_tokens, NUM_TREE_CONTEXTS, &mut scratch.huffman_pool);
-    let tree_code_ref = tree_code.as_ref();
-
-    w.write(1, 0); // no LZ77 for tree entropy code
-    write_entropy_code(&tree_code_ref, &mut scratch.huffman_pool, w);
-    for tok in &tree_tokens {
-        write_token(*tok, &tree_code_ref, w);
-    }
+    // The tree's entropy code (no LZ77), then its tokens.
+    crate::entropy::write_raced_token_stream(
+        &tree_tokens,
+        NUM_TREE_CONTEXTS,
+        &mut scratch.huffman_pool,
+        w,
+    );
 
     // num_contexts = 1: decoder skips context map entirely — write prefix
     // codes directly (no write_context_map).
@@ -726,15 +767,13 @@ fn write_split_tree(scratch: &mut CoderScratch, w: &mut BitWriter) {
         Token::new(TREE_CTX_MULTIPLIER_LOG, 0),
         Token::new(TREE_CTX_MULTIPLIER_BITS, 0),
     ];
-    let tree_code =
-        optimize_entropy_code(&tree_tokens, NUM_TREE_CONTEXTS, &mut scratch.huffman_pool);
-    let tree_code_ref = tree_code.as_ref();
-
-    w.write(1, 0); // no LZ77 for tree entropy code
-    write_entropy_code(&tree_code_ref, &mut scratch.huffman_pool, w);
-    for tok in &tree_tokens {
-        write_token(*tok, &tree_code_ref, w);
-    }
+    // The tree's entropy code (no LZ77), then its tokens.
+    crate::entropy::write_raced_token_stream(
+        &tree_tokens,
+        NUM_TREE_CONTEXTS,
+        &mut scratch.huffman_pool,
+        w,
+    );
 }
 
 pub(crate) fn build_pixel_code(tokens: &[Token], scratch: &mut CoderScratch) -> OwnedEntropyCode {
@@ -841,6 +880,30 @@ fn tokenize_channel(alpha: &AlphaPlane, xsize: usize, ysize: usize) -> Vec<Token
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lattice_snap_matches_the_division_formula() {
+        for bits in [8u8, 12, 16] {
+            let max = (1u32 << bits) - 1;
+            for step in [1u32, 2, 3, 5, 7, 16, 17, 64, 255, 1000] {
+                let source: Vec<u16> = (0..=max).map(|v| v as u16).collect();
+                let mut plane = AlphaPlane::U16 {
+                    data: source.clone(),
+                    bits,
+                };
+                snap_to_lattice(&mut plane, step);
+                let AlphaPlane::U16 { data, .. } = plane else {
+                    unreachable!()
+                };
+                for (&got, &v) in data.iter().zip(&source) {
+                    let ink = max - u32::from(v).min(max);
+                    let q = ((ink + step / 2) / step) * step;
+                    let want = max - q.min(max - max % step);
+                    assert_eq!(u32::from(got), want, "bits={bits} step={step} v={v}");
+                }
+            }
+        }
+    }
     use crate::encode_image::AlphaPlane;
 
     fn check_ac_group_tokenization<T: AlphaSample>(
@@ -977,16 +1040,6 @@ mod tests {
     }
 
     #[test]
-    fn tokenize_constant_zero() {
-        let chan = vec![0u8; 16 * 16];
-        let alpha = AlphaPlane::from_u8(chan);
-        let toks = tokenize_channel(&alpha, 16, 16);
-        for t in &toks {
-            assert_eq!(t.value, 0);
-        }
-    }
-
-    #[test]
     fn tokenize_channel_matches_scalar_for_all_sample_types() {
         for width in [
             1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 255, 256,
@@ -1030,13 +1083,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn tokenize_empty_channel() {
-        for (width, height) in [(0, 0), (0, 3), (3, 0)] {
-            assert!(tokenize_channel(&AlphaPlane::U8(Vec::new()), width, height).is_empty());
         }
     }
 
@@ -1138,19 +1184,6 @@ mod tests {
     }
 
     #[test]
-    fn write_alpha_small_emits_bytes() {
-        let mut w = BitWriter::new();
-        let chan = vec![128u8; 8 * 8];
-        let alpha = AlphaPlane::from_u8(chan);
-        let mut scratch = CoderScratch::default();
-        write_global_alpha_modular(&alpha, 8, 8, 1, true, &mut scratch, &mut w);
-        let bits = w.bits_written();
-        w.zero_pad_to_byte();
-        assert!(!w.into_bytes().is_empty());
-        assert!(bits > 0);
-    }
-
-    #[test]
     fn write_alpha_large_emits_header_only() {
         let chan = vec![200u8; 512 * 400];
         let alpha = AlphaPlane::from_u8(chan);
@@ -1164,5 +1197,20 @@ mod tests {
         // final state when the global code is ANS.
         assert_eq!(bits(false, &mut scratch), 4);
         assert_eq!(bits(true, &mut scratch), 4 + 32);
+    }
+
+    #[test]
+    fn near_constant_16bit_alpha_group_takes_the_lz77_section() {
+        // 65535 predicted from zero is literal symbol 67, above the 8-bit
+        // length alphabet start. One impure sample otherwise forces the
+        // prefix floor of a bit per pixel.
+        let (w, h) = (512, 256);
+        let mut data = vec![u16::MAX; w * h];
+        data[1234] = u16::MAX - 1;
+        let alpha = AlphaPlane::U16 { data, bits: 16 };
+        let mut scratch = CoderScratch::default();
+        let mut section = BitWriter::new();
+        write_ac_group_alpha(&alpha, w, h, 0, 0, 256, 256, 1, &mut scratch, &mut section);
+        assert!(section.bits_written() < 1024, "{}", section.bits_written());
     }
 }

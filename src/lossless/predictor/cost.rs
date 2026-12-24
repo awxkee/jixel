@@ -30,10 +30,12 @@
 //! Predictor and weighted-predictor preset cost estimation.
 
 use super::super::entropy::{EntropyOfHistFn, selected_entropy_of_hist_fn};
+#[cfg(test)]
+use super::predictor_neighbors;
+use super::row_kernels::{self, Rows, Sample};
 use super::{
     PREDICTOR_GRADIENT, PREDICTOR_LEFT, PREDICTOR_SELECT, PREDICTOR_TOP, PREDICTOR_ZERO,
-    PredictorNeighbors, SLOW_PREDICTORS, fixed_predictor, predictor_neighbors, predictor_value,
-    visit_predictor_rows,
+    SLOW_PREDICTORS, fixed_predictor, visit_predictor_row,
 };
 use crate::coder_scratch::CoderScratch;
 use crate::encode_image::AlphaPlane;
@@ -42,14 +44,31 @@ use crate::image::Image3Si;
 use crate::thread_pool::ThreadPool;
 use crate::weighted_predictor::{WpNeighbors, WpParams, WpState};
 
-pub(super) fn wp_sample_cost(
-    get: impl Fn(usize, usize) -> i32,
+/// Side of the corner crops `wp_sample_cost` scores.
+const WP_SAMPLE_CROP: usize = 128;
+
+/// The coordinates along one axis that `wp_sample_cost` reads, in order: a
+/// packed plane of them holds the same crops.
+fn wp_sample_coords(len: usize) -> impl Iterator<Item = usize> {
+    let crop = len.min(WP_SAMPLE_CROP);
+    let tail = if len > crop { len - crop..len } else { 0..0 };
+    (0..crop).chain(tail)
+}
+
+pub(super) fn wp_sample_cost<'a, T: Copy + 'a>(
+    get_row: impl Fn(usize) -> &'a [T],
     width: usize,
     height: usize,
     params: WpParams,
-) -> (u64, usize) {
-    let cw = width.min(128);
-    let ch = height.min(128);
+) -> (u64, usize)
+where
+    i64: From<T>,
+{
+    let cw = width.min(WP_SAMPLE_CROP);
+    let ch = height.min(WP_SAMPLE_CROP);
+    if cw == 0 || ch == 0 {
+        return (0, 0);
+    }
     let xs = if width > cw { [0, width - cw] } else { [0, 0] };
     let ys = if height > ch {
         [0, height - ch]
@@ -59,65 +78,147 @@ pub(super) fn wp_sample_cost(
     let nx = 1 + usize::from(xs[1] != xs[0]);
     let ny = 1 + usize::from(ys[1] != ys[0]);
     let mut cost = 0u64;
-    let mut count = 0usize;
     let mut wp = WpState::with_params(cw, params);
     for &y0 in &ys[..ny] {
         for &x0 in &xs[..nx] {
-            let local_get = |x: usize, y: usize| get(x0 + x, y0 + y);
             wp.reset(cw, params);
+            let mut north = &get_row(y0)[x0..x0 + cw];
+            let mut north_north = north;
             for y in 0..ch {
-                for x in 0..cw {
-                    let neighbors = predictor_neighbors(&local_get, x, y, cw);
-                    let value = local_get(x, y);
-                    let prediction = wp.predict(
+                let current = &get_row(y0 + y)[x0..x0 + cw];
+                let row = wp.row_offsets(y);
+                visit_predictor_row(current, north, north_north, y == 0, |x, value, n| {
+                    let prediction = wp.predict_and_update(
+                        value,
                         x,
-                        y,
-                        neighbors.top,
-                        neighbors.left,
-                        neighbors.top_right,
-                        neighbors.top_left,
-                        neighbors.top_top,
+                        row,
+                        WpNeighbors {
+                            north: n.top,
+                            west: n.left,
+                            north_east: n.top_right,
+                            north_west: n.top_left,
+                            north_north: n.top_top,
+                        },
                     );
-                    let packed = pack_signed(value.wrapping_sub(prediction as i32));
-                    let (_, extra_bits, _) = crate::entropy::uint_encode(packed);
-                    let magnitude_bits = packed
-                        .checked_add(1)
-                        .map_or(32, |value| 32 - value.leading_zeros());
-                    cost += extra_bits as u64 + u64::from(magnitude_bits);
-                    count += 1;
-                    wp.update(value as i64, x, y);
-                }
+                    cost += wp_residual_cost((value - prediction) as i32);
+                });
+                north_north = north;
+                north = current;
             }
         }
     }
-    (cost, count)
+    (cost, nx * ny * cw * ch)
 }
 
+#[inline]
+fn wp_residual_cost(residual: i32) -> u64 {
+    let packed = pack_signed(residual);
+    let (_, extra_bits, _) = crate::entropy::uint_encode(packed);
+    let magnitude_bits = 32 - packed.saturating_add(1).leading_zeros();
+    u64::from(extra_bits + magnitude_bits)
+}
+
+pub(super) fn wp_constant_sample_cost(value: i32, width: usize, height: usize) -> (u64, usize) {
+    if width == 0 || height == 0 {
+        return (0, 0);
+    }
+    debug_assert!(value >= 0);
+    let crop_count =
+        (1 + usize::from(width > WP_SAMPLE_CROP)) * (1 + usize::from(height > WP_SAMPLE_CROP));
+    let samples = wp_sample_coords(width).count() * wp_sample_coords(height).count();
+    // Each crop starts from zero. For a nonnegative constant, the first
+    // sample leaves a nonpositive WP error. Every later prediction clamps to
+    // its equal neighbors, with zero residual and zero WP error.
+    let cost = samples as u64 + crop_count as u64 * (wp_residual_cost(value) - 1);
+    (cost, samples)
+}
+
+/// `ycocg` holds YCoCg planes (or one gray plane) and the color channels are
+/// scored under `rct`: only the sampled corners are transformed.
 pub(in crate::lossless) fn choose_wp_params(
-    linear: &Image3Si,
+    ycocg: &Image3Si,
+    rct: u32,
     alpha: Option<&AlphaPlane>,
+    alpha_constant: Option<i32>,
     num_color: usize,
     header_count: usize,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> WpParams {
-    let width = linear.xsize();
-    let height = linear.ysize();
+    let width = ycocg.xsize();
+    let height = ycocg.ysize();
     let nb_chans = num_color + usize::from(alpha.is_some());
     let total_values = width.saturating_mul(height).saturating_mul(nb_chans);
+    let alpha_constant_cost = alpha_constant
+        .filter(|&value| value >= 0)
+        .map(|value| wp_constant_sample_cost(value, width, height));
+    let packed_width = wp_sample_coords(width).count();
+    let packed_height = wp_sample_coords(height).count();
+    let corners = (num_color == 3 && rct != 6).then(|| {
+        let mut planes = std::array::from_fn(|_| vec![0; packed_width * packed_height]);
+        let [a, b, c] = &mut planes;
+        let [p0, p1, p2] = [0, 1, 2].map(|c| ycocg.plane_data(c));
+        let transform = crate::lossless::selected_rct_row_fn();
+        let crop = width.min(WP_SAMPLE_CROP);
+        let tail = if width > crop {
+            width - crop..width
+        } else {
+            0..0
+        };
+        for (row, y) in wp_sample_coords(height).enumerate() {
+            let mut offset = row * packed_width;
+            for xs in [0..crop, tail.clone()] {
+                let len = xs.len();
+                let start = y * width + xs.start;
+                transform(
+                    [p0, p1, p2].map(|p| &p[start..start + len]),
+                    rct,
+                    [
+                        &mut a[offset..offset + len],
+                        &mut b[offset..offset + len],
+                        &mut c[offset..offset + len],
+                    ],
+                );
+                offset += len;
+            }
+        }
+        planes
+    });
     let scores = pool.steal_map(scratch, WpParams::PRESETS.len(), |preset, _scratch| {
         let params = WpParams::PRESETS[preset];
         let mut sample_cost = 0u64;
         let mut samples = 0usize;
         for channel in 0..num_color {
-            let plane = linear.plane_data(channel);
-            let (cost, count) = wp_sample_cost(|x, y| plane[y * width + x], width, height, params);
+            let (cost, count) = match &corners {
+                Some(planes) => {
+                    let plane = &planes[channel];
+                    wp_sample_cost(
+                        |y| &plane[y * packed_width..][..packed_width],
+                        packed_width,
+                        packed_height,
+                        params,
+                    )
+                }
+                None => {
+                    let plane = ycocg.plane_data(channel);
+                    wp_sample_cost(|y| &plane[y * width..][..width], width, height, params)
+                }
+            };
             sample_cost += cost;
             samples += count;
         }
         if let Some(alpha) = alpha {
-            let (cost, count) =
-                wp_sample_cost(|x, y| alpha.get_i32(y * width + x), width, height, params);
+            let (cost, count) = alpha_constant_cost.unwrap_or_else(|| match alpha {
+                AlphaPlane::U8(data) => {
+                    wp_sample_cost(|y| &data[y * width..][..width], width, height, params)
+                }
+                AlphaPlane::U16 { data, .. } => {
+                    wp_sample_cost(|y| &data[y * width..][..width], width, height, params)
+                }
+                AlphaPlane::F32(data) => {
+                    wp_sample_cost(|y| &data[y * width..][..width], width, height, params)
+                }
+            });
             sample_cost += cost;
             samples += count;
         }
@@ -140,24 +241,25 @@ pub(in crate::lossless) fn choose_wp_params(
 
 /// Aggregated residual costs across independently predicted modular crops.
 #[derive(Default)]
-pub(in crate::lossless) struct SqueezePredictorCost {
+pub(crate) struct SqueezePredictorCost {
     pub(in crate::lossless) costs: PredictorCosts,
 }
 
 impl SqueezePredictorCost {
-    pub(in crate::lossless) fn with_zero() -> Self {
+    pub(crate) fn with_zero() -> Self {
         let mut c = Self::default();
         c.costs.collect_zero = true;
         c
     }
 
-    pub(in crate::lossless) fn safe_predictor(&self) -> u32 {
+    pub(crate) fn safe_predictor(&self) -> u32 {
         self.costs.best_safe_predictor()
     }
 
     /// Add one independently predicted modular crop. Weighted prediction state
     /// resets here because the decoder resets it for every modular sub-image.
-    pub(in crate::lossless) fn add_crop(
+    #[cfg(test)]
+    pub(crate) fn add_crop(
         &mut self,
         get: impl Fn(usize, usize) -> i32,
         w: usize,
@@ -198,7 +300,7 @@ impl SqueezePredictorCost {
         self.costs.best_predictor(use_wp)
     }
 
-    pub(in crate::lossless) fn add_rows<'a, T: Copy + 'a>(
+    pub(crate) fn add_rows<'a, T: Sample + 'a>(
         &mut self,
         get_row: impl Fn(usize) -> &'a [T],
         w: usize,
@@ -207,44 +309,81 @@ impl SqueezePredictorCost {
     ) where
         i64: From<T>,
     {
-        self.add_rows_shared(&get_row, w, h, use_wp);
+        self.add_rows_shared::<_, true>(&get_row, w, h, use_wp, WpParams::DEFAULT);
     }
 
     // Getter dispatch is once per row, outside the specialized pixel loops.
-    pub(super) fn add_rows_shared<'a, T: Copy + 'a>(
+    pub(super) fn add_rows_shared<'a, T: Sample + 'a, const FLAT_SHORTCUT: bool>(
         &mut self,
         get_row: &dyn Fn(usize) -> &'a [T],
         w: usize,
         h: usize,
         use_wp: bool,
+        wp_params: WpParams,
     ) where
         i64: From<T>,
     {
-        if use_wp {
-            // Row-backed costs are used for palette candidates, where flat
-            // spans are common. Keep every WP state update and histogram bump.
-            let mut wp = WpState::new(w);
-            visit_predictor_rows(get_row, w, h, |x, y, value, n| {
-                let weighted = wp.predict_and_update_flat(
-                    value,
-                    x,
-                    wp.row_offsets(y),
-                    WpNeighbors {
-                        north: n.top,
-                        west: n.left,
-                        north_east: n.top_right,
-                        north_west: n.top_left,
-                        north_north: n.top_top,
+        if w == 0 || h == 0 {
+            return;
+        }
+        let kernels = row_kernels::selected();
+        let mut wp = use_wp.then(|| WpState::with_params(w, wp_params));
+        let (mut north, mut north_north) = (None, None);
+        for y in 0..h {
+            let current = get_row(y);
+            let rows = Rows {
+                current,
+                north,
+                north_north,
+            };
+            if let Some(wp) = &mut wp {
+                let row = wp.row_offsets(y);
+                super::visit_predictor_row(
+                    current,
+                    north.unwrap_or(current),
+                    north_north.or(north).unwrap_or(current),
+                    y == 0,
+                    |x, value, n| {
+                        let neighbors = WpNeighbors {
+                            north: n.top,
+                            west: n.left,
+                            north_east: n.top_right,
+                            north_west: n.top_left,
+                            north_north: n.top_top,
+                        };
+                        let weighted = if FLAT_SHORTCUT {
+                            wp.predict_and_update_flat(value, x, row, neighbors)
+                        } else {
+                            wp.predict_and_update(value, x, row, neighbors)
+                        };
+                        add_symbol(
+                            &mut self.costs.histograms[0],
+                            pack_signed((value - weighted) as i32),
+                        );
                     },
                 );
-                self.costs.add(value, n, weighted);
-            });
-        } else {
-            visit_predictor_rows(get_row, w, h, |_, _, value, n| {
-                self.costs.add(value, n, 0);
-            });
+            }
+            T::costs(
+                kernels,
+                rows,
+                &mut self.costs.histograms,
+                self.costs.collect_zero.then_some(&mut self.costs.zero_hist),
+                wp.is_none(),
+            );
+            self.costs.total += w as u64;
+            north_north = north;
+            north = Some(current);
         }
     }
+}
+
+#[inline]
+pub(super) fn add_symbol(hist: &mut Vec<u64>, symbol: u32) {
+    let symbol = symbol as usize;
+    if hist.len() <= symbol {
+        hist.resize(symbol + 1, 0);
+    }
+    hist[symbol] += 1;
 }
 
 pub(in crate::lossless) struct PredictorCosts {
@@ -290,10 +429,12 @@ impl PredictorCosts {
         }
         self.total += other.total;
     }
+
     #[inline]
-    pub(super) fn add(&mut self, value: i64, neighbors: PredictorNeighbors, weighted: i64) {
+    #[cfg(test)]
+    pub(super) fn add(&mut self, value: i64, neighbors: super::PredictorNeighbors, weighted: i64) {
         for (candidate, &pred_id) in SLOW_PREDICTORS.iter().enumerate() {
-            let pred = predictor_value(pred_id, neighbors, weighted);
+            let pred = super::predictor_value(pred_id, neighbors, weighted);
             let symbol = pack_signed((value - pred) as i32) as usize;
             let hist = &mut self.histograms[candidate];
             if hist.len() <= symbol {
@@ -351,18 +492,7 @@ impl PredictorCosts {
     }
 }
 
-/// Evaluate all Slow-mode predictors in one traversal and choose the lowest
-/// order-0 residual entropy. Weighted remains the deterministic tie-breaker.
-pub(in crate::lossless) fn choose_predictor_for_plane(
-    get: impl Fn(usize, usize) -> i32,
-    w: usize,
-    h: usize,
-    use_wp: bool,
-) -> u32 {
-    choose_predictor_for_plane_with_wp(get, w, h, WpParams::DEFAULT, use_wp)
-}
-
-pub(in crate::lossless) fn choose_predictor_for_rows<'a, T: Copy + 'a>(
+pub(crate) fn choose_predictor_for_rows<'a, T: Sample + 'a>(
     get_row: impl Fn(usize) -> &'a [T],
     w: usize,
     h: usize,
@@ -379,45 +509,6 @@ where
     costs.predictor(use_wp)
 }
 
-fn choose_predictor_for_plane_with_wp(
-    get: impl Fn(usize, usize) -> i32,
-    w: usize,
-    h: usize,
-    wp_params: WpParams,
-    use_wp: bool,
-) -> u32 {
-    if w == 0 || h == 0 {
-        return fixed_predictor(use_wp);
-    }
-    let disabled = !use_wp;
-    let mut wp = WpState::with_params(w, wp_params);
-    let mut costs = PredictorCosts::default();
-    for gy in 0..h {
-        for gx in 0..w {
-            let value = get(gx, gy) as i64;
-            let neighbors = predictor_neighbors(&get, gx, gy, w);
-            let weighted = if disabled {
-                0
-            } else {
-                wp.predict(
-                    gx,
-                    gy,
-                    neighbors.top,
-                    neighbors.left,
-                    neighbors.top_right,
-                    neighbors.top_left,
-                    neighbors.top_top,
-                )
-            };
-            costs.add(value, neighbors, weighted);
-            if !disabled {
-                wp.update(value, gx, gy);
-            }
-        }
-    }
-    costs.best_predictor(use_wp)
-}
-
 pub(in crate::lossless) fn choose_predictors_with_wp(
     linear: &Image3Si,
     alpha: Option<&AlphaPlane>,
@@ -432,25 +523,43 @@ pub(in crate::lossless) fn choose_predictors_with_wp(
     let mut preds = [fixed_predictor(use_wp); 4];
     let num_channels = num_color + usize::from(alpha.is_some());
     let selected = pool.steal_map(scratch, num_channels, |chan, _scratch| {
+        let mut costs = SqueezePredictorCost::default();
         if chan < num_color {
             let pd = linear.plane_data(chan);
-            choose_predictor_for_plane_with_wp(
-                |x, y| pd[y * xsize + x],
+            costs.add_rows_shared::<_, false>(
+                &|y| &pd[y * xsize..][..xsize],
                 xsize,
                 ysize,
-                wp_params,
                 use_wp,
+                wp_params,
             )
         } else {
             let a = alpha.expect("alpha channel must exist");
-            choose_predictor_for_plane_with_wp(
-                |x, y| a.get_i32(y * xsize + x),
-                xsize,
-                ysize,
-                wp_params,
-                use_wp,
-            )
+            match a {
+                AlphaPlane::U8(data) => costs.add_rows_shared::<_, false>(
+                    &|y| &data[y * xsize..][..xsize],
+                    xsize,
+                    ysize,
+                    use_wp,
+                    wp_params,
+                ),
+                AlphaPlane::U16 { data, .. } => costs.add_rows_shared::<_, false>(
+                    &|y| &data[y * xsize..][..xsize],
+                    xsize,
+                    ysize,
+                    use_wp,
+                    wp_params,
+                ),
+                AlphaPlane::F32(data) => costs.add_rows_shared::<_, false>(
+                    &|y| &data[y * xsize..][..xsize],
+                    xsize,
+                    ysize,
+                    use_wp,
+                    wp_params,
+                ),
+            }
         }
+        costs.predictor(use_wp)
     });
     preds[..num_color].copy_from_slice(&selected[..num_color]);
     if alpha.is_some() {

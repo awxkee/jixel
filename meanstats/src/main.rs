@@ -525,14 +525,12 @@ fn main() -> Result<()> {
     let mut kinds: Vec<Kind> = vec![Kind::Jixel];
     if with_cjxl {
         let n_eff = efforts.len();
-        for (k, &e) in efforts.iter().enumerate() {
-            series.push(Series {
-                label: format!("cjxl -e{e}"),
-                color: cjxl_color(k, n_eff),
-                points: vec![],
-            });
-            kinds.push(Kind::Cjxl(e));
-        }
+        series.extend(efforts.iter().enumerate().map(|(k, &e)| Series {
+            label: format!("cjxl -e{e}"),
+            color: cjxl_color(k, n_eff),
+            points: vec![],
+        }));
+        kinds.extend(efforts.iter().copied().map(Kind::Cjxl));
     }
     if with_aom {
         series.push(Series {
@@ -826,6 +824,7 @@ fn bench_jixel(
         .with_patches(patches)
         .with_speed(Speed::ExtraSlow)
         .with_arbiter(jixel::Arbiter::Ssimulacra2)
+        .with_edge_splines(true)
         .with_splines(true);
     let data = jixel::encode_image(rgb, w, h, &cfg)
         .map_err(|e| anyhow::anyhow!("jixel encode failed: {e:?}"))?;

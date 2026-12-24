@@ -32,7 +32,6 @@ mod cluster;
 mod dlog2;
 mod entropy_code;
 mod estimate;
-mod fast_div_u16;
 mod histogram;
 mod huffman_tree;
 mod prefix_code;
@@ -42,15 +41,15 @@ mod write;
 
 pub(crate) use ans::{
     ANS_LOG_TAB_SIZE, ANS_SIGNATURE, ANS_TAB_SIZE, AnsCoder, AnsEncSymbolInfo, AnsHistogram,
-    write_ans_tokens,
+    AnsWriteCode, WIDE_TABLE_ENTRIES, write_ans_tokens, write_ans_tokens_pair,
 };
 pub(crate) use cluster::{
-    CLUSTERS_LIMIT, FixedClusterScratch, cluster_histograms, cluster_histograms_ans,
-    cluster_histograms_fixed,
+    ANS_CLUSTERS_LIMIT, CLUSTERS_LIMIT, FixedClusterScratch, cluster_histograms,
+    cluster_histograms_ans, cluster_histograms_fixed,
 };
 pub(crate) use dlog2::f_log2;
 pub(crate) use entropy_code::{EntropyCode, FrozenTokenPrices, OwnedEntropyCode};
-pub(crate) use estimate::estimate_ac_plain_bits;
+pub(crate) use estimate::{estimate_ac_plain_bits, estimate_ac_plain_bits_pooled};
 pub(crate) use histogram::Histogram;
 pub(crate) use huffman_tree::{HuffmanNode, create_huffman_tree};
 pub(crate) use prefix_code::{ALPHABET_SIZE, PrefixCode, convert_bit_depths_to_symbols};
@@ -61,10 +60,12 @@ pub(crate) use token_stream::{AcTokens, TokenSlice};
 #[cfg(any(feature = "splines", test))]
 pub(crate) use write::optimize_entropy_code_ac;
 pub(crate) use write::{
-    AnsRefinement, HybridUintSamples, build_ans_code_parts, build_entropy_code_no_cluster,
-    build_huffman_codes, build_huffman_codes_into, optimize_entropy_code,
+    ANS_LOG_ALPHA_SIZE, AnsRefinement, HybridUintSamples, WIDE_LOG_ALPHA_SIZE,
+    build_ans_code_parts, build_entropy_code_no_cluster, build_huffman_codes,
+    build_huffman_codes_into, build_wide_ans_code_parts, optimize_entropy_code,
     optimize_entropy_code_ac_streams, optimize_entropy_code_ac_streams_fast,
-    optimize_entropy_code_jpeg_ac_streams, refine_ans_clusters, refine_ans_entropy_exhaustive,
-    write_brotli_prefix_code, write_context_map, write_entropy_code, write_prefix_codes,
-    write_token,
+    optimize_entropy_code_jpeg_ac_streams, optimize_entropy_code_small_streams, raced_token_stream,
+    recount_entropy_code, refine_ans_entropy_exhaustive, refine_entropy_bundle,
+    select_free_config_counted, smooth_context_map, write_brotli_prefix_code, write_context_map,
+    write_entropy_code, write_prefix_codes, write_raced_token_stream, write_token,
 };

@@ -27,9 +27,8 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-use super::encoder::{
-    MA_DECISIVE_MIN_SAVINGS, encode_frame_lossless_core_impl, learned_tree_is_decisive,
-};
+use super::LosslessSettings;
+use super::encoder::{TreeSearch, encode_frame_lossless_core_impl};
 use super::entropy::{EntropyOfHistFn, entropy_of_hist_scalar, selected_entropy_of_hist_fn};
 use super::rct::forward_ycocg;
 use crate::bit_writer::BitWriter;
@@ -38,8 +37,6 @@ use crate::image::Image3Si;
 use crate::patches::ModularFrameKind;
 use crate::thread_pool::ThreadPool;
 
-use super::palette::local_palette_coverage_is_sufficient;
-
 /// AVX2 always uses the fused polynomial, even when the rest of an x86
 /// build uses the portable non-FMA scalar logarithm.
 #[cfg(all(target_arch = "x86_64", feature = "avx"))]
@@ -47,9 +44,11 @@ fn hist_entropy_fma_reference(hist: &[u64], total: u64) -> f32 {
     if total == 0 {
         return 0.0;
     }
+    // Same reciprocal-multiply probability as the kernels.
+    let inv_t = 1.0 / total as f32;
     let mut bits = 0.0;
     for &count in hist.iter().filter(|&&c| c != 0) {
-        let p = count as f32 / total as f32;
+        let p = count as f32 * inv_t;
         let ix = p.to_bits().wrapping_add(0x3f80_0000 - 0x3f35_04f3);
         let exponent = (ix >> 23) as i32 - 127;
         let a = f32::from_bits((ix & 0x007f_ffff) + 0x3f35_04f3);
@@ -117,16 +116,6 @@ fn selected_hist_entropy_matches_scalar_model_exactly() {
     }
 }
 
-#[test]
-fn shortlist_thresholds_keep_ambiguous_candidates() {
-    assert!(!local_palette_coverage_is_sufficient(24, 100));
-    assert!(local_palette_coverage_is_sufficient(25, 100));
-    assert!(!learned_tree_is_decisive(
-        MA_DECISIVE_MIN_SAVINGS - f64::EPSILON
-    ));
-    assert!(learned_tree_is_decisive(MA_DECISIVE_MIN_SAVINGS));
-}
-
 fn image_from_rgb(
     width: usize,
     height: usize,
@@ -147,22 +136,22 @@ fn image_from_rgb(
 }
 
 fn encode_core(image: &Image3Si, allow_palettes: bool) -> BitWriter {
+    encode_core_at(image, allow_palettes, crate::Speed::Slow)
+}
+
+fn encode_core_at(image: &Image3Si, allow_palettes: bool, speed: crate::Speed) -> BitWriter {
     let pool = ThreadPool::new_lossless(1);
     let mut scratch = CoderScratch::lossless();
     let mut writer = BitWriter::new();
     encode_frame_lossless_core_impl(
         image,
         None,
-        8,
-        false,
-        3,
-        crate::Speed::Slow,
-        crate::DecodingSpeed::Slow,
-        &pool,
-        &mut scratch,
+        LosslessSettings::rgb8(speed, crate::DecodingSpeed::Slow),
         ModularFrameKind::Regular,
         allow_palettes,
-        true,
+        TreeSearch::Full,
+        &pool,
+        &mut scratch,
         &mut writer,
     );
     writer
@@ -179,24 +168,55 @@ fn slow_single_group_palette_is_rate_safe() {
     assert!(selected.bits_written() <= normal.bits_written());
 }
 
+/// RGB ramps, quiet on the left half and noisy on the right (a learned
+/// tree separates the two), whose levels are `map` of 0..=165.
+fn noisy_ramps(map: fn(i32) -> i32) -> Image3Si {
+    noisy_ramps_of(384, 256, map)
+}
+
+fn noisy_ramps_of(xsize: usize, ysize: usize, map: fn(i32) -> i32) -> Image3Si {
+    let mut state = 0x9e37_79b9u32;
+    // More colors than any global palette holds.
+    image_from_rgb(xsize, ysize, move |x, y| {
+        let mut noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> if x < 128 { 31 } else { 28 }) as i32
+        };
+        let base = (x + y) as i32 * 150 / 639;
+        [
+            map(base + noise()),
+            map(base / 2 + noise()),
+            map(150 - base + noise()),
+        ]
+    })
+}
+
 #[test]
-fn slow_local_palette_is_rate_safe_for_mixed_content() {
-    let image = image_from_rgb(257, 257, |x, y| {
-        if x < 256 && y < 128 {
-            let c = ((x / 16 + y / 16) & 7) as i32;
-            [c * 31, c * 17, c * 7]
-        } else {
-            let v = x
-                .wrapping_mul(1_664_525)
-                .wrapping_add(y.wrapping_mul(1_013_904_223));
-            [
-                ((v >> 8) & 255) as i32,
-                ((v >> 16) & 255) as i32,
-                ((v >> 24) & 255) as i32,
-            ]
-        }
-    });
-    let selected = encode_core(&image, true);
-    let normal = encode_core(&image, false);
-    assert!(selected.bits_written() <= normal.bits_written());
+fn stretched_levels_code_like_dense_ones() {
+    let dense = encode_core(&noisy_ramps(|v| v), false).bits_written();
+    let stretched = encode_core(&noisy_ramps(|v| v * 3 / 2), false).bits_written();
+    // Every noisy sample of the stretched image would pay log2(1.5) bits
+    // for the unused levels; the level palettes cost under 1 % of the file.
+    assert!(
+        stretched as f64 <= dense as f64 * 1.03,
+        "stretched {stretched} bits, dense {dense} bits"
+    );
+}
+
+/// The flat coder's frames carry the level palettes too: several groups
+/// (the palettes in the global stream), then one (palettes and planes in
+/// one stream).
+#[test]
+fn fast_stretched_levels_code_like_dense_ones() {
+    for (xsize, ysize) in [(384, 256), (256, 128)] {
+        let bits = |map: fn(i32) -> i32| {
+            let image = noisy_ramps_of(xsize, ysize, map);
+            encode_core_at(&image, false, crate::Speed::Fast).bits_written()
+        };
+        let (dense, stretched) = (bits(|v| v), bits(|v| v * 3 / 2));
+        assert!(
+            stretched as f64 <= dense as f64 * 1.03,
+            "{xsize}x{ysize}: stretched {stretched} bits, dense {dense} bits"
+        );
+    }
 }

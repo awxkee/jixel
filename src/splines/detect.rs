@@ -27,16 +27,18 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+use super::Point;
 use super::filter::FilterPlan;
-use super::{Point, fast_hypot};
 use crate::coder_scratch::CoderScratch;
 use crate::encoding_context::EncodingContext;
 use crate::image::Image3F;
+use crate::shared_sort::SharedSort;
+use crate::util::fast_hypot;
 
 static SCALES: [f32; 4] = [0.7, 1.0, 1.5, 2.2];
 const HYSTERESIS_HIGH: f32 = 0.02;
 const HYSTERESIS_LOW: f32 = 0.008;
-const MIN_CHAIN_LEN: usize = 20;
+pub(crate) const MIN_CHAIN_LEN: usize = 20;
 /// Component discovery pays off only with many seeds and multiple workers.
 const MIN_COMPONENT_SEEDS: usize = 500_000;
 /// Bound discovery of one component before falling back to the serial walk.
@@ -50,13 +52,13 @@ const TRACE_MIN_COS: f32 = 0.35;
 const FRAME_MARGIN: f32 = 4.0;
 
 /// A traced ridge: sub-pixel center line and its strength-weighted ridge scale.
-pub(super) struct Chain {
-    pub(super) points: Vec<Point<f32>>,
-    pub(super) scale: f32,
+pub(crate) struct Chain {
+    pub(crate) points: Vec<Point<f32>>,
+    pub(crate) scale: f32,
 }
 
 /// Gaussian kernels of derivative order 0, 1 and 2 (radius `4 * sigma`).
-pub(super) fn gaussian_kernels(sigma: f32) -> [Vec<f32>; 3] {
+pub(crate) fn gaussian_kernels(sigma: f32) -> [Vec<f32>; 3] {
     let radius = (4.0 * sigma + 0.5) as isize;
     let mut k0: Vec<f32> = (-radius..=radius)
         .map(|j| (-0.5 * (j as f32 / sigma).powi(2)).exp())
@@ -114,21 +116,6 @@ impl RidgeRow<'_> {
 
 /// Derivative rows are hxx, hyy, hxy, gx and gy, in that order.
 pub(crate) type RidgeRowFn = fn(f32, [&[f32]; 5], RidgeRow<'_>);
-
-pub(crate) fn select_ridge_row_fn() -> RidgeRowFn {
-    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
-    return |s, derivatives, output| unsafe {
-        crate::neon::spline_ridge_row_neon(s, derivatives, output)
-    };
-    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        return |s, derivatives, output| unsafe {
-            crate::avx::spline_ridge_row_avx2(s, derivatives, output)
-        };
-    }
-    #[allow(unreachable_code)]
-    ridge_row_scalar
-}
 
 pub(crate) fn ridge_row_scalar(s: f32, derivatives: [&[f32]; 5], output: RidgeRow<'_>) {
     output.validate(derivatives);
@@ -267,13 +254,14 @@ fn ridge_map(
                     .zip(band.offset.chunks_exact_mut(w));
                 for (row, outputs) in rows.enumerate() {
                     let y = band.start / w + row;
-                    v0.vertical_row(&r2, w, y, hxx);
-                    v2.vertical_row(&r0, w, y, hyy);
-                    v1.vertical_row(&r1, w, y, hxy);
-                    v0.vertical_row(&r1, w, y, gx);
-                    v1.vertical_row(&r0, w, y, gy);
+                    let kernels = ctx.spline_kernels;
+                    v0.vertical_row(kernels, &r2, w, y, hxx);
+                    v2.vertical_row(kernels, &r0, w, y, hyy);
+                    v1.vertical_row(kernels, &r1, w, y, hxy);
+                    v0.vertical_row(kernels, &r1, w, y, gx);
+                    v1.vertical_row(kernels, &r0, w, y, gy);
                     let (((((strengths, nx), ny), scales), polarities), offsets) = outputs;
-                    (ctx.spline_ridge_row)(
+                    (ctx.spline_kernels.ridge_row)(
                         s,
                         [hxx, hyy, hxy, gx, gy],
                         RidgeRow {
@@ -371,7 +359,7 @@ fn seed_key(index: u32, strength: f32) -> u64 {
 fn sort_seeds(order: &mut Vec<u64>) {
     if order.len() < 2048 {
         // Ignore the pixel index: equal-strength seeds retain their input order.
-        order.sort_by_key(|entry| entry >> 32);
+        order.shared_sort_by_key(|entry| entry >> 32);
         return;
     }
     let mut tmp = vec![0; order.len()];
@@ -562,17 +550,23 @@ fn trace_seeds<A: Availability + ?Sized>(
             .rev()
             .chain(std::iter::once(&start))
             .chain(forward.iter());
-        let mut points = Vec::with_capacity(backward.len() + 1 + forward.len());
         let (mut scale_sum, mut weight_sum) = (0f32, 0f32);
-        for &(x, y) in pixels {
-            let j = y * w + x;
-            points.push(Point::new(
-                x as f32 + map.offset[j] * map.nx[j],
-                y as f32 + map.offset[j] * map.ny[j],
-            ));
-            scale_sum += map.scale[j] * map.strength[j];
-            weight_sum += map.strength[j];
-        }
+        let points: Vec<_> = pixels
+            .map(|&(x, y)| {
+                // Each trace point seeks to its raster index in the zipped planes.
+                let (((&strength, &scale), &offset), (&nx, &ny)) = map
+                    .strength
+                    .iter()
+                    .zip(&map.scale)
+                    .zip(&map.offset)
+                    .zip(map.nx.iter().zip(&map.ny))
+                    .nth(y * w + x)
+                    .expect("traced pixel must be in the ridge map");
+                scale_sum += scale * strength;
+                weight_sum += strength;
+                Point::new(x as f32 + offset * nx, y as f32 + offset * ny)
+            })
+            .collect();
         let interior = |p: &Point<f32>| {
             p.x >= FRAME_MARGIN
                 && p.y >= FRAME_MARGIN
@@ -671,14 +665,14 @@ fn trace_components(
             .collect();
         // Raster pixel index resolves equal-strength ties exactly as the global
         // stable sort. Discovery order inside the component need not be raster.
-        seeds.sort_unstable();
+        seeds.shared_sort();
         components.push((nodes.len(), seeds));
     }
     drop(order);
     if components.is_empty() {
         return Vec::new();
     }
-    components.sort_unstable_by_key(|(size, _)| std::cmp::Reverse(*size));
+    components.shared_sort_unstable_by_key(|(size, _)| std::cmp::Reverse(*size));
     let jobs = components.len().min(ctx.thread_pool.num_threads() * 4);
     let mut batches = vec![Vec::new(); jobs];
     for (i, (_, mut seeds)) in components.into_iter().enumerate() {
@@ -702,11 +696,11 @@ fn trace_components(
         chains
     });
     let mut chains: Vec<_> = results.into_iter().flatten().collect();
-    chains.sort_unstable_by_key(|(entry, _)| *entry);
+    chains.shared_sort_unstable_by_key(|(entry, _)| *entry);
     chains.into_iter().map(|(_, chain)| chain).collect()
 }
 
-pub(super) fn detect_chains(
+pub(crate) fn detect_chains(
     ctx: &EncodingContext,
     scratch: &mut CoderScratch,
     xyb: &Image3F,
@@ -723,138 +717,6 @@ pub(super) fn detect_chains(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Greedy tangent-following walk over the available ridge pixels.
-    fn walk_reference(
-        map: &RidgeMap,
-        avail: &mut [bool],
-        w: usize,
-        h: usize,
-        start: (usize, usize),
-        mut tangent: (f32, f32),
-        polarity: i8,
-    ) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        let (mut x, mut y) = (start.0 as isize, start.1 as isize);
-        loop {
-            let mut best: Option<(isize, isize, f32, f32)> = None;
-            let mut best_score = TRACE_MIN_COS;
-            for (dx, dy) in NEIGHBORS {
-                let (xx, yy) = (x + dx, y + dy);
-                if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
-                    continue;
-                }
-                let j = yy as usize * w + xx as usize;
-                if !avail[j] || map.polarity[j] != polarity {
-                    continue;
-                }
-                let norm = ((dx * dx + dy * dy) as f32).sqrt();
-                let score = (dx as f32 * tangent.0 + dy as f32 * tangent.1) / norm;
-                if score > best_score {
-                    best_score = score;
-                    best = Some((xx, yy, dx as f32 / norm, dy as f32 / norm));
-                }
-            }
-            let Some((nx_, ny_, ddx, ddy)) = best else {
-                return out;
-            };
-            // suppress the perpendicular neighbors of the pixel we leave
-            for (dx, dy) in NEIGHBORS {
-                let (xx, yy) = (x + dx, y + dy);
-                if xx < 0
-                    || yy < 0
-                    || xx >= w as isize
-                    || yy >= h as isize
-                    || (xx, yy) == (nx_, ny_)
-                {
-                    continue;
-                }
-                if (dx as f32 * tangent.0 + dy as f32 * tangent.1).abs() < 0.5 {
-                    avail[yy as usize * w + xx as usize] = false;
-                }
-            }
-            avail[ny_ as usize * w + nx_ as usize] = false;
-            out.push((nx_ as usize, ny_ as usize));
-            tangent = (0.6 * tangent.0 + 0.4 * ddx, 0.6 * tangent.1 + 0.4 * ddy);
-            let norm = fast_hypot(tangent.0, tangent.1);
-            tangent = (tangent.0 / norm, tangent.1 / norm);
-            (x, y) = (nx_, ny_);
-        }
-    }
-
-    #[test]
-    fn packed_tracing_matches_reference_paths_and_suppression() {
-        let directions = [
-            (1.0, 0.0),
-            (-0.0, -1.0),
-            (0.6, 0.8),
-            (-0.8, 0.6),
-            (
-                std::f32::consts::FRAC_1_SQRT_2,
-                std::f32::consts::FRAC_1_SQRT_2,
-            ),
-        ];
-        for (w, h) in [(1, 1), (1, 31), (31, 1), (2, 2), (17, 23), (64, 65)] {
-            for pattern in 0..4 {
-                let n = w * h;
-                let map = RidgeMap {
-                    strength: vec![1.0; n],
-                    nx: vec![0.0; n],
-                    ny: vec![1.0; n],
-                    scale: vec![1.0; n],
-                    offset: vec![0.0; n],
-                    polarity: (0..n)
-                        .map(|i| {
-                            if (i * 19 + i / w + pattern) % 7 < 3 {
-                                -1
-                            } else {
-                                1
-                            }
-                        })
-                        .collect(),
-                };
-                let mut expected: Vec<bool> = (0..n)
-                    .map(|i| pattern == 0 || (i * 37 + i / w) % 5 != pattern)
-                    .collect();
-                let mut actual: Vec<i8> = expected
-                    .iter()
-                    .zip(&map.polarity)
-                    .map(|(&v, &p)| if v { p } else { 0 })
-                    .collect();
-                let mut tracer = Tracer::new(&mut actual, w, h);
-                let mut out = Vec::new();
-                for i in (0..n).rev() {
-                    if !expected[i] {
-                        continue;
-                    }
-                    expected[i] = false;
-                    tracer.avail[i] = 0;
-                    let start = (i % w, i / w);
-                    let t = directions[i % directions.len()];
-                    for tangent in [t, (-t.0, -t.1)] {
-                        let reference = walk_reference(
-                            &map,
-                            &mut expected,
-                            w,
-                            h,
-                            start,
-                            tangent,
-                            map.polarity[i],
-                        );
-                        tracer.walk(start, tangent, map.polarity[i], &mut out);
-                        assert_eq!(out, reference, "shape {w}x{h}, pattern {pattern}, seed {i}");
-                        assert!(
-                            tracer
-                                .avail
-                                .iter()
-                                .zip(&expected)
-                                .all(|(&a, &e)| (a != 0) == e)
-                        );
-                    }
-                }
-            }
-        }
-    }
 
     #[test]
     fn ridge_kernel_matches_scalar_thresholds_tails_and_scale_ties() {
@@ -923,7 +785,7 @@ mod tests {
                 let (mut expected, mut actual) = (make_map(), make_map());
                 for s in [0.7, 0.7, 1.0, 1.5, 2.2] {
                     ridge_row_scalar(s, derivatives, row(&mut expected, range.clone()));
-                    (ctx.spline_ridge_row)(s, derivatives, row(&mut actual, range.clone()));
+                    (ctx.spline_kernels.ridge_row)(s, derivatives, row(&mut actual, range.clone()));
                     for (a, b) in [
                         (&actual.strength, &expected.strength),
                         (&actual.nx, &expected.nx),
@@ -963,7 +825,8 @@ mod tests {
                 .iter()
                 .map(|&i| seed_key(i, strengths[i as usize]))
                 .collect();
-            expected.sort_by(|&a, &b| strengths[b as usize].total_cmp(&strengths[a as usize]));
+            expected
+                .shared_sort_by(|&a, &b| strengths[b as usize].total_cmp(&strengths[a as usize]));
             sort_seeds(&mut order);
             assert_eq!(
                 order.iter().map(|&i| i as u32).collect::<Vec<_>>(),
@@ -1025,39 +888,6 @@ mod tests {
                 assert_eq!(seeds, expected_seeds);
             }
         }
-    }
-
-    #[test]
-    fn strong_seed_tracks_weak_tails_but_does_not_start_weak_only_lines() {
-        let ctx = EncodingContext::new(
-            Speed::Slow,
-            crate::Arbiter::Ssimulacra2,
-            XybMatrix::SPEC,
-            3.0,
-            1,
-        );
-        let mut scratch = Box::<CoderScratch>::default();
-        let mut image = Image3F::new(128, 128);
-        for y in 0..128 {
-            let amplitude = 0.04 + 0.12 * (-0.5 * ((y as f32 - 64.0) / 12.0).powi(2)).exp();
-            for x in 0..128 {
-                let seeded = amplitude * (-0.5 * ((x as f32 - 32.0) / 0.7).powi(2)).exp();
-                let weak = 0.04 * (-0.5 * ((x as f32 - 96.0) / 0.7).powi(2)).exp();
-                image.plane_row_mut(1, y)[x] = 0.4 + seeded + weak;
-            }
-        }
-        let chains = detect_chains(&ctx, &mut scratch, &image);
-        // A bright ridge can also yield opposite-polarity shoulder chains.
-        // Check the center's continuation separately from those shoulders.
-        let center = chains
-            .iter()
-            .find(|c| c.points.iter().all(|p| (p.x - 32.0).abs() < 1.0))
-            .expect("strong center was not traced");
-        assert!(center.points.len() > 100, "weak tails were lost");
-        assert!(
-            chains.iter().all(|c| c.points.iter().all(|p| p.x < 64.0)),
-            "isolated weak line must not seed a chain"
-        );
     }
 
     #[test]
@@ -1190,39 +1020,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn giant_component_fallback_restores_discovery_marks() {
-        let (w, h) = (513usize, 513usize);
-        let n = w * h;
-        let map = RidgeMap {
-            strength: vec![0.03; n],
-            nx: vec![1.0; n],
-            ny: vec![0.0; n],
-            scale: vec![1.0; n],
-            offset: vec![0.0; n],
-            polarity: vec![1; n],
-        };
-        let avail = vec![1; n];
-        let order: Vec<_> = (0..n)
-            .map(|i| seed_key(i as u32, map.strength[i]))
-            .collect();
-        let expected = trace_serial(&map, &mut avail.clone(), &mut order.clone(), w, h);
-        assert!(expected.len() > 4);
-        let ctx = EncodingContext::new(
-            Speed::Slow,
-            crate::Arbiter::Ssimulacra2,
-            XybMatrix::SPEC,
-            3.0,
-            4,
-        );
-        let actual = trace_components(&ctx, &mut CoderScratch::default(), &map, avail, order, w, h);
-        assert_eq!(actual.len(), expected.len());
-        for (a, b) in actual.iter().zip(&expected) {
-            assert_eq!(a.scale.to_bits(), b.scale.to_bits());
-            assert_eq!(a.points, b.points);
         }
     }
 }

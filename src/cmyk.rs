@@ -113,6 +113,12 @@ fn encode_cmyk_impl<T: CmykSample + crate::encode_image::AsSignedInt>(
     convention: InkConvention,
     config: &EncodeConfig,
 ) -> Result<Vec<u8>, EncodeError> {
+    use crate::encode_image::{IccTarget, needs_preparing, with_prepared_config};
+    if needs_preparing(config, IccTarget::Keep) {
+        return with_prepared_config(config, IccTarget::Keep, |config| {
+            encode_cmyk_impl(input, width, height, bits, icc_profile, convention, config)
+        });
+    }
     if width == 0 || height == 0 {
         return Err(EncodeError::EmptyImage);
     }
@@ -227,6 +233,7 @@ fn encode_cmyk_impl<T: CmykSample + crate::encode_image::AsSignedInt>(
     // K uses the same Squeeze quantizer at every pass count. Its coarse
     // levels live in the global/LF streams and its AC levels in the last pass.
     ctx.extra_squeeze_distance = BLACK_DISTANCE_SCALE * distance;
+    ctx.extra_black = true;
     // Learned K trees use no weighted predictor, so only the tree-free
     // decoding tier rules them out. They add ~20% encode time, so the
     // fast encode tiers keep the fixed tree.
@@ -235,6 +242,13 @@ fn encode_cmyk_impl<T: CmykSample + crate::encode_image::AsSignedInt>(
             config.speed,
             crate::Speed::UltraFast | crate::Speed::Fastest | crate::Speed::Fast
         );
+    // K's lossless side keeps the full tree wherever its squeeze learns one.
+    ctx.extra_plane_tree = if ctx.extra_learned_trees {
+        Some(crate::lossless::PlaneTreeBudget::FULL)
+    } else {
+        crate::encode_image::alpha_plane_tree(config.speed, config.decoding_speed)
+    };
+    ctx.extra_context_trees = config.decoding_speed != crate::DecodingSpeed::Fastest;
     if passes.len() > 1 && crate::squeeze::default_squeeze_steps(width, height, 1).is_empty() {
         // Tiny planes have no Squeeze levels; retain the progressive lattice
         // fallback rather than changing their K precision.
@@ -330,33 +344,31 @@ mod tests {
     /// lossless encodes; every CMYK file declares level 10.
     #[test]
     fn encodes_lossy_and_lossless() {
-        let (w, h) = (300, 270);
+        // Odd size so partial blocks and groups are exercised; the CMYK
+        // plumbing is speed-independent, so Fast covers every coding path.
+        let (w, h) = (100, 70);
         let px = ramp(w, h);
         let icc = cmyk_icc();
-        for speed in [crate::Speed::Fast, crate::Speed::Slow] {
-            for config in [
-                EncodeConfig::default().with_speed(speed).with_distance(1.5),
-                EncodeConfig::default()
-                    .with_speed(speed)
-                    .with_distance(1.5)
-                    .with_progressive(true),
-                EncodeConfig::default()
-                    .with_speed(speed)
-                    .with_distance(1.5)
-                    .with_coding_transform(crate::CodingTransform::Rgb),
-                EncodeConfig::default()
-                    .with_speed(speed)
-                    .with_distance(1.5)
-                    .with_lossy_modular(crate::LossyModular::Force),
-                EncodeConfig::default()
-                    .with_speed(speed)
-                    .with_lossless(true),
-            ] {
-                for convention in [InkConvention::Amount, InkConvention::Inverted] {
-                    let bytes = encode_image_cmyk(&px, w, h, &icc, convention, &config).unwrap();
-                    assert!(has_box(&bytes, b"jxll"), "CMYK needs a level-10 box");
-                }
-            }
+        let lossy = EncodeConfig::default().with_distance(1.5);
+        for (i, config) in [
+            lossy.clone(),
+            lossy.clone().with_progressive(true),
+            lossy
+                .clone()
+                .with_coding_transform(crate::CodingTransform::Rgb),
+            lossy.clone().with_lossy_modular(crate::LossyModular::Force),
+            EncodeConfig::default().with_lossless(true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let convention = if i % 2 == 0 {
+                InkConvention::Amount
+            } else {
+                InkConvention::Inverted
+            };
+            let bytes = encode_image_cmyk(&px, w, h, &icc, convention, &config).unwrap();
+            assert!(has_box(&bytes, b"jxll"), "CMYK needs a level-10 box");
         }
         let px16: Vec<u16> = px.iter().map(|&v| u16::from(v) << 4).collect();
         let bytes = encode_image_cmyk_16bit(

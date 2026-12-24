@@ -69,7 +69,7 @@ impl<T: Copy + Default> Plane<T> {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "extraslow")]
     fn resize(&mut self, xsize: usize, ysize: usize) {
         self.data.resize(xsize * ysize, T::default());
         self.xsize = xsize;
@@ -106,22 +106,6 @@ impl<T: Copy + Default> Plane<T> {
         let w = self.xsize;
         &mut self.data[y * w..(y + 1) * w]
     }
-
-    /// Borrow one row immutably and a different one mutably. Useful for
-    /// replicating a row to fill padding.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn two_rows_mut_safe(&mut self, y_src: usize, y_dst: usize) -> (&[T], &mut [T]) {
-        let w = self.xsize;
-        debug_assert!(y_src != y_dst);
-        if y_src < y_dst {
-            let (a, b) = self.data.split_at_mut(y_dst * w);
-            (&a[y_src * w..(y_src + 1) * w], &mut b[..w])
-        } else {
-            let (a, b) = self.data.split_at_mut(y_src * w);
-            (&b[..w], &mut a[y_dst * w..(y_dst + 1) * w])
-        }
-    }
 }
 
 pub(crate) type ImageB = Plane<u8>;
@@ -133,6 +117,21 @@ pub(crate) struct Image3<T> {
 }
 
 impl<T: Copy + Default> Image3<T> {
+    /// Wrap three tightly packed planes without copying their pixel storage.
+    pub(crate) fn from_plane_data(xsize: usize, ysize: usize, data: [Vec<T>; 3]) -> Self {
+        let len = xsize.checked_mul(ysize).expect("image dimensions overflow");
+        assert!(data.iter().all(|plane| plane.len() == len));
+        Self {
+            planes: data.map(|data| Plane { data, xsize, ysize }),
+        }
+    }
+
+    /// Transfer plane ownership without copying pixel storage, allowing
+    /// callers to release channels whose last use precedes the others'.
+    pub(crate) fn into_planes(self) -> [Plane<T>; 3] {
+        self.planes
+    }
+
     /// Builds an image whose planes have independent dimensions, as chroma
     /// subsampling requires.
     pub(crate) fn try_new_per_plane(sizes: [(usize, usize); 3]) -> Result<Self, EncodeError> {
@@ -166,7 +165,7 @@ impl<T: Copy + Default> Image3<T> {
     }
 
     /// Reuse pixel storage for a new image that the caller will overwrite.
-    #[cfg(test)]
+    #[cfg(feature = "extraslow")]
     pub(crate) fn resize(&mut self, xsize: usize, ysize: usize) {
         for plane in &mut self.planes {
             plane.resize(xsize, ysize);
