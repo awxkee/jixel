@@ -78,8 +78,8 @@ pub(crate) use lossless_search::{palette_row_wasm, rct_row_wasm};
 pub(crate) use lz_match::{match_len_compact_wasm, match_len_wasm};
 pub(crate) use noise::{noise_laplacian_stats_wasm, noise_shrink_wasm, noise_texture_score_wasm};
 pub(crate) use quant::{
-    quantize_block_ac_wasm, quantize_dc_cfl_i32_wasm, quantize_dc_cfl_wasm, quantize_dc_i32_wasm,
-    quantize_dc_wasm,
+    dequantize_y_wasm, quantize_block_ac_wasm, quantize_dc_cfl_i32_wasm, quantize_dc_cfl_wasm,
+    quantize_dc_i32_wasm, quantize_dc_wasm,
 };
 pub(crate) use quantize_xyb::{
     quantize_xyb_channels_wasm, quantize_xyb_tile_colors_wasm, round_lattice_pow2_wasm,

@@ -42,7 +42,7 @@
 
 use super::encoder::encode_frame_lossless_core;
 use super::header::write_patch_dictionary;
-use super::ma_learning::rank_coarse;
+use super::ma_learning::{LearnMode, learn_ma_candidate};
 use super::ma_source::{MA_FULL_SAMPLING, PATCH_MIN_COVERAGE, rgb_ma_source};
 use super::{GroupLayout, LosslessSettings, constant_alpha_value, lossless_min_symbol};
 use crate::bit_writer::BitWriter;
@@ -886,14 +886,15 @@ fn coarse_frame_bits(
         num_color,
         None,
     );
-    let stage = rank_coarse(
+    let stage = learn_ma_candidate(
         &source,
         xsize,
         ysize,
+        GroupLayout::LARGE,
         min_symbol,
         WpParams::DEFAULT,
         use_wp,
-        GroupLayout::LARGE,
+        LearnMode::RankOnly,
         MA_FULL_SAMPLING,
         pool,
         scratch,

@@ -141,7 +141,7 @@ pub(crate) fn full_row<T: Copy + Into<i32>>(row: &[T; NUM_STORED_PROPS]) -> [i32
     full
 }
 
-pub(crate) trait MaProperty: Copy + Into<i32> + Send + Sync {
+pub(crate) trait MaProperty: Copy + Ord + Into<i32> + Send + Sync {
     fn checked_row(row: [i32; NUM_STORED_PROPS]) -> Option<[Self; NUM_STORED_PROPS]>;
 }
 

@@ -185,11 +185,24 @@ pub(crate) fn estimate_ac_plain_bits_pooled(
         }
         raw_bits += stream_raw_bits;
     }
+    let bits = ans_symbol_bits(code, streams.len(), |cl, sym| {
+        counts[cl * ALPHABET_SIZE + sym]
+    });
+    (bits + raw_bits as f64) as u64
+}
+
+/// Modeled ANS states and symbols. Keep raw bits separate until all
+/// floating-point terms have been added in cluster and symbol order.
+pub(super) fn ans_symbol_bits(
+    code: &OwnedEntropyCode,
+    streams: usize,
+    mut count: impl FnMut(usize, usize) -> u64,
+) -> f64 {
     // Every stream carries its 32-bit state, empty or not.
-    let mut bits = 32.0 * streams.len() as f64;
+    let mut bits = 32.0 * streams as f64;
     for (cl, histogram) in code.ans_histograms.iter().enumerate() {
         for (sym, &f) in histogram.freqs.iter().enumerate() {
-            let count = counts[cl * ALPHABET_SIZE + sym];
+            let count = count(cl, sym);
             if count == 0 {
                 continue;
             }
@@ -201,8 +214,7 @@ pub(crate) fn estimate_ac_plain_bits_pooled(
             bits += count as f64 * cost as f64;
         }
     }
-    bits += raw_bits as f64;
-    bits as u64
+    bits
 }
 
 #[cfg(test)]

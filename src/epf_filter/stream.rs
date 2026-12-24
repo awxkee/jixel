@@ -33,7 +33,7 @@
 //! does. Workers own row bands; band edges recompute the later stages' halos.
 //! Bands walk in column strips so every ring of the chain stays in L1.
 use super::kernels::{FilterRow, Kernels, Neighbor};
-use super::{LoopFilter, Stage, mirror};
+use super::{LoopFilter, Render, Stage, mirror};
 use crate::coder_scratch::CoderScratch;
 use crate::image::{Image3F, Plane};
 use crate::thread_pool::ThreadPool;
@@ -91,6 +91,7 @@ pub(super) struct Chain<'a> {
     pub(super) sigma: &'a [f32],
     pub(super) blocks_w: usize,
     pub(super) kernels: Kernels,
+    pub(super) render: Render,
     /// Target strip width in pixels, a multiple of the 8-pixel block.
     pub(super) strip: usize,
 }
@@ -223,7 +224,15 @@ impl Rings {
             }
         }
     }
-    fn filter(&self, stage: &Stage, sm: f32, y: isize, chain: &Chain<'_>, out: [&mut [f32]; 3]) {
+    fn filter(
+        &self,
+        stage: &Stage,
+        sm: f32,
+        y: isize,
+        chain: &Chain<'_>,
+        out: [&mut [f32]; 3],
+        y_only: bool,
+    ) {
         let b = stage.border;
         let (stride, off, w) = (
             self.span.stride,
@@ -262,7 +271,12 @@ impl Rings {
             sm,
             bsm: sm * chain.lf.border_sad_mul,
         };
-        (chain.kernels.filter)(row, out);
+        let kernel = if y_only {
+            chain.kernels.filter_y
+        } else {
+            chain.kernels.filter
+        };
+        kernel(row, out);
     }
 }
 
@@ -315,11 +329,22 @@ impl Band<'_, '_> {
         if s + 1 == chain.stages.len() {
             let r = (y - self.first) * w;
             let out = self.out.each_mut().map(|p| &mut p[r + lo..r + hi]);
-            ring.filter(stage, sm, yi, chain, out);
+            ring.filter(stage, sm, yi, chain, out, chain.render != Render::Full);
         } else {
             let (next_stage, _) = chain.stages[s + 1];
             let out = rest[0].row_mut(next_stage, yi, lo, hi);
-            ring.filter(stage, sm, yi, chain, out);
+            ring.filter(stage, sm, yi, chain, out, false);
+            if chain.render == Render::PilotPair
+                && y >= self.first
+                && y - self.first < self.out[0].len() / w
+            {
+                // Save the first pilot without the second stage's halo.
+                let r = (y - self.first) * w;
+                let Span { lo, hi, .. } = rest[0].span;
+                let start = rest[0].start(next_stage, yi) + rest[0].span.offset();
+                self.out[0][r + lo..r + hi]
+                    .copy_from_slice(&rest[0].pixels[1][start..start + hi - lo]);
+            }
             rest[0].pad(next_stage, yi, w);
         }
         self.next[s] = y + 1;
@@ -408,13 +433,43 @@ pub(super) fn render(
             out: out.each_mut().map(|p| &mut **p),
         };
         for strip in bounds.array_windows::<2>() {
-            let spans = spans(chain.stages, w, strip[0], strip[1]);
-            for ((rings, &(stage, _)), span) in band.rings.iter_mut().zip(chain.stages).zip(spans) {
+            let stage_spans = spans(chain.stages, w, strip[0], strip[1]);
+            for ((rings, &(stage, _)), span) in
+                band.rings.iter_mut().zip(chain.stages).zip(stage_spans)
+            {
                 rings.prepare(stage, span);
             }
             band.next = begin;
             for y in first..last {
                 band.produce(n - 1, y);
+            }
+            if chain.render == Render::PilotPair && strip[0] < strip[1] && strip[1] < w {
+                // The right halo can move a scalar difference into a fused
+                // vector. Only the last block can read that tail. Render it
+                // with the original strip end, dropping a multiple of 16
+                // pixels to preserve vector grouping across backends.
+                let lo = strip[0] + (strip[1] - strip[0] - 8) / 16 * 16;
+                let first_span = spans(&chain.stages[..1], w, lo, strip[1])[0];
+                let single = Chain {
+                    stages: &chain.stages[..1],
+                    render: Render::Luma,
+                    ..*chain
+                };
+                // Only plane 1 is written by Render::Luma. Redirect it
+                // to the saved pilot in plane 0, preserving plane 1.
+                let [single_y, double_y, unused] = &mut band.out;
+                let mut tail = Band {
+                    chain: &single,
+                    rings: band.rings,
+                    begin: [first, 0, 0],
+                    next: [first, 0, 0],
+                    first,
+                    out: [double_y, single_y, unused],
+                };
+                tail.rings[0].prepare(chain.stages[0].0, first_span);
+                for y in first..last {
+                    tail.produce(0, y);
+                }
             }
         }
     });

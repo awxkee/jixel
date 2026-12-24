@@ -304,19 +304,6 @@ pub(super) fn tokenize_channel_with_wp(
                 wp_params,
                 &mut gradient.wp,
             );
-        } else if predictors[chan] == PREDICTOR_GRADIENT {
-            // Keep the existing staged SIMD path for color gradients.
-            tokenize_plane_with_wp(
-                ctx,
-                |gx, gy| linear.plane_row(chan, y0 + gy)[x0 + gx],
-                gw,
-                gh,
-                PREDICTOR_GRADIENT,
-                grad_pack_fn,
-                gradient,
-                out,
-                wp_params,
-            );
         } else {
             tokenize_plane_rows(
                 ctx,

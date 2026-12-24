@@ -54,8 +54,8 @@ use crate::lossless::GroupLayout;
 use crate::lossless::level_compaction::LevelCompaction;
 use crate::lossless::ma_encoding::write_learned_tree_frame;
 use crate::lossless::ma_learning::{
-    dense_no_wp_final, finish_ma_learn, learn_best_layout, learn_ma_candidate, rank_bits,
-    rank_coarse, rank_presets,
+    LearnMode, dense_no_wp_final, finish_ma_learn, learn_best_layout, learn_ma_candidate,
+    rank_bits, rank_presets,
 };
 use crate::lossless::ma_source::{
     CoarseLearn, DENSE_FINAL_MIN_BITS_PER_VALUE, LearnedCandidate, MA_COARSE_MAX_LEAVES,
@@ -211,15 +211,17 @@ pub(super) fn learn_tree_candidates(
     // estimates rank right (two pages: the RGB frame written in vain, x2
     // the time).
     sources.keep_both = layouts.far && !palette.as_ref().is_some_and(GlobalPalette::is_bilevel);
-    // A single Medium gray plane falls below preset ranking's sample floor.
-    // With no palette to compare, the RGB ranking cannot change its preset,
-    // sampling budget or the final layout.
+    // With no palette and a fixed preset and budget, the ranking cannot
+    // change the final learn. A small single group is below the preset
+    // search floor and already fits both budgets, even at the slow tiers.
     let rank_unneeded = palette.is_none()
-        && frame.settings.speed == crate::Speed::Medium
-        && frame.num_color == 1
-        && frame.alpha.is_none()
-        && frame.grid.single_group()
-        && matches!(frame.kind, ModularFrameKind::Regular);
+        && matches!(frame.kind, ModularFrameKind::Regular)
+        && !frame.settings.lossy_layer
+        && ((!effort.tree_dense_sampling && !effort.tree_rank_deep())
+            || (frame.grid.single_group()
+                && frame.compaction.is_none()
+                && source_values_of(frame.xsize, frame.ysize, frame.coded_chans)
+                    < RANK_MIN_VALUES));
     if effort.tree_rank
         && !rank_unneeded
         && matches!(frame.settings.decoding_speed, crate::DecodingSpeed::Slow)
@@ -326,14 +328,15 @@ fn encode_level_compacted(
     scratch: &mut CoderScratch,
 ) -> Option<(BitWriter, bool)> {
     let coarse = |source: &MaSource<'_>, scratch: &mut CoderScratch| {
-        rank_coarse(
+        learn_ma_candidate(
             source,
             frame.xsize,
             frame.ysize,
+            layouts.rank_layout(),
             frame.min_symbol,
             wp_params,
             frame.use_wp,
-            layouts.rank_layout(),
+            LearnMode::RankOnly,
             LEVEL_COMPACTION_SAMPLING,
             pool,
             scratch,
@@ -650,8 +653,7 @@ struct SourcePlan {
     rgb_dense_wp: bool,
     /// The same for the palette source.
     palette_dense_wp: bool,
-    /// Ranking stages kept for the final learns (`tree_fresh_final_samples`
-    /// off): a final learn may start from them instead of sampling again.
+    /// Ranking stages eligible to start the final learns.
     rgb_stage: Option<CoarseLearn>,
     palette_stage: Option<CoarseLearn>,
     /// Both sources are learned and written whatever the estimates say: on
@@ -734,14 +736,15 @@ impl SourcePlan {
         scratch: &mut CoderScratch,
     ) {
         let sample = |source: &MaSource<'_>, scratch: &mut CoderScratch| {
-            rank_coarse(
+            learn_ma_candidate(
                 source,
                 frame.xsize,
                 frame.ysize,
+                layout,
                 frame.min_symbol,
                 self.wp_params,
                 frame.use_wp,
-                layout,
+                LearnMode::RankAndKeep,
                 self.rank_sampling,
                 pool,
                 scratch,
@@ -786,8 +789,12 @@ impl SourcePlan {
         let effort = frame.effort;
         let rank_layout = layouts.rank_layout();
         let header_bits = |params: WpParams| frame.wp_header_bits(params);
-        let keep_stages = !effort.tree_fresh_final_samples;
         let rank_presets_deep = effort.tree_rank_deep();
+        // With one source and one preset, retaining a full-resolution
+        // ranking sample cannot overlap another ranking pass. A denser
+        // final budget then visits exactly the same rows.
+        let keep_stages =
+            !effort.tree_fresh_final_samples || (palette.is_none() && !rank_presets_deep);
         // An ink frame is a palette image by construction: its color planes
         // hold one value per ink, so only the palette source is learned. A
         // two-color palette also stands alone: the RGB source never came
@@ -797,25 +804,26 @@ impl SourcePlan {
             || palette.is_some_and(GlobalPalette::is_bilevel);
         let rank_sampling = self.rank_sampling;
         let coarse = |source: &MaSource<'_>, wp_params: WpParams, scratch: &mut CoderScratch| {
-            let mut stage = rank_coarse(
+            let mode = if rank_presets_deep || !effort.tree_fresh_final_samples {
+                LearnMode::RankAndKeep
+            } else if keep_stages {
+                LearnMode::RankKeepStrideOne
+            } else {
+                LearnMode::RankOnly
+            };
+            learn_ma_candidate(
                 source,
                 xsize,
                 ysize,
+                rank_layout,
                 frame.min_symbol,
                 wp_params,
                 frame.use_wp,
-                rank_layout,
+                mode,
                 rank_sampling,
                 pool,
                 scratch,
-            )?;
-            if !keep_stages && !rank_presets_deep {
-                // Later ranking uses only the coarse estimate, and the final
-                // learn samples afresh. Release these rows before the next
-                // source allocates its sample set.
-                stage.samples = crate::ma_tree::MaSamples::with_capacity(0);
-            }
-            Some(stage)
+            )
         };
 
         let photo = |stage: &CoarseLearn| {
@@ -996,15 +1004,16 @@ impl SourcePlan {
 
     /// Drops the ranking stages the final learns cannot start from. A stage
     /// stands in for a final learn's first stage when both sampled the same
-    /// source under the same layout and budget. A direct full-sample
-    /// best-first learn can stand in for the complete tree when it exhausted
-    /// its splits before the ranking cap.
+    /// source under the same layout, WP mode and sampling stride. A direct
+    /// full-sample best-first learn can stand in for the complete tree when
+    /// it exhausted its splits before the ranking cap.
     fn keep_reusable_stages(&mut self, layouts: &LayoutPlan, reuse_complete: bool) {
         let rank_sampling = self.rank_sampling;
         let reusable = |stage: Option<CoarseLearn>, final_layout: GroupLayout, budget| {
             stage.filter(|stage| {
                 final_layout == layouts.rank_layout()
-                    && budget == rank_sampling
+                    && (budget == rank_sampling
+                        || (budget == MA_DENSE_SAMPLING && stage.stride == 1))
                     && (stage.samples.len() > MA_COARSE_TARGET_SAMPLES
                         // Sources with post-learn offsets use unpruned best-first growth.
                         || (reuse_complete
@@ -1014,12 +1023,14 @@ impl SourcePlan {
             })
         };
         self.rgb_stage = reusable(
-            self.rgb_stage.take(),
+            self.rgb_stage.take().filter(|_| !self.rgb_dense_no_wp),
             layouts.rgb()[0],
             self.final_budget(false),
         );
         self.palette_stage = reusable(
-            self.palette_stage.take(),
+            self.palette_stage
+                .take()
+                .filter(|_| !self.palette_dense_no_wp),
             layouts.all[0],
             self.final_budget(true),
         );
@@ -1317,19 +1328,33 @@ impl Tournament {
         // are written.
         let raced_source = raced.source(frame.xsize, frame.ysize);
         let (head, tail) = palette_layouts.split_at(1);
-        let mut learns = [(&source, first_stage), (&raced_source, None)].map(|(source, stage)| {
-            let learn = self.learn_palette_layouts(
-                frame,
-                sources,
-                source,
-                head,
-                stage,
-                f64::INFINITY,
-                pool,
-                scratch,
-            );
-            (source, learn)
-        });
+        // Neither order can be pruned until both estimates are available.
+        // Share workers across these independent learns on small palettes,
+        // keeping the order of the writes and their size tie-break intact.
+        let mut learns = [(&source, first_stage, None), (&raced_source, None, None)];
+        let threads = if frame.xsize * frame.ysize <= OrderRace::PARALLEL_MAX_PIXELS {
+            2
+        } else {
+            1
+        };
+        pool.steal_for_each_mut_with_threads(
+            scratch,
+            &mut learns,
+            threads,
+            |_, (source, stage, learn), scratch| {
+                *learn = self.learn_palette_layouts(
+                    frame,
+                    sources,
+                    source,
+                    head,
+                    stage.take(),
+                    f64::INFINITY,
+                    pool,
+                    scratch,
+                );
+            },
+        );
+        let mut learns = learns.map(|(source, _, learn)| (source, learn));
         let plain_coarse = learns
             .iter()
             .filter_map(|(_, learn)| learn.as_ref().map(|learn| learn.2))
@@ -1604,7 +1629,7 @@ impl Tournament {
                 frame.min_symbol,
                 sources.wp_params,
                 sources.final_wp(frame, false),
-                mixed.max_leaves(),
+                LearnMode::Full,
                 sources.final_budget(false),
                 pool,
                 scratch,

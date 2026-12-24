@@ -63,7 +63,7 @@ use rate_prices::RatePricesScope;
 
 pub(crate) use selection::{
     Chosen32Cost, FineMosaicScratch, LayoutDpScratch, LeafChoice, Recon64Scratch, SavedChild,
-    ScoreStrips, aggregate_quant, fill_ac_strategy,
+    ScoreStrips, SquareCosts, aggregate_quant, fill_ac_strategy,
 };
 
 const DCT8_ONLY_MAX_DISTANCE: f32 = 0.056_713_393;
@@ -294,9 +294,53 @@ impl MergeTuning {
         if k == 0.0 {
             return 1.0;
         }
-        let var = site_variance(opsin, x0, y0, n).max(1e-9);
+        Self::variance_bias(site_variance(opsin, x0, y0, n), k)
+    }
+
+    fn variance_bias(var: f32, k: f32) -> f32 {
+        let var = var.max(1e-9);
         let s = (dirty_log2f(var / SITE_BIAS_V0) / SITE_BIAS_OCTAVES).clamp(-1.0, 1.0);
         fast_exp(k * s)
+    }
+
+    /// The 32×32 site and its four 16×16 children share one luma read
+    /// and square per pixel. Accumulate each site's moments in its own
+    /// raster order so the threshold decisions stay bit-for-bit identical.
+    fn site_biases(&self, opsin: &Image3F, x0: usize, y0: usize) -> ([[f32; 2]; 2], f32) {
+        if self.site_k16 == 0.0 && self.site_k32 == 0.0 {
+            return ([[1.0; 2]; 2], 1.0);
+        }
+        if x0 + 32 > opsin.xsize() || y0 + 32 > opsin.ysize() {
+            let children = std::array::from_fn(|y| {
+                std::array::from_fn(|x| self.site_bias(opsin, x0 + x * 16, y0 + y * 16, 16))
+            });
+            return (children, self.site_bias(opsin, x0, y0, 32));
+        }
+        let mut total = [0.0f64; 2];
+        let mut children = [[1.0; 2]; 2];
+        let variance = |[s1, s2]: [f64; 2], n: f64| (s2 / n - (s1 / n).powi(2)).max(0.0) as f32;
+        for (sy, pair) in children.iter_mut().enumerate() {
+            let mut sums = [[0.0f64; 2]; 2];
+            let top = y0 + sy * 16;
+            for y in top..top + 16 {
+                let row = &opsin.plane_row(1, y)[x0..x0 + 32];
+                for (child, span) in sums.iter_mut().zip(row.as_chunks::<16>().0) {
+                    for &v in span {
+                        let v = f64::from(v);
+                        let square = v * v;
+                        child[0] += v;
+                        child[1] += square;
+                        total[0] += v;
+                        total[1] += square;
+                    }
+                }
+            }
+            *pair = sums.map(|s| Self::variance_bias(variance(s, 256.0), self.site_k16));
+        }
+        (
+            children,
+            Self::variance_bias(variance(total, 1024.0), self.site_k32),
+        )
     }
 
     pub(crate) fn new(distance: f32, arbiter: crate::Arbiter, speed: crate::Speed) -> Self {
@@ -687,6 +731,7 @@ fn strategy_cost64(
     }
     let mut distortion = 0.0f32;
     let mut rate = 0.0f32;
+    let scan_pos = crate::coeff_order::scan_pos_lut(cx * 8, cy * 8);
     for (c, coeff) in coeffs.iter().enumerate() {
         let qm_mult = if c == 0 {
             qm_mult_x
@@ -703,6 +748,7 @@ fn strategy_cost64(
         let (d, r) = channel_rd(
             ctx.sse_and_rate,
             ctx.rate_log2_lut,
+            scan_pos,
             &coeff[..size],
             matrix,
             c,
@@ -875,8 +921,9 @@ fn reconstruction_strategy_cost_bounded(
         // Luma first: its rate and distortion bound the complete cost from
         // below (every term is nonnegative and summed in the same order), so
         // a candidate can be dropped before any chroma work. The learned
-        // rate of the chroma channels needs no reconstruction and tightens
-        // the bound once more before the chroma phase.
+        // rate uses the same quantization as reconstruction. Keep the
+        // coefficient errors, but defer the chroma inverse transforms
+        // until the tighter rate bound passes.
         let table = prices.filter(|prices| prices.has_table(strategy));
         let lambda = reconstruction_lambda(distance);
         let coeffs: &mut [[f32; 4096]; 3] = coeffs;
@@ -905,6 +952,7 @@ fn reconstruction_strategy_cost_bounded(
                 distance,
                 cx,
                 cy,
+                &mut recon[1],
             )
         });
         let luma = {
@@ -1139,6 +1187,7 @@ fn luma_coefficient_error(
             error,
             ctx.rate_log2_lut,
             &[],
+            &mut [],
         )
     };
 }
@@ -1262,6 +1311,7 @@ fn coefficient_dist_and_rate(
     }
     let mut d_total = 0.0f32;
     let mut r_total = 0.0f32;
+    let scan_pos = crate::coeff_order::scan_pos_lut(cx * 8, cy * 8);
     for c in 0..3 {
         let qm_mult = if c == 0 {
             qm_mult_x
@@ -1273,6 +1323,7 @@ fn coefficient_dist_and_rate(
         let (d, r) = channel_rd(
             ctx.sse_and_rate,
             ctx.rate_log2_lut,
+            scan_pos,
             &coeffs[c][..size],
             inverse_matrix_for(ctx, strategy, c),
             c,
@@ -1431,7 +1482,11 @@ fn recon_input<'a>(
     ReconDistInput {
         idct: ctx.idct,
         quantization: ReconQuantization {
-            compute_rate,
+            mode: if compute_rate {
+                crate::inflated_cost::ReconMode::Fixed
+            } else {
+                crate::inflated_cost::ReconMode::Learned
+            },
             rate_log2_lut: ctx.rate_log2_lut,
             coeffs: [&coeffs[0], &coeffs[1], &coeffs[2]],
             inverse_matrices: [
@@ -1471,7 +1526,7 @@ fn recon_input<'a>(
     }
 }
 
-/// Raw learned bits of one channel's coefficients.
+/// Compute learned bits and leave the coefficient errors for the inverse transform.
 #[allow(clippy::too_many_arguments)]
 fn learned_channel_bits(
     ctx: &EncodingContext,
@@ -1485,10 +1540,11 @@ fn learned_channel_bits(
     distance: f32,
     cx: usize,
     cy: usize,
+    error: &mut [f32],
 ) -> f32 {
     prices
         .channel_rate_bits_with_class(
-            ctx, strategy, coeffs, c, qac, class_qac, qm_mult_x, distance, cx, cy,
+            ctx, strategy, coeffs, c, qac, class_qac, qm_mult_x, distance, cx, cy, error,
         )
         .expect("priced table")
 }
@@ -1512,7 +1568,7 @@ fn chroma_bits(
     cmap_factor: [f32; 3],
 ) -> f32 {
     let size = cx * cy * 64;
-    let [_, luma_error, _, _, _, rebased, ..] = recon;
+    let [x_error, luma_error, b_error, _, _, rebased, ..] = recon;
     (ctx.recon_error_kernels.combine)(
         &coeffs[c][..size],
         &luma_error[..size],
@@ -1531,6 +1587,7 @@ fn chroma_bits(
         distance,
         cx,
         cy,
+        if c == 0 { x_error } else { b_error },
     )
 }
 
@@ -1613,6 +1670,20 @@ fn reconstruction_dist_and_rate_with_class(
     let Some(prices) = table else {
         return (ctx.recon_dist_and_rate)(recon, &input, &ctx.recon_error_kernels);
     };
+    let y_bits = learned_channel_bits(
+        ctx,
+        prices,
+        strategy,
+        &coeffs[1],
+        1,
+        qac,
+        class_qac,
+        qm_mult_x,
+        distance,
+        cx,
+        cy,
+        &mut recon[1],
+    );
     let luma = (ctx.recon_luma_phase)(recon, &input, &ctx.recon_error_kernels);
     // Summed in channel order.
     let mut bits = 0f32;
@@ -1631,9 +1702,7 @@ fn reconstruction_dist_and_rate_with_class(
         cy,
         cmap_factor,
     );
-    bits += learned_channel_bits(
-        ctx, prices, strategy, &coeffs[1], 1, qac, class_qac, qm_mult_x, distance, cx, cy,
-    );
+    bits += y_bits;
     bits += chroma_bits(
         ctx,
         prices,

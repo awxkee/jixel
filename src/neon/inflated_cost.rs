@@ -28,7 +28,7 @@
  */
 
 use super::ac_strategy::neon_log2p1_f32;
-use crate::image::{Image3F, Plane};
+use crate::image::Image3F;
 use crate::inflated_cost::{
     LumaPhase, RateLog2Lut, ReconCost, ReconDistInput, ReconErrorKernels, ReconKernels,
     recon_chroma_phase_with_kernels, recon_dist_and_rate_with_kernels,
@@ -337,13 +337,12 @@ fn neon_kernels<'a, const BIASED: bool>(
     error: &'a ReconErrorKernels,
 ) -> ReconKernels<'a> {
     ReconKernels {
-        quantize: if input.quantization.compute_rate {
+        quantize: if input.quantization.mode == crate::inflated_cost::ReconMode::Fixed {
             recon_quantize_neon::<BIASED, true>
         } else {
             recon_quantize_neon::<BIASED, false>
         },
-        ssim: ssim_deficit_neon,
-        prepare: prepare_reconstruction_neon,
+        ssim: ssim_deficit_neon::<true>,
         error,
     }
 }
@@ -358,13 +357,12 @@ fn recon_dist_and_rate_neon_impl<const BIASED: bool>(
         scratch,
         input,
         &ReconKernels {
-            quantize: if input.quantization.compute_rate {
+            quantize: if input.quantization.mode == crate::inflated_cost::ReconMode::Fixed {
                 recon_quantize_neon::<BIASED, true>
             } else {
                 recon_quantize_neon::<BIASED, false>
             },
-            ssim: ssim_deficit_neon,
-            prepare: prepare_reconstruction_neon,
+            ssim: ssim_deficit_neon::<true>,
             error,
         },
     )
@@ -392,6 +390,7 @@ fn recon_quantize_neon<const BIASED: bool, const COMPUTE_RATE: bool>(
     coeff_error: &mut [f32],
     _rate_log2_lut: &RateLog2Lut,
     scan_pos: &[u32],
+    levels: &mut [i32],
 ) -> f32 {
     use super::ac_strategy::{SmallLevelIndex, SmallLevelTables};
     let n = width
@@ -399,6 +398,7 @@ fn recon_quantize_neon<const BIASED: bool, const COMPUTE_RATE: bool>(
         .expect("coefficient size overflow");
     // Two vectors per step on the rate path; `half` is a vector boundary.
     assert!(width.is_multiple_of(8) && half.is_multiple_of(4));
+    assert!(levels.is_empty() || (!COMPUTE_RATE && levels.len() >= n));
     assert!(coeff.len() >= n && inv.len() >= n && matrix.len() >= n && coeff_error.len() >= n);
     assert!(!COMPUTE_RATE || scan_pos.len() >= n);
     let scale = vdupq_n_f32(quant_scale);
@@ -465,6 +465,16 @@ fn recon_quantize_neon<const BIASED: bool, const COMPUTE_RATE: bool>(
                 } else {
                     all
                 };
+                if !levels.is_empty() {
+                    // SAFETY: levels spans at least width * height entries.
+                    // This complete vector lies within row y, like the error store.
+                    unsafe {
+                        vst1q_s32(
+                            levels.as_mut_ptr().add(y * width + x),
+                            vcvtq_s32_f32(vbslq_f32(active, quantized, zero)),
+                        );
+                    }
+                }
                 unsafe { vst1q_f32(error4.as_mut_ptr(), vbslq_f32(active, error, zero)) };
             }
         }
@@ -583,56 +593,17 @@ fn recon_quantize_neon<const BIASED: bool, const COMPUTE_RATE: bool>(
             * crate::inflated_cost::visited_zeros(nonzero, vmaxvq_u32(scan_acc), cx, cy)
 }
 
-#[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "neon")]
-fn prepare_reconstruction_neon(
-    plane: &Plane<f32>,
-    px: usize,
-    py: usize,
-    pixel_width: usize,
-    pixel_height: usize,
-    error: &[f32],
-    original: &mut [f32],
-    reconstructed: &mut [f32],
-) {
-    let n = pixel_width
-        .checked_mul(pixel_height)
-        .expect("reconstruction size overflow");
-    assert!(pixel_width.is_multiple_of(4));
-    assert!(error.len() >= n && original.len() >= n && reconstructed.len() >= n);
-    let (image_width, image_height) = (plane.xsize(), plane.ysize());
-    assert!(image_width != 0 && image_height != 0);
-    let source_x = px.min(image_width - 1);
-    let copied = pixel_width.min(image_width - source_x);
-    for (y, ((original_row, reconstructed_row), error_row)) in original
-        .chunks_exact_mut(pixel_width)
-        .zip(reconstructed.chunks_exact_mut(pixel_width))
-        .zip(error.chunks_exact(pixel_width))
-        .take(pixel_height)
-        .enumerate()
-    {
-        let source = plane.row(py.saturating_add(y).min(image_height - 1));
-        original_row[..copied].copy_from_slice(&source[source_x..source_x + copied]);
-        original_row[copied..].fill(source[image_width - 1]);
-        for ((output, value), delta) in reconstructed_row
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(original_row.as_chunks::<4>().0.iter())
-            .zip(error_row.as_chunks::<4>().0.iter())
-        {
-            let values = unsafe { vld1q_f32(value.as_ptr()) };
-            let errors = unsafe { vld1q_f32(delta.as_ptr()) };
-            unsafe { vst1q_f32(output.as_mut_ptr(), vsubq_f32(values, errors)) };
-        }
-    }
-}
-
 /// # Safety
 /// AArch64 NEON must be available. Dimensions and slice lengths are validated.
 #[target_feature(enable = "neon")]
-pub(crate) fn ssim_deficit_neon(orig: &[f32], recon: &[f32], width: usize, height: usize) -> f32 {
-    validate_ssim_inputs(orig, recon, width, height);
+pub(crate) fn ssim_deficit_neon<const FROM_ERROR: bool>(
+    orig: &[f32],
+    stride: usize,
+    recon: &[f32],
+    width: usize,
+    height: usize,
+) -> f32 {
+    validate_ssim_inputs(orig, stride, recon, width, height);
     const C1: f32 = 1e-4;
     const C2: f32 = 9e-4;
     const INV_64: f32 = 1.0 / 64.0;
@@ -641,13 +612,17 @@ pub(crate) fn ssim_deficit_neon(orig: &[f32], recon: &[f32], width: usize, heigh
         for wx in 0..width / 8 {
             let (x0, y0) = (wx * 8, wy * 8);
             let base_index = y0 * width + x0;
-            let base_o = orig[base_index];
-            let base_r = recon[base_index];
+            let base_o = orig[y0 * stride + x0];
+            let base_r = if FROM_ERROR {
+                base_o - recon[base_index]
+            } else {
+                recon[base_index]
+            };
             let base_ov = vdupq_n_f32(base_o);
             let base_rv = vdupq_n_f32(base_r);
             let (mut sum_o, mut sum_r) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
             for (orig_row, recon_row) in orig
-                .chunks_exact(width)
+                .chunks(stride)
                 .zip(recon.chunks_exact(width))
                 .skip(y0)
                 .take(8)
@@ -660,14 +635,15 @@ pub(crate) fn ssim_deficit_neon(orig: &[f32], recon: &[f32], width: usize, heigh
                     .iter()
                     .zip(recon8.as_chunks::<4>().0)
                 {
-                    sum_o = vaddq_f32(
-                        sum_o,
-                        vsubq_f32(unsafe { vld1q_f32(orig4.as_ptr()) }, base_ov),
-                    );
-                    sum_r = vaddq_f32(
-                        sum_r,
-                        vsubq_f32(unsafe { vld1q_f32(recon4.as_ptr()) }, base_rv),
-                    );
+                    let original = unsafe { vld1q_f32(orig4.as_ptr()) };
+                    let other = unsafe { vld1q_f32(recon4.as_ptr()) };
+                    let decoded = if FROM_ERROR {
+                        vsubq_f32(original, other)
+                    } else {
+                        other
+                    };
+                    sum_o = vaddq_f32(sum_o, vsubq_f32(original, base_ov));
+                    sum_r = vaddq_f32(sum_r, vsubq_f32(decoded, base_rv));
                 }
             }
             let mean_o = f32::mul_add(vaddvq_f32(sum_o), INV_64, base_o);
@@ -677,7 +653,7 @@ pub(crate) fn ssim_deficit_neon(orig: &[f32], recon: &[f32], width: usize, heigh
             let (mut var_o, mut var_r, mut cov) =
                 (vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0));
             for (orig_row, recon_row) in orig
-                .chunks_exact(width)
+                .chunks(stride)
                 .zip(recon.chunks_exact(width))
                 .skip(y0)
                 .take(8)
@@ -690,8 +666,15 @@ pub(crate) fn ssim_deficit_neon(orig: &[f32], recon: &[f32], width: usize, heigh
                     .iter()
                     .zip(recon8.as_chunks::<4>().0)
                 {
-                    let o = vsubq_f32(unsafe { vld1q_f32(orig4.as_ptr()) }, mean_ov);
-                    let r = vsubq_f32(unsafe { vld1q_f32(recon4.as_ptr()) }, mean_rv);
+                    let original = unsafe { vld1q_f32(orig4.as_ptr()) };
+                    let other = unsafe { vld1q_f32(recon4.as_ptr()) };
+                    let decoded = if FROM_ERROR {
+                        vsubq_f32(original, other)
+                    } else {
+                        other
+                    };
+                    let o = vsubq_f32(original, mean_ov);
+                    let r = vsubq_f32(decoded, mean_rv);
                     var_o = vfmaq_f32(var_o, o, o);
                     var_r = vfmaq_f32(var_r, r, r);
                     cov = vfmaq_f32(cov, o, r);
@@ -725,6 +708,14 @@ mod tests {
     };
 
     #[test]
+    fn strided_ssim_matches_reconstruction() {
+        crate::inflated_cost::check_strided_ssim(
+            ssim_deficit_neon::<true>,
+            ssim_deficit_neon::<false>,
+        );
+    }
+
+    #[test]
     fn ssim_neon_matches_scalar() {
         let mut state = 91u32;
         for (width, height) in [(8, 8), (16, 8), (8, 16), (16, 16), (32, 32)] {
@@ -737,7 +728,7 @@ mod tests {
                 recon[i] = orig[i] + ((i % 13) as f32 - 6.0) * 0.0007;
             }
             let scalar = ssim_deficit_scalar(&orig, &recon, width, height);
-            let simd = unsafe { ssim_deficit_neon(&orig, &recon, width, height) };
+            let simd = unsafe { ssim_deficit_neon::<false>(&orig, width, &recon, width, height) };
             let tolerance = 2e-4f32.max(scalar.abs() * 2e-5);
             assert!(
                 (simd - scalar).abs() <= tolerance,
@@ -795,7 +786,7 @@ mod tests {
             let input = ReconDistInput {
                 idct: &idct,
                 quantization: ReconQuantization {
-                    compute_rate: true,
+                    mode: crate::inflated_cost::ReconMode::Fixed,
                     rate_log2_lut: rate_log2_lut(),
                     coeffs: [&coeffs[0], &coeffs[1], &coeffs[2]],
                     inverse_matrices: inv,
@@ -875,8 +866,9 @@ mod tests {
 
     #[test]
     fn ssim_neon_rejects_short_slices_before_loading() {
-        let result =
-            std::panic::catch_unwind(|| unsafe { ssim_deficit_neon(&[0.0; 63], &[0.0; 64], 8, 8) });
+        let result = std::panic::catch_unwind(|| unsafe {
+            ssim_deficit_neon::<false>(&[0.0; 63], 8, &[0.0; 64], 8, 8)
+        });
         assert!(result.is_err());
     }
 }

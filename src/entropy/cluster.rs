@@ -404,7 +404,7 @@ pub(crate) fn cluster_histograms(
     context_map: &mut Vec<u8>,
     huffman_pool: &mut Vec<HuffmanNode>,
 ) {
-    cluster_histograms_inner(
+    *histograms = cluster_histograms_inner(
         histograms,
         context_map,
         false,
@@ -418,13 +418,13 @@ pub(crate) fn cluster_histograms(
 /// `isolate_single_symbol` gives every single-symbol histogram its own cluster
 /// before seeding; see `cluster_histograms_inner`.
 pub(crate) fn cluster_histograms_with_pool(
-    histograms: &mut Vec<Histogram>,
+    histograms: &[Histogram],
     context_map: &mut Vec<u8>,
     huffman_pool: &mut Vec<HuffmanNode>,
     isolate_single_symbol: bool,
     max_clusters: usize,
     pool: Option<&ThreadPool>,
-) {
+) -> Vec<Histogram> {
     cluster_histograms_inner(
         histograms,
         context_map,
@@ -433,7 +433,7 @@ pub(crate) fn cluster_histograms_with_pool(
         max_clusters,
         huffman_pool,
         pool,
-    );
+    )
 }
 
 /// `max_clusters` (at most `CLUSTERS_LIMIT`) bounds the clusters produced,
@@ -791,26 +791,25 @@ fn assign_prefix_histograms_parallel(
 }
 
 fn cluster_histograms_inner(
-    histograms: &mut Vec<Histogram>,
+    inp: &[Histogram],
     context_map: &mut Vec<u8>,
     refined: bool,
     isolate_single_symbol: bool,
     max_clusters: usize,
     huffman_pool: &mut Vec<HuffmanNode>,
     pool: Option<&ThreadPool>,
-) {
-    if histograms.len() <= 1 {
+) -> Vec<Histogram> {
+    if inp.len() <= 1 {
         context_map.clear();
-        context_map.resize(histograms.len(), 0);
-        return;
+        context_map.resize(inp.len(), 0);
+        return inp.to_vec();
     }
 
     const UNMAPPED: u8 = u8::MAX;
 
-    let max_histograms = CLUSTERS_LIMIT.min(max_clusters).min(histograms.len());
+    let max_histograms = CLUSTERS_LIMIT.min(max_clusters).min(inp.len());
     let unassigned = max_histograms as u8;
 
-    let inp = core::mem::take(histograms);
     let n = inp.len();
     let mut symbols: Vec<u8> = vec![unassigned; n];
 
@@ -841,10 +840,9 @@ fn cluster_histograms_inner(
         }
     }
     if largest_count == 0 {
-        *histograms = vec![Histogram::new()];
         context_map.clear();
         context_map.resize(n, 0);
-        return;
+        return vec![Histogram::new()];
     }
 
     let mut out: Vec<Histogram> = Vec::with_capacity(max_histograms);
@@ -973,7 +971,7 @@ fn cluster_histograms_inner(
 
     if !refined {
         if !assign_prefix_histograms_parallel(
-            &inp,
+            inp,
             &in_costs,
             &mut out,
             &mut out_costs,
@@ -1128,10 +1126,10 @@ fn cluster_histograms_inner(
         }
     }
 
-    *histograms = reordered;
     context_map.clear();
     context_map.reserve(symbols.len());
     context_map.extend(symbols.iter().map(|&symbol| remap[symbol as usize]));
+    reordered
 }
 
 /// Order-0 bits the signaled context map saves when clusters holding `a` and
@@ -1593,8 +1591,8 @@ mod tests {
         }
 
         let mut map = Vec::new();
-        cluster_histograms_with_pool(
-            &mut histograms,
+        let _ = cluster_histograms_with_pool(
+            &histograms,
             &mut map,
             &mut Vec::new(),
             true,
@@ -1787,11 +1785,11 @@ mod tests {
     }
 
     fn assert_fixed_matches_allocating(n: usize, refined: bool) {
-        let mut expected = inputs(n);
+        let inputs_for_expected = inputs(n);
         let mut expected_map = Vec::new();
         let mut expected_pool = Vec::with_capacity(1024);
-        cluster_histograms_inner(
-            &mut expected,
+        let expected = cluster_histograms_inner(
+            &inputs_for_expected,
             &mut expected_map,
             refined,
             false,

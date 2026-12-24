@@ -28,6 +28,35 @@
  */
 use std::arch::aarch64::*;
 
+#[target_feature(enable = "neon")]
+pub(crate) fn dequantize_y_neon(
+    levels: &[i32],
+    matrix: &[f32],
+    bias: crate::group::DequantBias,
+    inv_qac: f32,
+    dst: &mut [f32],
+) {
+    debug_assert_eq!(levels.len(), matrix.len());
+    debug_assert_eq!(levels.len(), dst.len());
+    debug_assert!(levels.len().is_multiple_of(4));
+    let scale = vdupq_n_f32(inv_qac);
+    for ((q, m), out) in levels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(matrix.as_chunks::<4>().0)
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
+        // SAFETY: each chunk holds one complete vector, accessed unaligned.
+        unsafe {
+            let qf = vcvtq_f32_s32(vld1q_s32(q.as_ptr()));
+            let level = super::ac_strategy::neon_dequantized_level_f32(qf, bias);
+            let value = vmulq_f32(vmulq_f32(level, vld1q_f32(m.as_ptr())), scale);
+            vst1q_f32(out.as_mut_ptr(), value);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "neon")]
 pub(crate) fn quantize_block_ac_neon(

@@ -117,9 +117,8 @@ pub(crate) fn uint_encode(value: u32) -> (u32, u32, u32) {
         (value, 0, 0)
     } else {
         let n = 31 - value.leading_zeros();
-        let m = value - (1 << n);
-        let token = (n << 2) + (m >> (n - 2));
         let nbits = n - 2;
+        let token = (n << 2) | ((value >> nbits) & 3);
         let bits = value & ((1u32 << nbits) - 1);
         (token, nbits, bits)
     }
@@ -164,6 +163,19 @@ pub(crate) fn pack_signed(value: i32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_uint_preserves_top_and_extra_bits() {
+        for n in 4..32 {
+            let mask = (1u32 << (n - 2)) - 1;
+            for high in 0..4 {
+                for low in [0, 1, mask] {
+                    let value = ((4 + high) << (n - 2)) | low;
+                    assert_eq!(uint_encode(value), (4 * n + high, n - 2, low));
+                }
+            }
+        }
+    }
 
     #[test]
     fn uint_encode_boundary_16() {

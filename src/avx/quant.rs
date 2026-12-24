@@ -28,6 +28,35 @@
  */
 use std::arch::x86_64::*;
 
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn dequantize_y_avx2(
+    levels: &[i32],
+    matrix: &[f32],
+    bias: crate::group::DequantBias,
+    inv_qac: f32,
+    dst: &mut [f32],
+) {
+    debug_assert_eq!(levels.len(), matrix.len());
+    debug_assert_eq!(levels.len(), dst.len());
+    debug_assert!(levels.len().is_multiple_of(8));
+    let scale = _mm256_set1_ps(inv_qac);
+    for ((q, m), out) in levels
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(matrix.as_chunks::<8>().0)
+        .zip(dst.as_chunks_mut::<8>().0)
+    {
+        // SAFETY: each chunk holds one complete vector, accessed unaligned.
+        unsafe {
+            let qf = _mm256_cvtepi32_ps(_mm256_loadu_si256(q.as_ptr().cast()));
+            let level = super::ac_strategy::avx_dequantized_level_f32(qf, bias);
+            let value = _mm256_mul_ps(_mm256_mul_ps(level, _mm256_loadu_ps(m.as_ptr())), scale);
+            _mm256_storeu_ps(out.as_mut_ptr(), value);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2")]
 pub(crate) fn quantize_block_ac_avx2(

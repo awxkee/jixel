@@ -3,6 +3,15 @@ use crate::color_correlation::{CflRdCostFn, CflRdCostsFn};
 fn backends() -> Vec<(CflRdCostsFn, CflRdCostFn)> {
     #[allow(unused_mut)]
     let mut out: Vec<(CflRdCostsFn, CflRdCostFn)> = vec![];
+    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        out.push((
+            |m, s, f, r, i, w, l, b, c| unsafe {
+                crate::neon::cfl_rd_costs_neon(m, s, f, r, i, w, l, b, c)
+            },
+            |m, s, f, w, l, b| unsafe { crate::neon::cfl_rd_cost_neon(m, s, f, w, l, b) },
+        ));
+    }
     #[cfg(all(target_arch = "x86_64", feature = "avx"))]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
         out.push((
@@ -37,6 +46,29 @@ fn winner(costs: &[f32], rates: &[f32]) -> usize {
         }
     }
     best.1
+}
+
+#[test]
+fn zero_vectors_keep_half_steps_in_every_lane() {
+    use crate::color_correlation::cfl_rd_cost_scalar;
+
+    let bias = crate::group::DequantBias::DEFAULT[0];
+    // One nonzero residual makes the reduction exact for any vector width.
+    // With zero lambda, a level of +/-1 wins at the half-step.
+    for (batch, single) in backends() {
+        for x in [0.5f32.next_down(), 0.5, 0.5f32.next_up()] {
+            for lane in 0..8 {
+                let m = [0.0; 64];
+                let mut s = [-0.0; 64];
+                s[32 + lane] = if lane % 2 == 0 { x } else { -x };
+                let expected = cfl_rd_cost_scalar(&m, &s, 0.0, 1.0, 0.0, bias);
+                assert_eq!(single(&m, &s, 0.0, 1.0, 0.0, bias), expected);
+                let mut costs = [0.0; 4];
+                batch(&m, &s, &[0.0; 4], &[0.0; 4], 0, 1.0, 0.0, bias, &mut costs);
+                assert_eq!(costs, [expected; 4]);
+            }
+        }
+    }
 }
 
 #[test]

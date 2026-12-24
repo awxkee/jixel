@@ -106,12 +106,9 @@ pub(crate) fn non_zero_bucket(non_zeros: u32) -> u32 {
     }
 }
 
-/// Fine tokenization layout for the lossy path: every base block context is
-/// split by a per-image quant-field threshold into two classes. The final
-/// signaled map is decided *after* tokenization from real token statistics
-/// (splits kept only where they pay, within the spec's 16-context budget) and
-/// tokens are remapped; this layout only has to be a superset of every final
-/// map.
+/// RDOQ prices and adaptive block-context planning use the fine layout.
+/// Every base block context is split by a per-image quant-field threshold
+/// into two classes. This layout covers every possible final map.
 pub(crate) const K_NUM_QF_CLASSES: usize = 2;
 pub(crate) const K_NUM_FINE_BLOCK_CTXS: usize = K_NUM_BLOCK_CTXS * K_NUM_QF_CLASSES;
 pub(crate) const K_NUM_FINE_AC_CONTEXTS: usize =
@@ -315,12 +312,9 @@ pub(crate) static K_COEFF_ORDER_32X16: [u16; 512] = [
     414, 415, 445, 475, 505, 506, 476, 446, 447, 477, 507, 508, 478, 479, 509, 510, 511,
 ];
 
-/// The signaled block-context layout decided per image after tokenization.
-///
-/// Tokens are produced on the fine layout (every base context split by the
-/// quant-field threshold); this plan says which splits are kept and which
-/// chroma contexts are merged to stay inside the spec's 16-id budget. A plan
-/// equal to [`AcCtxPlan::baseline`] signals byte-for-byte the legacy map.
+/// The signaled block-context layout. Fixed maps are known before writing
+/// the final tokens. Adaptive maps are chosen from fine token statistics,
+/// retaining splits and merging chroma contexts within the 16-id budget.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct AcCtxPlan {
     pub(crate) nbc: u8,
@@ -330,6 +324,28 @@ pub(crate) struct AcCtxPlan {
 }
 
 impl AcCtxPlan {
+    /// The map used directly by fixed-layout encodes and as the baseline
+    /// for the adaptive plan comparison.
+    pub(crate) fn fixed(square_merges: bool) -> Self {
+        if square_merges {
+            Self::baseline()
+        } else {
+            Self::dct8_only()
+        }
+    }
+
+    /// Generate the same pair of context IDs as remapping a count token
+    /// and its first density context, once per block channel.
+    #[inline]
+    pub(crate) fn token_contexts(&self, predicted: u32, fine: u32) -> (u32, u32) {
+        let bc = u32::from(self.fine_to_final[fine as usize]);
+        let nbc = u32::from(self.nbc);
+        (
+            non_zero_bucket(predicted) * nbc + bc,
+            nbc * K_NON_ZERO_BUCKETS as u32 + bc * K_ZERO_DENSITY_CONTEXT_COUNT as u32,
+        )
+    }
+
     /// The legacy 15-context map: qf classes collapsed, nothing merged.
     pub(crate) fn baseline() -> Self {
         let mut fine_to_final = [0u8; K_NUM_FINE_BLOCK_CTXS];
@@ -343,7 +359,7 @@ impl AcCtxPlan {
         }
     }
 
-    /// One coarse block context for Fastest's all-DCT8 stream. This avoids
+    /// One coarse block context for UltraFast's all-DCT8 stream. This avoids
     /// allocating and clustering thousands of unreachable transform contexts.
     pub(crate) fn dct8_only() -> Self {
         let mut fine_to_final = [0u8; K_NUM_FINE_BLOCK_CTXS];
@@ -642,6 +658,28 @@ mod tests {
         CHANNEL_ROW, K_COMPACT_BLOCK_CONTEXT_MAP, K_NUM_AC_STRATEGY_CODES, K_NUM_BLOCK_CTXS,
         K_NUM_ORDERS, K_STRATEGY_ORDER, block_context,
     };
+
+    #[test]
+    fn fixed_token_contexts_match_fine_remapping() {
+        use super::{
+            AcCtxPlan, K_NUM_FINE_BLOCK_CTXS, K_ZERO_DENSITY_CONTEXT_COUNT, fine_non_zero_context,
+            fine_zero_density_contexts_offset,
+        };
+
+        for plan in [AcCtxPlan::fixed(false), AcCtxPlan::fixed(true)] {
+            for fine in 0..K_NUM_FINE_BLOCK_CTXS as u32 {
+                for predicted in 0..=64 {
+                    let (count, _) = plan.token_contexts(predicted, fine);
+                    assert_eq!(count, plan.remap(fine_non_zero_context(predicted, fine)));
+                }
+                let (_, offset) = plan.token_contexts(0, fine);
+                let previous = fine_zero_density_contexts_offset(fine);
+                for z in 0..K_ZERO_DENSITY_CONTEXT_COUNT as u32 {
+                    assert_eq!(offset + z, plan.remap(previous + z));
+                }
+            }
+        }
+    }
 
     /// The encoder must derive exactly the contexts the signaled map implies, or
     /// the decoder reads different histograms. Channel order differs between the

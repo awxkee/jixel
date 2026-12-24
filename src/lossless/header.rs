@@ -469,19 +469,38 @@ pub(crate) fn write_patch_dictionary_with_pool(
     w: &mut BitWriter,
     pool: Option<&crate::thread_pool::ThreadPool>,
 ) {
-    let given = encode_patch_dictionary(&patch_dictionary_tokens(references, has_alpha), scratch);
-    // Occurrences are coded as deltas from the previous one; race a priced
-    // shortest-path order against the given one on the real stream.
-    if let Some(reordered) = reorder_occurrences(references, pool.map(|pool| (pool, &mut *scratch)))
+    // Occurrences use deltas from the previous position. The two orders
+    // can be encoded independently, including the search for the second.
+    // Keep the given order on ties, regardless of which job finishes first.
+    let encode = |job, scratch: &mut CoderScratch| {
+        let reordered;
+        let entries = if job == 0 {
+            references
+        } else {
+            reordered = reorder_occurrences(references, pool.map(|pool| (pool, &mut *scratch)))?;
+            &reordered
+        };
+        Some(encode_patch_dictionary(
+            &patch_dictionary_tokens(entries, has_alpha),
+            scratch,
+        ))
+    };
+    let (given, candidate) = if let Some(pool) = pool
+        && pool.num_threads() > 1
+        && references.iter().map(|r| r.positions.len()).sum::<usize>() >= 1024
     {
-        let candidate =
-            encode_patch_dictionary(&patch_dictionary_tokens(&reordered, has_alpha), scratch);
-        if candidate.bits_written() < given.bits_written() {
-            w.append(&candidate);
-            return;
-        }
+        let mut results = pool.steal_map(scratch, 2, encode).into_iter();
+        (results.next().unwrap().unwrap(), results.next().unwrap())
+    } else {
+        (encode(0, scratch).unwrap(), encode(1, scratch))
+    };
+    if let Some(candidate) = candidate
+        && candidate.bits_written() < given.bits_written()
+    {
+        w.append(&candidate);
+    } else {
+        w.append(&given);
     }
-    w.append(&given);
 }
 
 const PATCH_POSITION: u32 = 4;

@@ -41,11 +41,15 @@ use std::sync::Mutex;
 const ALPHABET: usize = 128;
 const HELD_KARP_MAX: usize = 9;
 const NEIGHBORS: usize = 8;
+const AXIS_STEPS: usize = 2;
+// The nearest points plus predecessors and successors in both axis orders.
+const MAX_NEIGHBORS: usize = NEIGHBORS + 4 * AXIS_STEPS;
 const OR_OPT_SEGMENT: usize = 3;
 const MAX_ROUNDS: usize = 8;
 const MAX_POINTS: usize = 1 << 16;
 const MIN_GAIN: f64 = 1e-3;
-const SMALL_VALUES: usize = 4096;
+// A power of two for the combined bounds check in PathCost::step.
+const STEP_RADIUS: i32 = 8192;
 
 pub(crate) type Pos = (i32, i32);
 
@@ -54,7 +58,8 @@ pub(crate) type Pos = (i32, i32);
 #[derive(Clone)]
 pub(crate) struct Prices {
     tokens: [f32; ALPHABET],
-    small: Vec<f32>,
+    steps: Vec<f32>,
+    exact_sums: bool,
 }
 
 impl Prices {
@@ -80,26 +85,30 @@ impl Prices {
                 (denom / 0.5).log2() + (t + 1 - span) as f32
             };
         }
-        let small = (0..SMALL_VALUES as u32)
-            .map(|v| Self::encoded_bits(&bits, v))
-            .collect();
         Self {
             tokens: bits,
-            small,
+            steps: Vec::new(),
+            exact_sums: false,
         }
-    }
-
-    fn encoded_bits(tokens: &[f32; ALPHABET], value: u32) -> f32 {
-        let (token, nbits, _) = uint_encode(value);
-        tokens[(token as usize).min(ALPHABET - 1)] + nbits as f32
     }
 
     #[inline]
     pub(crate) fn bits(&self, value: u32) -> f32 {
-        match self.small.get(value as usize) {
-            Some(&bits) => bits,
-            None => Self::encoded_bits(&self.tokens, value),
-        }
+        let (token, nbits, _) = uint_encode(value);
+        self.tokens[(token as usize).min(ALPHABET - 1)] + nbits as f32
+    }
+
+    // Only the local search reuses prices enough to warrant a table.
+    // Index it by signed difference so neither axis needs zigzag encoding
+    // in the inner loop, and share it across sets for this pricing round.
+    fn cache_steps(&mut self) {
+        self.steps = (-STEP_RADIUS..STEP_RADIUS)
+            .map(|d| self.bits(pack_signed(d)))
+            .collect();
+        // Every f32 axis price in this range is a multiple of 2^-24.
+        // Even 2 * MAX_POINTS of them fit exactly in 49 bits, so path
+        // differences computed from suffixes and prefixes agree in f64.
+        self.exact_sums = self.steps.iter().all(|v| (0.5..=256.0).contains(v));
     }
 }
 
@@ -117,7 +126,30 @@ impl PathCost<'_> {
 
     #[inline]
     fn step(&self, a: Pos, b: Pos) -> f32 {
-        self.delta.bits(pack_signed(b.0 - a.0)) + self.delta.bits(pack_signed(b.1 - a.1))
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let x = dx.wrapping_add(STEP_RADIUS) as u32 as usize;
+        let y = dy.wrapping_add(STEP_RADIUS) as u32 as usize;
+        // The table is empty or has power-of-two length, so a single
+        // comparison checks both axes. Large steps use the same prices.
+        let steps = &self.delta.steps;
+        if (x | y) < steps.len() {
+            steps[x] + steps[y]
+        } else {
+            self.delta.bits(pack_signed(dx)) + self.delta.bits(pack_signed(dy))
+        }
+    }
+
+    #[inline]
+    fn bounded_step(&self) -> impl Fn(Pos, Pos) -> f64 + '_ {
+        const LEN: usize = 2 * STEP_RADIUS as usize;
+        let steps = &self.delta.steps[..LEN];
+        move |a: Pos, b: Pos| {
+            // Coordinates are in 0..STEP_RADIUS. The masks only
+            // expose the proven bounds to the compiler.
+            let x = (b.0 - a.0 + STEP_RADIUS) as usize;
+            let y = (b.1 - a.1 + STEP_RADIUS) as usize;
+            (steps[x & (LEN - 1)] + steps[y & (LEN - 1)]) as f64
+        }
     }
 
     fn of(&self, points: &[Pos], order: &[usize]) -> f64 {
@@ -145,7 +177,7 @@ pub(crate) fn order_sets(
     workers: Option<(&ThreadPool, &mut CoderScratch)>,
 ) -> Vec<Vec<usize>> {
     const PRICE_ROUNDS: usize = 2;
-    const NEIGHBOR_CACHE_BYTES: usize = 4 * 1024 * 1024;
+    const NEIGHBOR_CACHE_BYTES: usize = 6 * 1024 * 1024;
     // Large dot dictionaries have several expensive sets. Limit the number
     // of simultaneous searches over sets above `SMALL_SET_POINTS` to bound
     // their transient workspace.
@@ -163,17 +195,18 @@ pub(crate) fn order_sets(
                 .nth(1)
                 .is_some()
     });
-    let sweeps: Vec<Vec<Vec<usize>>> = sets
-        .iter()
-        .zip(movable)
-        .map(|(points, &m)| {
-            if m && points.len() > HELD_KARP_MAX {
-                serpentine_sweeps(points)
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
+    let sweeps_for = |i: usize| {
+        if movable[i] && sets[i].len() > HELD_KARP_MAX {
+            serpentine_sweeps(&sets[i])
+        } else {
+            Vec::new()
+        }
+    };
+    let sweeps: Vec<_> = if let Some((pool, scratch)) = &mut workers {
+        pool.steal_map(scratch, sets.len(), |i, _| sweeps_for(i))
+    } else {
+        (0..sets.len()).map(sweeps_for).collect()
+    };
     let mut orders = given;
     let mut best = self_priced(sets, &orders, one_context);
     for k in 0..SWEEPS.len() {
@@ -191,8 +224,15 @@ pub(crate) fn order_sets(
     // with a cap on storage across all sets in a dictionary.
     let mut neighbors_by_set: Vec<Option<NeighborLists>> = (0..sets.len()).map(|_| None).collect();
     let remaining_bytes = Mutex::new(NEIGHBOR_CACHE_BYTES);
+    let has_local_search = sets
+        .iter()
+        .zip(movable)
+        .any(|(points, &m)| m && points.len() > HELD_KARP_MAX && points.len() <= MAX_POINTS);
     for round in 0..PRICE_ROUNDS {
-        let (first, delta) = learn(sets, &orders, one_context);
+        let (first, mut delta) = learn(sets, &orders, one_context);
+        if has_local_search {
+            delta.cache_steps();
+        }
         let cost = PathCost {
             first: &first,
             delta: &delta,
@@ -223,6 +263,13 @@ pub(crate) fn order_sets(
             // Only the large sets carry a workspace worth bounding; the many
             // small ones of a dot dictionary use every worker.
             let large = tasks.partition_point(|(r, _)| sets[*r].len() > SMALL_SET_POINTS);
+            // If all large searches already fit the concurrency cap, the
+            // smaller sets can occupy otherwise idle workers immediately.
+            let large = if large <= MAX_SEARCH_THREADS || pool.num_threads() <= MAX_SEARCH_THREADS {
+                0
+            } else {
+                large
+            };
             let (large, small) = tasks.split_at_mut(large);
             for (tasks, threads) in [(large, MAX_SEARCH_THREADS), (small, pool.num_threads())] {
                 pool.steal_for_each_mut_with_threads(
@@ -376,13 +423,13 @@ fn held_karp(points: &[Pos], cost: &PathCost) -> Vec<usize> {
 }
 
 struct NeighborLists {
-    offsets: Vec<usize>,
-    indices: Vec<usize>,
+    offsets: Vec<u32>,
+    indices: Vec<u16>,
 }
 
 impl NeighborLists {
     fn capacity_bytes(&self) -> usize {
-        (self.offsets.capacity() + self.indices.capacity()) * size_of::<usize>()
+        self.offsets.capacity() * size_of::<u32>() + self.indices.capacity() * size_of::<u16>()
     }
 }
 
@@ -390,7 +437,15 @@ impl NeighborLists {
 /// neighbors in row-major and column-major order, which keep long runs along
 /// one row or column reachable.
 fn neighbor_lists(points: &[Pos]) -> NeighborLists {
+    // IDs are 0..n and each point contributes at most MAX_NEIGHBORS
+    // entries. Narrow IDs keep the lists resident across pricing rounds.
+    const {
+        assert!(
+            MAX_POINTS - 1 <= u16::MAX as usize && MAX_POINTS * MAX_NEIGHBORS <= u32::MAX as usize
+        );
+    }
     let n = points.len();
+    assert!(n <= MAX_POINTS);
     let (min_x, max_x) = points
         .iter()
         .fold((i32::MAX, i32::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
@@ -429,23 +484,17 @@ fn neighbor_lists(points: &[Pos]) -> NeighborLists {
     by_row.shared_sort_unstable_by_key(|&i| (points[i].1, points[i].0));
     let mut by_col: Vec<usize> = (0..n).collect();
     by_col.shared_sort_unstable_by_key(|&i| (points[i].0, points[i].1));
-    let mut extra = vec![Vec::new(); n];
-    for order in [&by_row, &by_col] {
-        for k in 0..n {
-            for d in 1..=2 {
-                if k >= d {
-                    extra[order[k]].push(order[k - d]);
-                }
-                if k + d < n {
-                    extra[order[k]].push(order[k + d]);
-                }
-            }
-        }
+    // Locate each point in both orders. Read the extra neighbors in place
+    // below, avoiding a separate allocation per point.
+    let mut ranks = vec![[0; 2]; n];
+    for k in 0..n {
+        ranks[by_row[k]][0] = k;
+        ranks[by_col[k]][1] = k;
     }
 
     let mut offsets = Vec::with_capacity(n + 1);
     offsets.push(0);
-    let mut lists = Vec::with_capacity(n * (NEIGHBORS + 4));
+    let mut lists = Vec::with_capacity(n * MAX_NEIGHBORS);
     let mut near: Vec<(i32, usize)> = Vec::with_capacity(NEIGHBORS + 1);
     for (i, &p) in points.iter().enumerate() {
         near.clear();
@@ -477,13 +526,19 @@ fn neighbor_lists(points: &[Pos]) -> NeighborLists {
             }
         }
         let begin = lists.len();
-        lists.extend(near.iter().map(|&(_, j)| j));
-        for &j in &extra[i] {
-            if !lists[begin..].contains(&j) {
-                lists.push(j);
+        lists.extend(near.iter().map(|&(_, j)| j as u16));
+        for (order, k) in [(&by_row, ranks[i][0]), (&by_col, ranks[i][1])] {
+            for d in 1..=AXIS_STEPS {
+                for j in [k.wrapping_sub(d), k + d] {
+                    if let Some(&neighbor) = order.get(j)
+                        && !lists[begin..].contains(&(neighbor as u16))
+                    {
+                        lists.push(neighbor as u16);
+                    }
+                }
             }
         }
-        offsets.push(lists.len());
+        offsets.push(lists.len() as u32);
     }
     NeighborLists {
         offsets,
@@ -491,15 +546,28 @@ fn neighbor_lists(points: &[Pos]) -> NeighborLists {
     }
 }
 
+/// Interior edge in a path whose coordinate differences all fit in the
+/// step-price table. Every insertion scored at a cut shares this price.
+#[derive(Clone, Copy, Default)]
+struct Cut {
+    left: Pos,
+    right: Pos,
+    price: f32,
+}
+
 struct LocalSearch<'a> {
     points: &'a [Pos],
     cost: &'a PathCost<'a>,
     path: Vec<usize>,
     pos: Vec<usize>,
-    /// `forward[k]`: cost of the steps path[0] -> ... -> path[k].
+    /// `forward[j] - forward[i]` prices the steps path[i] through path[j].
+    /// With cached cuts the costs are relative to the end of the path.
     forward: Vec<f64>,
     /// `backward[k]`: the same steps walked the other way.
     backward: Vec<f64>,
+    /// Cut before path[k], or empty for the general search. Slot zero
+    /// has no incoming step and can temporarily hold the removal gap.
+    cuts: Vec<Cut>,
     neighbors: &'a NeighborLists,
     /// Points next to a move of this round or the last; the others had no
     /// improving move and are skipped (don't-look bits).
@@ -515,7 +583,19 @@ impl<'a> LocalSearch<'a> {
         neighbors: &'a NeighborLists,
     ) -> Self {
         let n = points.len();
+        // Cache cuts when all possible steps fit the signed price table
+        // and all sums are exact. Otherwise retain forward accumulation.
+        let cuts = if cost.delta.exact_sums
+            && points
+                .iter()
+                .all(|&(x, y)| (x as u32 | y as u32) < STEP_RADIUS as u32)
+        {
+            vec![Cut::default(); n]
+        } else {
+            Vec::new()
+        };
         let mut search = Self {
+            cuts,
             points,
             cost,
             path,
@@ -530,24 +610,57 @@ impl<'a> LocalSearch<'a> {
         search
     }
 
-    /// Refreshes `pos` and the step sums after path[lo..hi] changed: steps up
-    /// to path[hi] are repriced, the later sums only shift.
+    /// Refresh positions, cuts and step sums after editing path[lo..hi].
+    /// Both searches advance their starting index i monotonically. After
+    /// an edit, every future range in this sweep starts after i. The cut
+    /// at hi follows the edit, so we can work back from the unchanged
+    /// suffix without shifting the whole tail on every accepted move.
+    /// Sums before lo may then be stale until the next sweep starts.
     fn reindex(&mut self, lo: usize, hi: usize) {
         for k in lo..hi {
             self.pos[self.path[k]] = k;
         }
         let n = self.path.len();
         let stop = hi.min(n - 1);
+        if !self.cuts.is_empty() {
+            let step = self.cost.bounded_step();
+            for k in (lo.max(1)..=stop).rev() {
+                let (a, b) = (self.points[self.path[k - 1]], self.points[self.path[k]]);
+                let price = step(a, b);
+                self.cuts[k] = Cut {
+                    left: a,
+                    right: b,
+                    price: price as f32,
+                };
+                self.forward[k - 1] = self.forward[k] - price;
+                self.backward[k - 1] = self.backward[k] - step(b, a);
+            }
+            return;
+        }
         let (forward, backward) = (self.forward[stop], self.backward[stop]);
         for k in lo.max(1)..=stop {
             let (a, b) = (self.points[self.path[k - 1]], self.points[self.path[k]]);
-            self.forward[k] = self.forward[k - 1] + self.cost.step(a, b) as f64;
+            let price = self.cost.step(a, b);
+            self.forward[k] = self.forward[k - 1] + price as f64;
             self.backward[k] = self.backward[k - 1] + self.cost.step(b, a) as f64;
         }
         let (df, db) = (self.forward[stop] - forward, self.backward[stop] - backward);
         for k in stop + 1..n {
             self.forward[k] += df;
             self.backward[k] += db;
+        }
+    }
+
+    /// Restore all suffixes before a sweep starts again at index zero.
+    fn refresh_sums(&mut self) {
+        if self.cuts.is_empty() {
+            return;
+        }
+        let step = self.cost.bounded_step();
+        for k in (1..self.cuts.len()).rev() {
+            let cut = self.cuts[k];
+            self.forward[k - 1] = self.forward[k] - cut.price as f64;
+            self.backward[k - 1] = self.backward[k] - step(cut.right, cut.left);
         }
     }
 
@@ -562,9 +675,9 @@ impl<'a> LocalSearch<'a> {
         }
     }
 
-    fn neighbors(&self, i: usize) -> &[usize] {
+    fn neighbors(&self, i: usize) -> &[u16] {
         let NeighborLists { offsets, indices } = self.neighbors;
-        &indices[offsets[i]..offsets[i + 1]]
+        &indices[offsets[i] as usize..offsets[i + 1] as usize]
     }
 
     fn looks_at(&self, i: usize) -> bool {
@@ -595,41 +708,69 @@ impl<'a> LocalSearch<'a> {
     fn two_opt(&mut self) -> bool {
         let n = self.path.len();
         let mut improved = false;
-        let mut candidates = Vec::new();
+        // One suffix and at most one cut per neighbor of either endpoint.
+        let mut candidates = [0; 1 + 2 * MAX_NEIGHBORS];
         for i in 0..n - 1 {
             if !self.looks_at(self.path[i]) && (i == 0 || !self.looks_at(self.path[i - 1])) {
                 continue;
             }
-            candidates.clear();
-            candidates.push(n - 1);
+            // Compact valid cuts in visit order without branching on each one.
+            candidates[0] = n - 1;
+            let mut count = 1;
             if i > 0 {
-                candidates.extend(
-                    self.neighbors(self.path[i - 1])
-                        .iter()
-                        .map(|&c| self.pos[c])
-                        .filter(|&j| j > i),
-                );
+                for &c in self.neighbors(self.path[i - 1]) {
+                    let j = self.pos[c as usize];
+                    candidates[count] = j;
+                    count += usize::from(j > i);
+                }
             }
-            candidates.extend(
-                self.neighbors(self.path[i])
-                    .iter()
-                    .map(|&c| self.pos[c])
-                    .filter(|&k| k > i + 1)
-                    .map(|k| k - 1),
-            );
+            for &c in self.neighbors(self.path[i]) {
+                let j = self.pos[c as usize].saturating_sub(1);
+                candidates[count] = j;
+                count += usize::from(j > i);
+            }
             let prev = i.checked_sub(1).map(|k| self.path[k]);
+            let prev_cost = self.edge(prev, Some(self.path[i]));
             let mut best = (MIN_GAIN, 0usize);
-            for &j in &candidates {
-                let next = self.path.get(j + 1).copied();
-                let (head, tail) = (self.path[i], self.path[j]);
-                let before = self.edge(prev, Some(head))
-                    + (self.forward[j] - self.forward[i])
-                    + self.edge(Some(tail), next);
-                let after = self.edge(prev, Some(tail))
-                    + (self.backward[j] - self.backward[i])
-                    + self.edge(Some(head), next);
+            if let Some(p) = prev
+                && !self.cuts.is_empty()
+            {
+                let step = self.cost.bounded_step();
+                let (left, right) = (self.points[p], self.points[self.path[i]]);
+                let (fi, bi) = (self.forward[i], self.backward[i]);
+                // Price the suffix first, as in the general loop. Each
+                // remaining interior candidate has a cached outgoing edge.
+                let j = n - 1;
+                let before = prev_cost + (self.forward[j] - fi);
+                let after = step(left, self.points[self.path[j]]) + (self.backward[j] - bi);
                 if before - after > best.0 {
                     best = (before - after, j);
+                }
+                for &j in &candidates[1..count] {
+                    if j == n - 1 {
+                        continue;
+                    }
+                    let cut = self.cuts[j + 1];
+                    let before = prev_cost + (self.forward[j] - fi) + cut.price as f64;
+                    let after =
+                        step(left, cut.left) + (self.backward[j] - bi) + step(right, cut.right);
+                    if before - after > best.0 {
+                        best = (before - after, j);
+                    }
+                }
+            } else {
+                for &j in &candidates[..count] {
+                    let next = self.path.get(j + 1).copied();
+                    let (head, tail) = (self.path[i], self.path[j]);
+                    let before = prev_cost
+                        + (self.forward[j] - self.forward[i])
+                        + self.edge(Some(tail), next);
+                    let after = self.edge(prev, Some(tail))
+                        + (self.backward[j] - self.backward[i])
+                        + self.edge(Some(head), next);
+                    if before - after > best.0 {
+                        best = (before - after, j);
+                    }
                 }
             }
             if best.0 > MIN_GAIN {
@@ -645,6 +786,9 @@ impl<'a> LocalSearch<'a> {
                 improved = true;
             }
         }
+        if improved {
+            self.refresh_sums();
+        }
         improved
     }
 
@@ -654,7 +798,11 @@ impl<'a> LocalSearch<'a> {
     fn or_opt(&mut self) -> bool {
         let n = self.path.len();
         let mut improved = false;
+        let mut seen = vec![usize::MAX; n + 1];
+        // Each neighbor of either endpoint proposes two insertion slots.
+        let mut slots = [0; 4 * MAX_NEIGHBORS];
         for len in 1..=OR_OPT_SEGMENT.min(n - 1) {
+            let mut moved = false;
             let mut i = 0;
             while i + len <= n {
                 let end = i + len;
@@ -669,20 +817,11 @@ impl<'a> LocalSearch<'a> {
                     self.forward[end - 1] - self.forward[i],
                     self.backward[end - 1] - self.backward[i],
                 ];
+                let bridge = self.edge(prev, next);
                 let removed =
-                    self.edge(prev, Some(first)) + inside[0] + self.edge(Some(last), next)
-                        - self.edge(prev, next);
-                let reduced = |k: usize| if k < i { k } else { k - len };
-                let left_of = |k: usize| -> Option<usize> {
-                    let k = if k == end { i } else { k };
-                    k.checked_sub(1).map(|k| self.path[k])
-                };
-                let right_of = |k: usize| -> Option<usize> {
-                    let k = if k + 1 == i { end } else { k + 1 };
-                    self.path.get(k).copied()
-                };
-                // (gain, insertion index in the reduced path, reversed, left, right)
-                let mut best = (MIN_GAIN, 0usize, false, None, None);
+                    self.edge(prev, Some(first)) + inside[0] + self.edge(Some(last), next) - bridge;
+                // (gain, insertion index in the reduced path, reversed)
+                let mut best = (MIN_GAIN, 0usize, false);
                 let mut consider = |left: Option<usize>, right: Option<usize>, at: usize| {
                     let cut = self.edge(left, right);
                     for reversed in [false, true] {
@@ -699,7 +838,7 @@ impl<'a> LocalSearch<'a> {
                             + self.edge(Some(tail), right)
                             - cut;
                         if removed - added > best.0 {
-                            best = (removed - added, at, reversed, left, right);
+                            best = (removed - added, at, reversed);
                         }
                     }
                 };
@@ -711,21 +850,82 @@ impl<'a> LocalSearch<'a> {
                 };
                 consider(None, front, 0);
                 consider(back, None, n - len);
-                let ends: &[usize] = if len == 1 {
+                let ends: &[u16] = if len == 1 {
                     &self.neighbors(first)[..0]
                 } else {
                     self.neighbors(last)
                 };
+                // Adjacent neighbors and the two endpoint lists often propose
+                // the same cut. A slot uniquely identifies both adjacent points
+                // in the reduced path. Score it once, retaining first-visit
+                // order for ties. The two ends were already scored above.
+                let stamp = (len - 1) * n + i;
+                seen[0] = stamp;
+                seen[n - len] = stamp;
+                // Map neighbors within the removed segment to this pair of
+                // already-marked slots, avoiding a skip branch per neighbor.
+                seen[n - len + 1] = stamp;
+                let mut count = 0;
                 for &c in self.neighbors(first).iter().chain(ends) {
-                    let k = self.pos[c];
-                    if (i..end).contains(&k) {
-                        continue;
+                    let k = self.pos[c as usize];
+                    let reduced = if k < i {
+                        k
+                    } else if k >= end {
+                        k - len
+                    } else {
+                        n - len
+                    };
+                    for at in [reduced + 1, reduced] {
+                        slots[count] = at;
+                        count += usize::from(seen[at] != stamp);
+                        seen[at] = stamp;
                     }
-                    consider(Some(c), right_of(k), reduced(k) + 1);
-                    consider(left_of(k), Some(c), reduced(k));
+                }
+                let point_at = |k: usize| self.path[if k < i { k } else { k + len }];
+                if self.cuts.is_empty() {
+                    for &at in &slots[..count] {
+                        consider(Some(point_at(at - 1)), Some(point_at(at)), at);
+                    }
+                } else {
+                    // All interior edges survive removal except the new
+                    // bridge over [i, end). For an end removal its insertion
+                    // was already scored at the front or back.
+                    if let (Some(a), Some(b)) = (prev, next) {
+                        self.cuts[0] = Cut {
+                            left: self.points[a],
+                            right: self.points[b],
+                            price: bridge as f32,
+                        };
+                    }
+                    let (start, finish) = (self.points[first], self.points[last]);
+                    let step = self.cost.bounded_step();
+                    for &at in &slots[..count] {
+                        let k = if at < i {
+                            at
+                        } else if at == i {
+                            0
+                        } else {
+                            at + len
+                        };
+                        let Cut { left, right, price } = self.cuts[k];
+                        let fwd =
+                            step(left, start) + inside[0] + step(finish, right) - price as f64;
+                        if removed - fwd > best.0 {
+                            best = (removed - fwd, at, false);
+                        }
+                        if len > 1 {
+                            let rev =
+                                step(left, finish) + inside[1] + step(start, right) - price as f64;
+                            if removed - rev > best.0 {
+                                best = (removed - rev, at, true);
+                            }
+                        }
+                    }
                 }
                 if best.0 > MIN_GAIN {
-                    let (_, at, reversed, left, right) = best;
+                    let (_, at, reversed) = best;
+                    let left = at.checked_sub(1).map(point_at);
+                    let right = (at < n - len).then(|| point_at(at));
                     self.touch([prev, next, Some(first), Some(last), left, right]);
                     // Remove [i, end) and reinsert it at `at` of the reduced
                     // path: only the points in between move.
@@ -738,9 +938,13 @@ impl<'a> LocalSearch<'a> {
                         self.path[at..at + len].reverse();
                     }
                     self.reindex(i.min(at), end.max(at + len));
-                    improved = true;
+                    moved = true;
                 }
                 i += 1;
+            }
+            if moved {
+                self.refresh_sums();
+                improved = true;
             }
         }
         improved
@@ -788,6 +992,32 @@ mod tests {
     }
 
     #[test]
+    fn cached_step_prices_match_direct_encoding() {
+        let first = flat();
+        let mut delta = Prices::learn((0..10_000).chain(0..31));
+        delta.cache_steps();
+        let cost = PathCost {
+            first: &first,
+            delta: &delta,
+        };
+        for dx in -STEP_RADIUS - 1..=STEP_RADIUS {
+            for dy in [
+                i32::MIN,
+                -STEP_RADIUS - 1,
+                -STEP_RADIUS,
+                -1,
+                0,
+                STEP_RADIUS - 1,
+                STEP_RADIUS,
+                i32::MAX,
+            ] {
+                let expected = delta.bits(pack_signed(dx)) + delta.bits(pack_signed(dy));
+                assert_eq!(cost.step((0, 0), (dx, dy)).to_bits(), expected.to_bits());
+            }
+        }
+    }
+
+    #[test]
     fn held_karp_matches_brute_force() {
         let prices = flat();
         let cost = PathCost {
@@ -802,6 +1032,92 @@ mod tests {
             assert_eq!(sorted, (0..7).collect::<Vec<_>>());
             assert!((cost.of(&points, &path) - brute_force(&points, &cost)).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn cached_cuts_match_direct_scoring_through_path_edits() {
+        let points = scatter(137, 42);
+        let initial: Vec<_> = (0..points.len()).map(|i| (i * 47) % points.len()).collect();
+        let neighbors = neighbor_lists(&points);
+        let mut prices = Prices::learn((0..800).chain(0..31));
+        prices.cache_steps();
+        let cost = PathCost {
+            first: &prices,
+            delta: &prices,
+        };
+        let mut cached = LocalSearch::new(&points, &cost, initial.clone(), &neighbors);
+        let mut direct_prices = prices.clone();
+        direct_prices.exact_sums = false;
+        let direct_cost = PathCost {
+            first: &prices,
+            delta: &direct_prices,
+        };
+        let mut direct = LocalSearch::new(&points, &direct_cost, initial, &neighbors);
+        assert_eq!(cached.cuts.len(), points.len());
+        assert!(direct.cuts.is_empty());
+        for _ in 0..MAX_ROUNDS {
+            assert_eq!(cached.two_opt(), direct.two_opt());
+            assert_eq!(cached.or_opt(), direct.or_opt());
+            assert_eq!(cached.path, direct.path);
+            for i in 1..points.len() {
+                assert_eq!(cached.forward[i] - cached.forward[0], direct.forward[i]);
+                assert_eq!(cached.backward[i] - cached.backward[0], direct.backward[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn suffix_search_requires_bounded_coordinates_and_exact_prices() {
+        let mut prices = flat();
+        prices.cache_steps();
+        let mut skewed = Prices::learn(std::iter::repeat_n(0, 1024));
+        skewed.cache_steps();
+        assert!(!skewed.exact_sums);
+        for (x, delta, cached) in [
+            (STEP_RADIUS - 1, &prices, true),
+            (STEP_RADIUS, &prices, false),
+            (-1, &prices, false),
+            (0, &skewed, false),
+        ] {
+            let mut points = scatter(57, 45);
+            points[0].0 = x;
+            let path = (0..points.len()).collect();
+            let neighbors = neighbor_lists(&points);
+            let cost = PathCost {
+                first: &prices,
+                delta,
+            };
+            let search = LocalSearch::new(&points, &cost, path, &neighbors);
+            assert_eq!(!search.cuts.is_empty(), cached);
+        }
+    }
+
+    #[test]
+    fn overlapping_neighbors_preserve_cut_order_on_ties() {
+        // Integer prices give many exact ties on this grid. Check the first
+        // sweep against the path from visiting every cut, including repeats.
+        let mut prices = Prices {
+            tokens: [1.0; ALPHABET],
+            steps: Vec::new(),
+            exact_sums: false,
+        };
+        prices.cache_steps();
+        let cost = PathCost {
+            first: &prices,
+            delta: &prices,
+        };
+        let points: Vec<_> = (0..20).map(|i| (8 * (i % 4), 8 * (i / 4))).collect();
+        let initial = (0..20).map(|i| (7 * i + 3) % 20).collect();
+        let neighbors = neighbor_lists(&points);
+        let mut search = LocalSearch::new(&points, &cost, initial, &neighbors);
+        search.two_opt();
+        search.or_opt();
+        assert_eq!(
+            search.path,
+            [
+                17, 16, 12, 8, 11, 10, 6, 7, 3, 2, 1, 0, 19, 15, 14, 18, 13, 9, 5, 4
+            ]
+        );
     }
 
     #[test]

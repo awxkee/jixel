@@ -163,7 +163,7 @@ pub(super) fn write_learned_tree_frame(
                 scratch,
             );
             let mut best: Option<BitWriter> = None;
-            let mut best_estimate = f64::INFINITY;
+            let mut best_estimate = (variants.len() > 1).then_some(f64::INFINITY);
             for variant in variants {
                 match variant {
                     TreeStreams::Literals(streams) => {
@@ -181,7 +181,7 @@ pub(super) fn write_learned_tree_frame(
                             pool,
                             scratch,
                             &mut best,
-                            &mut best_estimate,
+                            best_estimate.as_mut(),
                         );
                     }
                     TreeStreams::Lz(streams) => {
@@ -199,7 +199,7 @@ pub(super) fn write_learned_tree_frame(
                             pool,
                             scratch,
                             &mut best,
-                            &mut best_estimate,
+                            best_estimate.as_mut(),
                         );
                     }
                 }
@@ -321,7 +321,7 @@ pub(super) fn write_learned_tree_frame(
         );
         let mut best: Option<Vec<BitWriter>> = None;
         let mut best_bits = usize::MAX;
-        let mut best_estimate = f64::INFINITY;
+        let mut best_estimate = (variants.len() > 1).then_some(f64::INFINITY);
         for variant in variants {
             match variant {
                 TreeStreams::Literals(streams) => {
@@ -341,7 +341,7 @@ pub(super) fn write_learned_tree_frame(
                         dictionary,
                         &mut best,
                         &mut best_bits,
-                        &mut best_estimate,
+                        best_estimate.as_mut(),
                     );
                 }
                 TreeStreams::Lz(streams) => {
@@ -361,7 +361,7 @@ pub(super) fn write_learned_tree_frame(
                         dictionary,
                         &mut best,
                         &mut best_bits,
-                        &mut best_estimate,
+                        best_estimate.as_mut(),
                     );
                 }
             }
@@ -512,7 +512,7 @@ fn write_learned_single_variant<T: lz77::LzTokenSource>(
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
     best: &mut Option<BitWriter>,
-    best_estimate: &mut f64,
+    best_estimate: Option<&mut f64>,
 ) {
     let num_ctx = cand.num_ctx;
     let distance_ctx = num_ctx;
@@ -528,11 +528,13 @@ fn write_learned_single_variant<T: lz77::LzTokenSource>(
         &mut scratch.lz_entropy,
         &mut scratch.huffman_pool,
     );
-    let estimate = estimate_coded_bits(&[stream], distance_ctx, &code, min_symbol, Some(pool));
-    if estimate >= *best_estimate * VARIANT_WRITE_TOLERANCE {
-        return;
+    if let Some(best_estimate) = best_estimate {
+        let estimate = estimate_coded_bits(&[stream], distance_ctx, &code, min_symbol, Some(pool));
+        if estimate >= *best_estimate * VARIANT_WRITE_TOLERANCE {
+            return;
+        }
+        *best_estimate = (*best_estimate).min(estimate);
     }
-    *best_estimate = (*best_estimate).min(estimate);
     let mut body = BitWriter::new();
     if let Some(dictionary) = dictionary {
         body.append(dictionary);
@@ -571,7 +573,7 @@ fn write_learned_grouped_variant<T: lz77::LzTokenSource>(
     dictionary: Option<&BitWriter>,
     best: &mut Option<Vec<BitWriter>>,
     best_bits: &mut usize,
-    best_estimate: &mut f64,
+    best_estimate: Option<&mut f64>,
 ) {
     let num_ctx = cand.num_ctx;
     let distance_ctx = num_ctx;
@@ -589,11 +591,13 @@ fn write_learned_grouped_variant<T: lz77::LzTokenSource>(
         &mut scratch.lz_entropy,
         &mut scratch.huffman_pool,
     );
-    let estimate = estimate_coded_bits(&slices, distance_ctx, &code, min_symbol, Some(pool));
-    if estimate >= *best_estimate * VARIANT_WRITE_TOLERANCE {
-        return;
+    if let Some(best_estimate) = best_estimate {
+        let estimate = estimate_coded_bits(&slices, distance_ctx, &code, min_symbol, Some(pool));
+        if estimate >= *best_estimate * VARIANT_WRITE_TOLERANCE {
+            return;
+        }
+        *best_estimate = (*best_estimate).min(estimate);
     }
-    *best_estimate = (*best_estimate).min(estimate);
     let mut sections: Vec<BitWriter> = (0..num_sections).map(|_| BitWriter::new()).collect();
 
     if let Some(dictionary) = dictionary {

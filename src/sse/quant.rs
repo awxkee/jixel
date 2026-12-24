@@ -32,6 +32,35 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+#[target_feature(enable = "sse4.1")]
+pub(crate) fn dequantize_y_sse41(
+    levels: &[i32],
+    matrix: &[f32],
+    bias: crate::group::DequantBias,
+    inv_qac: f32,
+    dst: &mut [f32],
+) {
+    debug_assert_eq!(levels.len(), matrix.len());
+    debug_assert_eq!(levels.len(), dst.len());
+    debug_assert!(levels.len().is_multiple_of(4));
+    let scale = _mm_set1_ps(inv_qac);
+    for ((q, m), out) in levels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(matrix.as_chunks::<4>().0)
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
+        // SAFETY: each chunk holds one complete vector, accessed unaligned.
+        unsafe {
+            let qf = _mm_cvtepi32_ps(_mm_loadu_si128(q.as_ptr().cast()));
+            let level = super::ac_strategy::sse_dequantized_level_f32(qf, bias);
+            let value = _mm_mul_ps(_mm_mul_ps(level, _mm_loadu_ps(m.as_ptr())), scale);
+            _mm_storeu_ps(out.as_mut_ptr(), value);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "sse4.1")]
 pub(crate) fn quantize_block_ac_sse41(

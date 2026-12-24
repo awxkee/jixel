@@ -80,6 +80,11 @@ fn cfl_rd_cost_bounded_neon(
             let residual = vsubq_f32(sv, vmulq_f32(factor_v, mv));
             let zero_cost = vmulq_f32(vmulq_f32(weight_v, residual), residual);
             let level = vrndaq_f32(residual);
+            // With no coded lanes, the zero cost wins unconditionally.
+            if vmaxvq_u32(vreinterpretq_u32_f32(vabsq_f32(level))) == 0 {
+                acc = vaddq_f32(acc, zero_cost);
+                continue;
+            }
             let coded_err = vsubq_f32(
                 residual,
                 super::ac_strategy::neon_dequantized_level_f32(level, bias),
@@ -149,6 +154,10 @@ fn cfl_rd_cost_vectors_neon<const N: usize>(
         let residual = vsubq_f32(sv, vmulq_f32(factor_v, mv));
         let zero_cost = vmulq_f32(vmulq_f32(weight_v, residual), residual);
         let level = vrndaq_f32(residual);
+        // With no coded lanes, the zero cost wins unconditionally.
+        if vmaxvq_u32(vreinterpretq_u32_f32(vabsq_f32(level))) == 0 {
+            return zero_cost;
+        }
         let coded_err = vsubq_f32(
             residual,
             super::ac_strategy::neon_dequantized_level_f32(level, bias),
@@ -313,6 +322,9 @@ fn cfl_rd_costs_neon_adaptive<const N: usize>(
     bound: Option<(&[f32], usize)>,
 ) {
     assert_eq!(factors.len(), costs.len());
+    if factors.is_empty() {
+        return;
+    }
     let len = m.len().min(s.len());
     let use_batch = factors.len() >= N && len >= 64 && {
         [0, (len / 8) * 4, (len / 4 - 1) * 4].iter().any(|&i| {

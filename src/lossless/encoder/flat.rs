@@ -48,7 +48,7 @@ use crate::lossless::header::{
     write_frame_header_modular_kind, write_patch_dictionary, write_toc_entry,
 };
 use crate::lossless::lz77::{
-    ConstantTail, FastPrefix, LzToken, build_lz_pixel_code_ans, build_lz_pixel_code_tails_with,
+    ConstantTail, FastPrefix, LzToken, build_lz_pixel_code_tails_with,
     lz77_compress_channels_for_speed, lz77_compress_channels_for_speed_with_depth,
     run_tokens_in_channels, write_literal_ans_chunks, write_lz_section, write_lz_section_tail,
     write_lz_token,
@@ -340,20 +340,12 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
     fn trial_rgb_literal_ans(
         &self,
         channels: &[Vec<Token>],
+        literal: FastPrefix,
         scratch: &mut CoderScratch,
         mut section: BitWriter,
     ) -> BitWriter {
         let chunks: Vec<_> = channels.iter().map(Vec::as_slice).collect();
-        let code = build_lz_pixel_code_ans(
-            false,
-            chunks.iter().copied(),
-            self.num_contexts(),
-            self.frame.min_symbol,
-            false,
-            true,
-            &mut scratch.lz_entropy,
-            &mut scratch.huffman_pool,
-        );
+        let code = literal.build_ans(&mut scratch.lz_entropy, &mut scratch.huffman_pool);
         self.write_local_code(&code, &mut scratch.huffman_pool, &mut section);
         write_literal_ans_chunks(&chunks, &code, &mut section);
         section
@@ -364,38 +356,48 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
         channels: &[Vec<Token>],
         scratch: &mut CoderScratch,
         mut section: BitWriter,
-    ) -> Result<BitWriter, BitWriter> {
+    ) -> BitWriter {
         let distance_context = self.distance_context();
         let min_symbol = self.frame.min_symbol;
-        let prefix = FastPrefix::count(
-            run_tokens_in_channels(channels),
-            distance_context,
-            min_symbol,
-        );
-        let raw = channels.iter().map(Vec::len).sum();
+        let (prefix, literal) = FastPrefix::count_rgb(channels, distance_context, min_symbol);
+        let raw = literal.token_count;
         // Outside the gate the run-parsed stream codes with rANS instead.
         if !try_rgb_literal_ans(raw, prefix.token_count) {
-            return Err(section);
+            let count = prefix.token_count;
+            let code = prefix.build_ans(&mut scratch.lz_entropy, &mut scratch.huffman_pool);
+            self.write_local_code(&code, &mut scratch.huffman_pool, &mut section);
+            if count == raw {
+                // Every run copy strictly reduces the count. With no copies,
+                // these original chunks already hold the entire ANS stream.
+                let chunks: Vec<_> = channels.iter().map(Vec::as_slice).collect();
+                write_literal_ans_chunks(&chunks, &code, &mut section);
+            } else {
+                let mut tokens = Vec::with_capacity(count);
+                tokens.extend(run_tokens_in_channels(channels));
+                debug_assert_eq!(tokens.len(), count);
+                write_lz_section(&tokens, distance_context, &code, min_symbol, &mut section);
+            }
+            return section;
         }
-        let candidate = self.trial_rgb_literal_ans(channels, scratch, section.clone());
+        let candidate = self.trial_rgb_literal_ans(channels, literal, scratch, section.clone());
         if candidate.bits_written().div_ceil(8)
             < (section.bits_written() + prefix.payload_lower_bound()).div_ceil(8)
         {
-            return Ok(candidate);
+            return candidate;
         }
 
         let (code, payload_bits) = prefix.build(&mut scratch.lz_entropy, &mut scratch.huffman_pool);
         self.write_local_code(&code, &mut scratch.huffman_pool, &mut section);
         let prefix_bits = section.bits_written() + payload_bits;
         if candidate.bits_written().div_ceil(8) < prefix_bits.div_ceil(8) {
-            return Ok(candidate);
+            return candidate;
         }
         // Replay the run parser only when the prefix payload will be written.
         for token in run_tokens_in_channels(channels) {
             write_lz_token(token, distance_context, &code, min_symbol, &mut section);
         }
         debug_assert_eq!(prefix_bits, section.bits_written());
-        Ok(section)
+        section
     }
 
     /// One section: GroupHeader, local tree, pixel histograms and pixels.
@@ -429,22 +431,11 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
         // A Fast RGB frame codes with rANS: its literals alone where the
         // run parser removes enough tokens (raced against the prefix code),
         // else its run-parsed stream.
-        let ans = frame.fast_rgb_ans();
-        let written = if ans {
-            match self.write_rgb_policy_section(&channel_tokens, scratch, section) {
-                Ok(done) => {
-                    section = done;
-                    true
-                }
-                Err(unwritten) => {
-                    section = unwritten;
-                    false
-                }
-            }
+        if frame.fast_rgb_ans() {
+            debug_assert_eq!(tail, ConstantTail::NONE);
+            debug_assert!(!speed.effort().lz_deep && !speed.effort().lz_refined_entropy);
+            section = self.write_rgb_policy_section(&channel_tokens, scratch, section);
         } else {
-            false
-        };
-        if !written {
             let lz_tokens =
                 lz77_compress_channels_for_speed(channel_tokens, distance_ctx, speed, scratch);
             let code = build_lz_pixel_code_tails_with(
@@ -454,8 +445,8 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
                 self.num_contexts(),
                 frame.min_symbol,
                 speed.effort().lz_refined_entropy,
-                ans,
-                ans,
+                false,
+                false,
                 None,
                 &mut scratch.lz_entropy,
                 &mut scratch.huffman_pool,

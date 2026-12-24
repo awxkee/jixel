@@ -573,3 +573,40 @@ fn gray_group_palette_holds_the_levels_in_use() {
     // The same group without gaps keeps its samples.
     assert!(group(&gray_plane(w, h, rank)).is_none());
 }
+
+#[test]
+fn small_palette_atlas_keeps_identical_bytes_across_workers() {
+    use crate::bit_writer::BitWriter;
+
+    // Repeated spots on a sparse background, with enough colors for
+    // independent spatial, luma and chroma orders.
+    let (w, h) = (72usize, 48usize);
+    let planes = std::array::from_fn(|c| {
+        (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let r2 = (x % 6).abs_diff(3).pow(2) + (y % 6).abs_diff(3).pow(2);
+                let star = (x / 6 + 13 * (y / 6)) % 29;
+                let scale = ((star * [13, 7, 19][c]) % 29) as i32 - 12;
+                (5 - r2 as i32).max(0) * scale
+            })
+            .collect()
+    });
+    let encode = |threads| {
+        let mut writer = BitWriter::new();
+        assert!(super::super::xyb::encode_modular_xyb_atlas_tree(
+            &planes,
+            w,
+            h,
+            None,
+            crate::Speed::Slow,
+            &ThreadPool::new_lossless(threads),
+            &mut CoderScratch::lossless(),
+            &mut writer,
+        ));
+        let bits = writer.bits_written();
+        writer.zero_pad_to_byte();
+        (bits, writer.into_bytes())
+    };
+    assert_eq!(encode(1), encode(4));
+}

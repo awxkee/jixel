@@ -53,6 +53,7 @@ pub(crate) struct Kernels {
     pub(crate) difference: Diff,
     pub(crate) patch: Patch,
     pub(crate) filter: fn(FilterRow<'_>, [&mut [f32]; 3]),
+    pub(crate) filter_y: fn(FilterRow<'_>, [&mut [f32]; 3]),
     pub(crate) gaborish: fn([&[f32]; 3], [f32; 3], &mut [f32]),
     pub(crate) sigma: fn(&[f32], f32, f32, &mut [f32]),
     pub(crate) add: fn(&mut [f32], &[f32]),
@@ -97,8 +98,14 @@ fn patch(src: [&[f32]; 5], out: &mut [f32]) {
         out[x] = src[0][x] + (src[1][x] + src[2][x]) + (src[3][x] + src[4][x]);
     }
 }
+/// The proxy scores only luma. The last stage still uses XYB for
+/// all edge weights, but only needs the weighted sum of channel 1.
 #[inline]
-fn pixel(row: &FilterRow<'_>, x: usize) -> [f32; 3] {
+fn channels<const Y_ONLY: bool>() -> std::ops::Range<usize> {
+    if Y_ONLY { 1..2 } else { 0..3 }
+}
+#[inline]
+fn pixel<const Y_ONLY: bool>(row: &FilterRow<'_>, x: usize) -> [f32; 3] {
     let s = row.sigma[x / 8];
     let mut acc = row.center.map(|p| p[x]);
     // Unfiltered blocks give every neighbor zero weight: the center, exactly.
@@ -114,18 +121,18 @@ fn pixel(row: &FilterRow<'_>, x: usize) -> [f32; 3] {
     for n in row.neighbors {
         let weight = mul_add(n.sad[x], inv, 1.0).max(0.0);
         sum += weight;
-        for c in 0..3 {
+        for c in channels::<Y_ONLY>() {
             acc[c] = mul_add(weight, n.pixels[c][x], acc[c]);
         }
     }
-    // One reciprocal shared by the three channels.
+    // Multiply by the reciprocal in both full and luma-only renders.
     let inv_sum = 1.0 / sum;
     acc.map(|v| v * inv_sum)
 }
-fn filter(row: FilterRow<'_>, out: [&mut [f32]; 3]) {
+fn filter<const Y_ONLY: bool>(row: FilterRow<'_>, out: [&mut [f32]; 3]) {
     for x in 0..out[0].len() {
-        let p = pixel(&row, x);
-        for c in 0..3 {
+        let p = pixel::<Y_ONLY>(&row, x);
+        for c in channels::<Y_ONLY>() {
             out[c][x] = p[c];
         }
     }
@@ -184,7 +191,8 @@ pub(crate) fn scalar() -> Kernels {
     Kernels {
         difference,
         patch,
-        filter,
+        filter: filter::<false>,
+        filter_y: filter::<true>,
         gaborish,
         sigma,
         add,
@@ -193,19 +201,20 @@ pub(crate) fn scalar() -> Kernels {
     }
 }
 
-/// Calls `$f::<$unroll>(args.., x)` while `$unroll` vectors fit before `$to`,
-/// then `$f::<1>`, and yields where the scalar tail starts.
+/// Run groups of `$unroll` vectors, then single vectors, and return
+/// the start of the scalar tail. Pass an optional constant mode
+/// through to both specializations of the row kernel.
 #[allow(unused_macros)]
 macro_rules! unrolled {
-    ($lanes:literal, $unroll:literal, $from:expr, $to:expr, $f:ident($($arg:expr),*)) => {{
+    ($lanes:literal, $unroll:literal, $from:expr, $to:expr, $f:ident$(::<$mode:ident>)?($($arg:expr),*)) => {{
         let to = $to;
         let mut x = $from;
         while x + $lanes * $unroll <= to {
-            $f::<$unroll>($($arg,)* x);
+            $f::<$unroll $(, $mode)?>($($arg,)* x);
             x += $lanes * $unroll;
         }
         while x + $lanes <= to {
-            $f::<1>($($arg,)* x);
+            $f::<1 $(, $mode)?>($($arg,)* x);
             x += $lanes;
         }
         x
@@ -289,7 +298,7 @@ macro_rules! backend {
         /// vectors hides the multiply-add latency.
         #[target_feature(enable=$feature)]
         #[inline]
-        fn vectors<const N: usize>(
+        fn vectors<const N: usize, const Y_ONLY: bool>(
             row: &super::FilterRow<'_>,
             mul: &[f32; 8],
             out: [*mut f32; 3],
@@ -318,7 +327,7 @@ macro_rules! backend {
                 });
                 if !active {
                     for i in 0..N {
-                        for c in 0..3 {
+                        for c in super::channels::<Y_ONLY>() {
                             v::store(out[c].add(x + i * $lanes), acc[i][c]);
                         }
                     }
@@ -333,7 +342,7 @@ macro_rules! backend {
                             zero,
                         );
                         sum[i] = v::add(sum[i], weight);
-                        for c in 0..3 {
+                        for c in super::channels::<Y_ONLY>() {
                             acc[i][c] = v::mul_add(
                                 weight,
                                 v::load(n.pixels[c].as_ptr().add(at)),
@@ -343,16 +352,16 @@ macro_rules! backend {
                     }
                 }
                 for i in 0..N {
-                    // One reciprocal shared by the three channels.
+                    // Multiply by the reciprocal in both full and luma-only renders.
                     let inv_sum = v::div(one, sum[i]);
-                    for c in 0..3 {
+                    for c in super::channels::<Y_ONLY>() {
                         v::store(out[c].add(x + i * $lanes), v::mul(acc[i][c], inv_sum));
                     }
                 }
             }
         }
         #[target_feature(enable=$feature)]
-        fn filter(row: super::FilterRow<'_>, out: [&mut [f32]; 3]) {
+        fn filter<const Y_ONLY: bool>(row: super::FilterRow<'_>, out: [&mut [f32]; 3]) {
             let width = out[0].len();
             // Eight pixels share sigma. Only block-edge multipliers vary by lane.
             let mul: [f32; 8] = std::array::from_fn(|i| {
@@ -364,10 +373,16 @@ macro_rules! backend {
             });
             let [r, g, b] = out;
             let dst = [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()];
-            let end = unrolled!($lanes, $unroll, 0, width, vectors(&row, &mul, dst));
+            let end = unrolled!(
+                $lanes,
+                $unroll,
+                0,
+                width,
+                vectors::<Y_ONLY>(&row, &mul, dst)
+            );
             for x in end..width {
-                let p = super::pixel(&row, x);
-                for c in 0..3 {
+                let p = super::pixel::<Y_ONLY>(&row, x);
+                for c in super::channels::<Y_ONLY>() {
                     unsafe { *dst[c].add(x) = p[c] };
                 }
             }
@@ -555,7 +570,8 @@ macro_rules! backend {
             super::Kernels {
                 difference: |a, b, s, o| unsafe { difference(a, b, s, o) },
                 patch: |s, o| unsafe { patch(s, o) },
-                filter: |r, o| unsafe { filter(r, o) },
+                filter: |r, o| unsafe { filter::<false>(r, o) },
+                filter_y: |r, o| unsafe { filter::<true>(r, o) },
                 gaborish: |s, w, o| unsafe { gaborish(s, w, o) },
                 sigma: |s, l, q, o| unsafe { sigma(s, l, q, o) },
                 add: |o, s| unsafe { add(o, s) },

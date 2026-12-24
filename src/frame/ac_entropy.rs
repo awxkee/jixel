@@ -53,11 +53,8 @@ pub(super) fn finalize_ac_entropy(
     // The greedy proposes; the arm gate below disposes, comparing real
     // entropy-code headers plus payload estimates because the Shannon proxy
     // reliably overestimates what clustering-aware coding realizes.
-    let baseline = if effort.square_merges {
-        crate::ac_context::AcCtxPlan::baseline()
-    } else {
-        crate::ac_context::AcCtxPlan::dct8_only()
-    };
+    // When the plan is fixed, write_ac_group already emitted final context IDs.
+    let baseline = crate::ac_context::AcCtxPlan::fixed(effort.square_merges);
 
     let build_codes = |pending: &[PendingAcGroup],
                        num_contexts: usize,
@@ -119,8 +116,29 @@ pub(super) fn finalize_ac_entropy(
             });
     };
 
-    let (ac_plan, mut ac_code_per_pass) = if !ctx.speed.effort().ac_ctx_plan {
-        remap_tokens(pending, &baseline, scratch);
+    if !effort.ac_ctx_plan
+        && !effort.huc_select
+        && matches!(
+            ans_refinement,
+            Some(crate::entropy::AnsRefinement::FastNoRace)
+        )
+    {
+        let codes = (0..num_passes)
+            .map(|pass| {
+                let streams: Vec<_> = pending.iter().map(|p| p.tokens[pass].as_slice()).collect();
+                crate::entropy::finalize_default_ac(
+                    &streams,
+                    baseline.num_ac_contexts(),
+                    ctx.speed,
+                    &ctx.thread_pool,
+                    scratch,
+                )
+            })
+            .collect();
+        return (baseline, codes);
+    }
+
+    let (ac_plan, mut ac_code_per_pass) = if !effort.ac_ctx_plan {
         let codes = build_codes(pending, baseline.num_ac_contexts(), scratch);
         (baseline, codes)
     } else {

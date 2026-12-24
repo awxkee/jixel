@@ -85,7 +85,7 @@ pub(crate) use noise::{
     noise_laplacian_stats_sse41, noise_shrink_sse41, noise_texture_score_sse41,
 };
 pub(crate) use quant::{
-    quantize_block_ac_sse41, quantize_dc_cfl_i32_sse41, quantize_dc_cfl_sse41,
+    dequantize_y_sse41, quantize_block_ac_sse41, quantize_dc_cfl_i32_sse41, quantize_dc_cfl_sse41,
     quantize_dc_i32_sse41, quantize_dc_sse41,
 };
 pub(crate) use quantize_xyb::{

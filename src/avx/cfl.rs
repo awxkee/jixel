@@ -44,44 +44,11 @@ pub(crate) fn cfl_rd_cost_avx2(
     let len = m.len().min(s.len());
     let (m_chunks, m_tail) = m[..len].as_chunks::<8>();
     let (s_chunks, s_tail) = s[..len].as_chunks::<8>();
-    let factor_v = _mm256_set1_ps(factor);
-    let weight_v = _mm256_set1_ps(weight);
-    let zero = _mm256_setzero_ps();
-    let one = _mm256_set1_ps(1.0);
-    let half = _mm256_set1_ps(0.5);
-    let sign = _mm256_set1_ps(-0.0);
-    let nonzero_bits = _mm256_set1_ps(lambda * CFL_NONZERO_BITS);
-    let magnitude_bits = _mm256_set1_ps(lambda * CFL_MAGNITUDE_BITS);
-    let mut acc = zero;
-
+    let mut acc = _mm256_setzero_ps();
     for (m, s) in m_chunks.iter().zip(s_chunks) {
-        let mv = unsafe { _mm256_loadu_ps(m.as_ptr()) };
-        let sv = unsafe { _mm256_loadu_ps(s.as_ptr()) };
-        let residual = _mm256_sub_ps(sv, _mm256_mul_ps(factor_v, mv));
-        let zero_cost = _mm256_mul_ps(_mm256_mul_ps(weight_v, residual), residual);
-
-        // Match f32::round (ties away from zero), including values just below
-        // half-integers that adding 0.5 before truncation would round up.
-        let truncated = _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(residual);
-        let fraction = _mm256_andnot_ps(sign, _mm256_sub_ps(residual, truncated));
-        let at_least_half = _mm256_cmp_ps::<_CMP_GE_OQ>(fraction, half);
-        let signed_one = _mm256_or_ps(one, _mm256_and_ps(sign, residual));
-        let level = _mm256_add_ps(truncated, _mm256_and_ps(signed_one, at_least_half));
-
-        let coded_err = _mm256_sub_ps(residual, avx_dequantized_level_f32(level, bias));
-        let abs_level = _mm256_andnot_ps(sign, level);
-        // Clamp zero levels before taking log2; their coded cost is masked out.
-        let log2_level = avx2_log2p1_f32(_mm256_max_ps(_mm256_sub_ps(abs_level, one), zero));
-        let bits = _mm256_fmadd_ps(magnitude_bits, log2_level, nonzero_bits);
-        let coded = _mm256_add_ps(
-            _mm256_mul_ps(_mm256_mul_ps(weight_v, coded_err), coded_err),
-            bits,
-        );
-        let nonzero = _mm256_cmp_ps::<_CMP_GT_OQ>(abs_level, zero);
-        let best = _mm256_min_ps(zero_cost, _mm256_blendv_ps(zero_cost, coded, nonzero));
-        acc = _mm256_add_ps(acc, best);
+        let term = cost_term(cost_load(m), cost_load(s), factor, weight, lambda, bias);
+        acc = _mm256_add_ps(acc, term);
     }
-
     hsum256(acc) + cfl_rd_cost_scalar(m_tail, s_tail, factor, weight, lambda, bias)
 }
 
@@ -432,6 +399,13 @@ fn cost_term(
     let magnitude_bits = _mm256_set1_ps(lambda * CFL_MAGNITUDE_BITS);
     let residual = _mm256_sub_ps(sv, _mm256_mul_ps(factor_v, mv));
     let zero_cost = _mm256_mul_ps(_mm256_mul_ps(weight_v, residual), residual);
+
+    // All lanes round to zero only strictly inside (-0.5, 0.5).
+    // Test before rounding so these vectors skip the whole coded path.
+    let small = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_andnot_ps(sign, residual), half);
+    if _mm256_movemask_ps(small) == 0xff {
+        return zero_cost;
+    }
 
     // Match f32::round (ties away from zero), including values just below
     // half-integers that adding 0.5 before truncation would round up.

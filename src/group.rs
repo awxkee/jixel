@@ -108,36 +108,26 @@ pub(crate) fn predict_from_top_and_left(
 /// DC position (k=0). Returns the count for use as nzeros token.
 #[inline]
 fn num_nonzero_except_dc(block: &[i32; 64]) -> i32 {
-    let mut count: i32 = 0;
-    for &z in block[1..64].iter() {
-        if z != 0 {
-            count += 1;
-        }
-    }
-    count
+    // Include DC in the reduction so it covers whole SIMD vectors.
+    count_nonzero(block) - i32::from(block[0] != 0)
 }
 
-/// Multi-block analog: counts nonzeros in `size = cx*cy*64` coefficients
-/// excluding the `cx × cy` LLF positions. For DCT16X8/DCT8X16 (cx=2, cy=1
-/// after the cx>=cy swap), the LLF positions are coeffs[0] and coeffs[1] in
-/// the 8x16 stride-16 layout — contiguous. For DCT16X16 (cx=cy=2) the LLF
-/// positions are {0, 1, 16, 17} in the 16x16 stride-16 layout — NOT
-/// contiguous, so we mask them explicitly using the row-stride.
 #[inline]
-fn num_nonzero_except_llf(block: &[i32], cx: usize, cy: usize) -> i32 {
-    let row_stride = cx * 8;
-    let xsize_pixels = cx * 8;
-    let ysize_pixels = cy * 8;
-    let mut count: i32 = 0;
-    for v in 0..ysize_pixels {
-        for u in 0..xsize_pixels {
-            if v < cy && u < cx {
-                continue;
-            }
-            if block[v * row_stride + u] != 0 {
-                count += 1;
-            }
-        }
+fn count_nonzero(block: &[i32]) -> i32 {
+    block.iter().map(|&v| i32::from(v != 0)).sum()
+}
+
+/// The LLF rectangle spans the first cx entries of the first cy rows.
+/// Count the full contiguous block, then subtract just those entries.
+#[inline]
+pub(crate) fn num_nonzero_except_llf(block: &[i32], cx: usize, cy: usize) -> i32 {
+    if cx == 1 && cy == 1 {
+        return num_nonzero_except_dc(block.first_chunk().unwrap());
+    }
+    let stride = cx * 8;
+    let mut count = count_nonzero(&block[..cx * cy * 64]);
+    for y in 0..cy {
+        count -= count_nonzero(&block[y * stride..][..cx]);
     }
     count
 }
@@ -790,30 +780,39 @@ impl DequantBias {
     }
 }
 
-/// Y-channel quantize then dequantize-with-bias for CfL roundtrip. `inout`
-/// holds size=xsize*ysize*64 floats. `quantized` holds size integers.
-fn quantize_roundtrip_y_block(
-    ctx: &EncodingContext,
-    qm: &[f32],
-    dqm: &[f32],
-    scale: f32,
-    quant: i32,
-    distance: f32,
-    xsize: usize,
-    ysize: usize,
-    inout: &mut [f32],
-    quantized: &mut [i32],
-) {
-    (ctx.quantize_block_ac)(
-        inout, 1, qm, quant, scale, 1.0, distance, xsize, ysize, quantized,
-    );
-    let inv_qac = 1.0 / (scale * quant as f32);
-    let bias = ctx.dequant_bias(1);
-    let size = xsize * ysize * 64;
-    for (out, (&q, &dq)) in inout[..size]
-        .iter_mut()
-        .zip(quantized[..size].iter().zip(dqm[..size].iter()))
+/// Reconstruct the quantized luma coefficients for chroma prediction.
+/// The LLF rectangle is cleared separately after reconstruction capture.
+type DequantizeYFn = unsafe fn(&[i32], &[f32], DequantBias, f32, &mut [f32]);
+
+fn select_dequantize_y() -> DequantizeYFn {
+    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
     {
+        return crate::neon::dequantize_y_neon;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm"))]
+    {
+        return crate::wasm::dequantize_y_wasm;
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        return crate::avx::dequantize_y_avx2;
+    }
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
+    if is_x86_feature_detected!("sse4.1") {
+        return crate::sse::dequantize_y_sse41;
+    }
+    #[allow(unreachable_code)]
+    dequantize_y_scalar
+}
+
+fn dequantize_y_scalar(
+    levels: &[i32],
+    matrix: &[f32],
+    bias: DequantBias,
+    inv_qac: f32,
+    dst: &mut [f32],
+) {
+    for (out, (&q, &dq)) in dst.iter_mut().zip(levels.iter().zip(matrix)) {
         *out = bias.level(q) * dq * inv_qac;
     }
 }
@@ -1283,12 +1282,15 @@ pub(crate) fn write_ac_group(
     qf_threshold: u32,
     mut recon_y: Option<ReconCapture<'_>>,
     mut memo: Option<&mut AcBlockCache>,
+    fixed: Option<&crate::ac_context::AcCtxPlan>,
     out: &mut [Vec<Token>],
 ) -> f32 {
+    debug_assert!(fixed.is_none() || memo.is_none());
     let (out, alternative_out) = out.split_at_mut(coeff_shifts.len());
     debug_assert_eq!(alternative_out.len(), alternative_orders.len());
     debug_assert!(alternative_out.is_empty() || coeff_shifts.len() == 1);
     let matrices = ctx.matrices();
+    let dequantize_y = select_dequantize_y();
     let xsize_blocks = group_brect.xsize;
     let ysize_blocks = group_brect.ysize;
 
@@ -1324,6 +1326,13 @@ pub(crate) fn write_ac_group(
     } = scratch;
     #[cfg(not(feature = "extraslow"))]
     let _ = polisher;
+
+    // Each transform overwrites its covered prefix. Keep the DC buffers
+    // across blocks so even an 8×8 block only writes one value per plane.
+    const MAX_DC: usize = MAX_BLOCK_COEFFICIENTS / 64;
+    let mut dc_vals = [[0.0f32; MAX_DC]; 3];
+    let mut y_dc_q = [0i16; MAX_DC];
+    let mut chroma_dc_q = [0i16; MAX_DC];
 
     // Reuse this small vector across channels and blocks. Only memo misses
     // need the offsets; ordinary encodes never read them.
@@ -1534,6 +1543,10 @@ pub(crate) fn write_ac_group(
                     match raw_strategy {
                         STRATEGY_DCT => {
                             let dst: &mut [f32; 64] = coeffs[c].first_chunk_mut::<64>().unwrap();
+                            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                            if stride >= 1024 && bx.is_multiple_of(4) && bx + 4 < xsize_blocks {
+                                crate::dct::prefetch_dct8_rows(input, stride, 32);
+                            }
                             (ctx.dct8x8)(DctInput::new(input, stride), dst);
                         }
                         STRATEGY_IDENTITY => {
@@ -1639,36 +1652,25 @@ pub(crate) fn write_ac_group(
                     }
                 }
 
-                // For DCT8, DC = coeffs[0]. For multi-block, use DCFromLowestFrequencies.
-                // dc_vals[c] holds up to 4 DC values (DCT16X16 = 2×2 covered blocks);
-                // indexing is didx = iy * cov_x + ix.
-                let mut dc_vals = [[0.0f32; 256]; 3];
+                // Extract each channel's DC once. The AC CfL subtraction
+                // below clears Y's LLF rectangle first, leaving the only
+                // X/B coefficients used by dc_from_coefficients unchanged.
                 for c in 0..3 {
                     if !hit[c] {
                         dc_from_coefficients(ctx, raw_strategy, &coeffs[c], &mut dc_vals[c]);
                     }
                 }
 
-                // Hit channels: the DC values the skipped transform would have given.
-                if let Some(m) = memo.as_deref() {
-                    for c in 0..3 {
-                        if hit[c] {
-                            for iy in 0..cov_y {
-                                let row = (lby + iy) * m.xsize_blocks;
-                                dc_vals[c][iy * cov_x..(iy + 1) * cov_x]
-                                    .copy_from_slice(&m.dc_f[c][row + bx..row + bx + cov_x]);
-                            }
-                        }
-                    }
-                }
                 // DC for storage (per covered block, using pre-swap cov_x/cov_y).
                 let covered_dc = cov_x * cov_y;
-                let mut y_dc_q = [0i16; 256];
+                let lbx = global_bx - qorigin_x;
                 if let Some(m) = memo.as_deref().filter(|_| hit[1]) {
                     for iy in 0..cov_y {
                         y_dc_q[iy * cov_x..(iy + 1) * cov_x]
                             .copy_from_slice(&m.dc.plane_row(1, lby + iy)[bx..bx + cov_x]);
                     }
+                } else if covered_dc == 1 {
+                    y_dc_q[0] = (dc_vals[1][0] * inv_factor[1]).round() as i16;
                 } else {
                     (ctx.quantize_dc)(
                         &dc_vals[1][..covered_dc],
@@ -1676,21 +1678,38 @@ pub(crate) fn write_ac_group(
                         &mut y_dc_q[..covered_dc],
                     );
                 }
-                if let Some(source) = source_dc.as_mut() {
-                    for iy in 0..cov_y {
-                        let bx = global_bx - qorigin_x;
-                        source.y.row_mut(global_by - qorigin_y + iy)[bx..bx + cov_x]
-                            .copy_from_slice(&dc_vals[1][iy * cov_x..(iy + 1) * cov_x]);
+                // With a memo, source_dc is filled from the completed cache
+                // below, including channels whose transforms were skipped.
+                if memo.is_none()
+                    && let Some(source) = source_dc.as_mut()
+                {
+                    for (plane, dc) in [
+                        (&mut source.x, &dc_vals[0]),
+                        (&mut source.y, &dc_vals[1]),
+                        (&mut source.b, &dc_vals[2]),
+                    ] {
+                        if covered_dc == 1 {
+                            plane.row_mut(lby)[lbx] = dc[0];
+                            continue;
+                        }
+                        for iy in 0..cov_y {
+                            plane.row_mut(lby + iy)[lbx..lbx + cov_x]
+                                .copy_from_slice(&dc[iy * cov_x..(iy + 1) * cov_x]);
+                        }
                     }
                 }
-                for iy in 0..cov_y {
-                    let lbx = global_bx - qorigin_x;
-                    let quant_target = &mut quant_dc.plane_row_mut(1, global_by - qorigin_y + iy)
-                        [lbx..lbx + cov_x];
-                    let row_start = iy * cov_x;
-                    quant_target.copy_from_slice(&y_dc_q[row_start..row_start + cov_x]);
+                if covered_dc == 1 {
+                    quant_dc.plane_row_mut(1, lby)[lbx] = y_dc_q[0];
+                } else {
+                    for iy in 0..cov_y {
+                        let quant_target =
+                            &mut quant_dc.plane_row_mut(1, lby + iy)[lbx..lbx + cov_x];
+                        let row_start = iy * cov_x;
+                        quant_target.copy_from_slice(&y_dc_q[row_start..row_start + cov_x]);
+                    }
                 }
-                // Quantize Y AC with roundtrip (modifies coeffs[1] to dequantized).
+                // Keep the Y transform intact through RDOQ. CfL only needs
+                // the dequantization of the final levels.
                 // Matrix selection: DCT8 uses 8×8 weights, DCT16X8/8X16 share the
                 // 128-float 16×8 weights, DCT16X16 uses the 256-float 16×16 weights.
                 if let Some(m) = memo.as_deref().filter(|_| hit[1]) {
@@ -1704,15 +1723,8 @@ pub(crate) fn write_ac_group(
                                 .copy_from_slice(&m.quantized[1][slot..slot + len]);
                         }
                     }
-                    let inv_qac = 1.0 / (scale * quant_ac as f32);
-                    for (out, (&q, &dq)) in coeffs[1][..size]
-                        .iter_mut()
-                        .zip(quantized[1][..size].iter().zip(qm_y[..size].iter()))
-                    {
-                        *out = ctx.dequant_bias(1).level(q) * dq * inv_qac;
-                    }
                 } else {
-                    if rdoq_prices.is_some() || recon_y.is_some() {
+                    if recon_y.is_some() {
                         match source_y {
                             Some(saved) if saved.len() >= size => {
                                 saved[..size].copy_from_slice(&coeffs[1][..size]);
@@ -1720,40 +1732,35 @@ pub(crate) fn write_ac_group(
                             _ => *source_y = Some(coeffs[1][..size].into()),
                         }
                     }
-                    quantize_roundtrip_y_block(
-                        ctx,
+                    (ctx.quantize_block_ac)(
+                        &coeffs[1][..size],
+                        1,
                         inv_qm_y,
-                        qm_y,
-                        scale,
                         quant_ac,
+                        scale,
+                        1.0,
                         distance,
                         cx,
                         cy,
-                        &mut coeffs[1][..size],
                         &mut quantized[1][..size],
                     );
                     if let Some(prices) = rdoq_prices {
                         let strategy_code = dc_data.ac_strategy.strategy_code(global_bx, global_by);
-                        let nzero_map = &num_nzeros[0];
-                        let row_top = (nz_by != 0).then(|| nzero_map.plane_row(1, nz_by - 1));
-                        let predicted = predict_from_top_and_left(
-                            row_top,
-                            nzero_map.plane_row(1, nz_by),
-                            bx,
-                            32,
-                        );
+                        let predicted = predicted_ctx[1];
                         let qf_hi = quant_ac as u32 > qf_threshold;
                         let lambda =
                             rdoq_lambda(ctx.arbiter, quant_ac as f32 / qf_threshold.max(1) as f32)
                                 / visible;
-                        let inputs = TrellisTail::inputs(
-                            raw_strategy,
-                            quantize_ac_q_scaled(quant_ac, scale, 1.0),
-                            lambda,
-                            restore_penalty,
-                            distance,
-                            &quantized[1][..size],
-                        );
+                        let inputs = memo.as_ref().map_or(0, |_| {
+                            TrellisTail::inputs(
+                                raw_strategy,
+                                quantize_ac_q_scaled(quant_ac, scale, 1.0),
+                                lambda,
+                                restore_penalty,
+                                distance,
+                                &quantized[1][..size],
+                            )
+                        });
                         if let Some(tail) = cached_tail[1].filter(|t| {
                             t.same_pick(inputs, prices, 1, strategy_code, qf_hi, predicted, lambda)
                         }) && let Some(m) = memo.as_deref()
@@ -1767,7 +1774,7 @@ pub(crate) fn write_ac_group(
                                 rdoq_channel_weights(ctx.coding)[1],
                                 prices,
                                 coeff_orders.scan_for(strategy_code, 1),
-                                &source_y.as_ref().expect("luma saved for RDOQ")[..size],
+                                &coeffs[1][..size],
                                 inv_qm_y,
                                 quantize_ac_q_scaled(quant_ac, scale, 1.0),
                                 &mut quantized[1][..size],
@@ -1784,18 +1791,23 @@ pub(crate) fn write_ac_group(
                                 restore_penalty,
                                 RdoqSearch::of(ctx.speed.effort()),
                                 rdoq.get_or_insert_with(RdoqScratch::default),
-                                Some(&mut new_tails[1]),
+                                memo.is_some().then_some(&mut new_tails[1]),
                             );
                             new_tails[1].inputs = inputs;
                         }
-                        let inv_qac = 1.0 / (scale * quant_ac as f32);
-                        for (out, (&q, &dq)) in coeffs[1][..size]
-                            .iter_mut()
-                            .zip(quantized[1][..size].iter().zip(qm_y[..size].iter()))
-                        {
-                            *out = ctx.dequant_bias(1).level(q) * dq * inv_qac;
-                        }
                     }
+                }
+                let inv_qac = 1.0 / (scale * quant_ac as f32);
+                let bias_y = ctx.dequant_bias(1);
+                // SAFETY: the selector checked the kernel's target features.
+                unsafe {
+                    dequantize_y(
+                        &quantized[1][..size],
+                        &qm_y[..size],
+                        bias_y,
+                        inv_qac,
+                        &mut coeffs[1][..size],
+                    );
                 }
                 // ---- Luma reconstruction capture (closed-loop quant field) ----
                 // Source plus the inverse-transformed Y quantization error, the
@@ -1849,9 +1861,7 @@ pub(crate) fn write_ac_group(
                 // that point — they are filled from the DC plane (LowestFrequenciesFromDC)
                 // only afterwards. So the encoder must subtract using a Y whose LLF
                 // positions are likewise zero; otherwise the AC-quantized LLF energy of Y
-                // gets folded into the B/X DC (via the DCFromLowestFrequencies extraction
-                // below) with no decoder-side counterpart, corrupting chroma by up to a
-                // full-scale per-block shift (worst on B, where b_factor ≈ 1).
+                // would change the X/B coefficients used to extract DC above.
                 {
                     let wc = cx * 8;
                     for row in coeffs[1][..cy * wc].chunks_exact_mut(wc) {
@@ -1867,117 +1877,39 @@ pub(crate) fn write_ac_group(
                         [x_factor, 0.0, b_factor],
                     );
                 }
-                // ---- Extract post-CfL X and B DC ----
-                let mut x_dc_post = [0.0f32; 256];
-                let mut b_dc_post = [0.0f32; 256];
-                match raw_strategy {
-                    STRATEGY_DCT
-                    | STRATEGY_IDENTITY
-                    | STRATEGY_DCT2X2
-                    | STRATEGY_DCT4X4
-                    | STRATEGY_DCT4X8
-                    | STRATEGY_DCT8X4
-                    | STRATEGY_AFV0..=STRATEGY_AFV3 => {
-                        x_dc_post[0] = coeffs[0][0];
-                        b_dc_post[0] = coeffs[2][0];
-                    }
-                    STRATEGY_DCT16X8 => {
-                        let xb: &[f32; 128] = coeffs[0].first_chunk::<128>().unwrap();
-                        let bb: &[f32; 128] = coeffs[2].first_chunk::<128>().unwrap();
-                        dc_from_dct16x8(xb, x_dc_post.first_chunk_mut::<2>().unwrap());
-                        dc_from_dct16x8(bb, b_dc_post.first_chunk_mut::<2>().unwrap());
-                    }
-                    STRATEGY_DCT8X16 => {
-                        let xb: &[f32; 128] = coeffs[0].first_chunk::<128>().unwrap();
-                        let bb: &[f32; 128] = coeffs[2].first_chunk::<128>().unwrap();
-                        dc_from_dct8x16(xb, x_dc_post.first_chunk_mut::<2>().unwrap());
-                        dc_from_dct8x16(bb, b_dc_post.first_chunk_mut::<2>().unwrap());
-                    }
-                    STRATEGY_DCT16X16 => {
-                        let xb: &[f32; 256] = coeffs[0].first_chunk::<256>().unwrap();
-                        let bb: &[f32; 256] = coeffs[2].first_chunk::<256>().unwrap();
-                        dc_from_dct16x16(xb, x_dc_post.first_chunk_mut::<4>().unwrap());
-                        dc_from_dct16x16(bb, b_dc_post.first_chunk_mut::<4>().unwrap());
-                    }
-                    STRATEGY_DCT32X32 => {
-                        let xb: &[f32; 1024] = coeffs[0].first_chunk::<1024>().unwrap();
-                        let bb: &[f32; 1024] = coeffs[2].first_chunk::<1024>().unwrap();
-                        (ctx.dc_from_dct32x32)(xb, x_dc_post.first_chunk_mut::<16>().unwrap());
-                        (ctx.dc_from_dct32x32)(bb, b_dc_post.first_chunk_mut::<16>().unwrap());
-                    }
-                    STRATEGY_DCT64X64 => {
-                        let xb: &[f32; 4096] = coeffs[0].first_chunk::<4096>().unwrap();
-                        let bb: &[f32; 4096] = coeffs[2].first_chunk::<4096>().unwrap();
-                        (ctx.dc_from_dct64x64)(xb, x_dc_post.first_chunk_mut::<64>().unwrap());
-                        (ctx.dc_from_dct64x64)(bb, b_dc_post.first_chunk_mut::<64>().unwrap());
-                    }
-                    STRATEGY_DCT64X32 => {
-                        let xb: &[f32; 2048] = coeffs[0].first_chunk::<2048>().unwrap();
-                        let bb: &[f32; 2048] = coeffs[2].first_chunk::<2048>().unwrap();
-                        (ctx.dc_from_dct64x32)(xb, x_dc_post.first_chunk_mut::<32>().unwrap());
-                        (ctx.dc_from_dct64x32)(bb, b_dc_post.first_chunk_mut::<32>().unwrap());
-                    }
-                    STRATEGY_DCT32X64 => {
-                        let xb: &[f32; 2048] = coeffs[0].first_chunk::<2048>().unwrap();
-                        let bb: &[f32; 2048] = coeffs[2].first_chunk::<2048>().unwrap();
-                        (ctx.dc_from_dct32x64)(xb, x_dc_post.first_chunk_mut::<32>().unwrap());
-                        (ctx.dc_from_dct32x64)(bb, b_dc_post.first_chunk_mut::<32>().unwrap());
-                    }
-                    STRATEGY_DCT32X16 => {
-                        let xb: &[f32; 512] = coeffs[0].first_chunk::<512>().unwrap();
-                        let bb: &[f32; 512] = coeffs[2].first_chunk::<512>().unwrap();
-                        (ctx.dc_from_dct32x16)(xb, x_dc_post.first_chunk_mut::<8>().unwrap());
-                        (ctx.dc_from_dct32x16)(bb, b_dc_post.first_chunk_mut::<8>().unwrap());
-                    }
-                    STRATEGY_DCT16X32 => {
-                        let xb: &[f32; 512] = coeffs[0].first_chunk::<512>().unwrap();
-                        let bb: &[f32; 512] = coeffs[2].first_chunk::<512>().unwrap();
-                        (ctx.dc_from_dct16x32)(xb, x_dc_post.first_chunk_mut::<8>().unwrap());
-                        (ctx.dc_from_dct16x32)(bb, b_dc_post.first_chunk_mut::<8>().unwrap());
-                    }
-                    STRATEGY_DCT32X8 | STRATEGY_DCT8X32 => {
-                        let xb: &[f32; 256] = coeffs[0].first_chunk::<256>().unwrap();
-                        let bb: &[f32; 256] = coeffs[2].first_chunk::<256>().unwrap();
-                        (ctx.dc_from_dct8x32)(xb, x_dc_post.first_chunk_mut::<4>().unwrap());
-                        (ctx.dc_from_dct8x32)(bb, b_dc_post.first_chunk_mut::<4>().unwrap());
-                    }
-                    #[cfg(feature = "extraslow")]
-                    STRATEGY_DCT128X128 => {
-                        (ctx.dc_from_dct128x128)(
-                            coeffs[0].first_chunk::<16384>().unwrap(),
-                            x_dc_post.first_chunk_mut::<256>().unwrap(),
-                        );
-                        (ctx.dc_from_dct128x128)(
-                            coeffs[2].first_chunk::<16384>().unwrap(),
-                            b_dc_post.first_chunk_mut::<256>().unwrap(),
-                        );
-                    }
-                    #[cfg(feature = "extraslow")]
-                    STRATEGY_DCT128X64 => {
-                        (ctx.dc_from_dct128x64)(
-                            coeffs[0].first_chunk::<8192>().unwrap(),
-                            x_dc_post.first_chunk_mut::<128>().unwrap(),
-                        );
-                        (ctx.dc_from_dct128x64)(
-                            coeffs[2].first_chunk::<8192>().unwrap(),
-                            b_dc_post.first_chunk_mut::<128>().unwrap(),
-                        );
-                    }
-                    #[cfg(feature = "extraslow")]
-                    STRATEGY_DCT64X128 => {
-                        (ctx.dc_from_dct64x128)(
-                            coeffs[0].first_chunk::<8192>().unwrap(),
-                            x_dc_post.first_chunk_mut::<128>().unwrap(),
-                        );
-                        (ctx.dc_from_dct64x128)(
-                            coeffs[2].first_chunk::<8192>().unwrap(),
-                            b_dc_post.first_chunk_mut::<128>().unwrap(),
-                        );
-                    }
-                    _ => unreachable!(),
-                }
 
-                // ---- X channel: write post-CfL DC, quantize AC ----
+                // A single-block transform writes one value directly, with
+                // the same ties-away rounding and saturation as the row kernels.
+                let mut store_chroma_dc = |c: usize, cfl: Option<f32>| {
+                    let input = &dc_vals[c][..covered_dc];
+                    let scale = inv_factor[c];
+                    let dst = if cov_y == 1 {
+                        &mut quant_dc.plane_row_mut(c, lby)[lbx..lbx + cov_x]
+                    } else {
+                        &mut chroma_dc_q[..covered_dc]
+                    };
+                    match cfl {
+                        None if covered_dc == 1 => dst[0] = (input[0] * scale).round() as i16,
+                        None => (ctx.quantize_dc)(input, scale, dst),
+                        // On x86 the selected kernel determines whether the
+                        // correction is fused (AVX2) or separate (SSE).
+                        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                        Some(k) if covered_dc == 1 => {
+                            dst[0] = fmla(input[0], scale, -(y_dc_q[0] as f32) * k).round() as i16;
+                        }
+                        Some(k) => {
+                            (ctx.quantize_dc_cfl)(input, &y_dc_q[..covered_dc], scale, k, dst)
+                        }
+                    }
+                    if cov_y == 1 {
+                        return;
+                    }
+                    for iy in 0..cov_y {
+                        let row = &mut quant_dc.plane_row_mut(c, lby + iy)[lbx..lbx + cov_x];
+                        row.copy_from_slice(&chroma_dc_q[iy * cov_x..(iy + 1) * cov_x]);
+                    }
+                };
+                // ---- X channel: write DC, quantize AC ----
                 let inv_qm_x: &[f32] = match raw_strategy {
                     STRATEGY_DCT => &matrices.inv_matrix(0)[..],
                     STRATEGY_IDENTITY => &matrices.inv_matrix_identity(0)[..],
@@ -1997,31 +1929,8 @@ pub(crate) fn write_ac_group(
                     STRATEGY_DCT32X8 | STRATEGY_DCT8X32 => &matrices.inv_matrix_8x32(0)[..],
                     _ => &matrices.inv_matrix_16x8(0)[..],
                 };
-                let mut chroma_dc_q = [0i16; 256];
                 if !hit[0] {
-                    if cfl_factor_x != 0.0 {
-                        (ctx.quantize_dc_cfl)(
-                            &x_dc_post[..covered_dc],
-                            &y_dc_q[..covered_dc],
-                            inv_factor[0],
-                            cfl_factor_x,
-                            &mut chroma_dc_q[..covered_dc],
-                        );
-                    } else {
-                        (ctx.quantize_dc)(
-                            &x_dc_post[..covered_dc],
-                            inv_factor[0],
-                            &mut chroma_dc_q[..covered_dc],
-                        );
-                    }
-                    for iy in 0..cov_y {
-                        let lbx = global_bx - qorigin_x;
-                        let quant_dc_row = &mut quant_dc
-                            .plane_row_mut(0, global_by - qorigin_y + iy)
-                            [lbx..lbx + cov_x];
-                        let row_start = iy * cov_x;
-                        quant_dc_row.copy_from_slice(&chroma_dc_q[row_start..row_start + cov_x]);
-                    }
+                    store_chroma_dc(0, (cfl_factor_x != 0.0).then_some(cfl_factor_x));
                     (ctx.quantize_block_ac)(
                         &coeffs[0][..size],
                         0,
@@ -2042,26 +1951,21 @@ pub(crate) fn write_ac_group(
                     // multiplier (`chroma_rdoq_weight`).
                     if let Some(prices) = rdoq_prices {
                         let strategy_code = dc_data.ac_strategy.strategy_code(global_bx, global_by);
-                        let nzero_map = &num_nzeros[0];
-                        let row_top = (nz_by != 0).then(|| nzero_map.plane_row(0, nz_by - 1));
-                        let predicted = predict_from_top_and_left(
-                            row_top,
-                            nzero_map.plane_row(0, nz_by),
-                            bx,
-                            32,
-                        );
+                        let predicted = predicted_ctx[0];
                         let qf_hi = quant_ac as u32 > qf_threshold;
                         let lambda =
                             rdoq_lambda(ctx.arbiter, quant_ac as f32 / qf_threshold.max(1) as f32)
                                 / visible;
-                        let inputs = TrellisTail::inputs(
-                            raw_strategy,
-                            quantize_ac_q_scaled(quant_ac, scale, x_qm_mul),
-                            lambda,
-                            restore_penalty,
-                            distance,
-                            &quantized[0][..size],
-                        );
+                        let inputs = memo.as_ref().map_or(0, |_| {
+                            TrellisTail::inputs(
+                                raw_strategy,
+                                quantize_ac_q_scaled(quant_ac, scale, x_qm_mul),
+                                lambda,
+                                restore_penalty,
+                                distance,
+                                &quantized[0][..size],
+                            )
+                        });
                         if let Some(tail) = cached_tail[0].filter(|t| {
                             y_levels_kept
                                 && t.same_pick(
@@ -2100,7 +2004,7 @@ pub(crate) fn write_ac_group(
                                 restore_penalty,
                                 RdoqSearch::of(ctx.speed.effort()),
                                 rdoq.get_or_insert_with(RdoqScratch::default),
-                                Some(&mut new_tails[0]),
+                                memo.is_some().then_some(&mut new_tails[0]),
                             );
                             new_tails[0].inputs = inputs;
                         }
@@ -2113,17 +2017,6 @@ pub(crate) fn write_ac_group(
                 let row_shift = row_stride.trailing_zeros();
                 let column_mask = row_stride - 1;
 
-                // Keep the fractional source for the DC predictor check. Y DC
-                // and these B lowest frequencies are unchanged by AC reranking.
-                if let Some(source) = source_dc.as_mut() {
-                    for iy in 0..cov_y {
-                        let bx = global_bx - qorigin_x;
-                        source.b.row_mut(global_by - qorigin_y + iy)[bx..bx + cov_x]
-                            .copy_from_slice(&b_dc_post[iy * cov_x..(iy + 1) * cov_x]);
-                        source.x.row_mut(global_by - qorigin_y + iy)[bx..bx + cov_x]
-                            .copy_from_slice(&x_dc_post[iy * cov_x..(iy + 1) * cov_x]);
-                    }
-                }
                 // ---- B channel: write CfL'd DC, quantize AC ----
                 let inv_qm_b: &[f32] = match raw_strategy {
                     STRATEGY_DCT => &matrices.inv_matrix(2)[..],
@@ -2145,21 +2038,7 @@ pub(crate) fn write_ac_group(
                     _ => &matrices.inv_matrix_16x8(2)[..],
                 };
                 if !hit[2] {
-                    (ctx.quantize_dc_cfl)(
-                        &b_dc_post[..covered_dc],
-                        &y_dc_q[..covered_dc],
-                        inv_factor[2],
-                        cfl_factor_b,
-                        &mut chroma_dc_q[..covered_dc],
-                    );
-                    for iy in 0..cov_y {
-                        let lbx = global_bx - qorigin_x;
-                        let quant_dc_row = &mut quant_dc
-                            .plane_row_mut(2, global_by - qorigin_y + iy)
-                            [lbx..lbx + cov_x];
-                        let row_start = iy * cov_x;
-                        quant_dc_row.copy_from_slice(&chroma_dc_q[row_start..row_start + cov_x]);
-                    }
+                    store_chroma_dc(2, Some(cfl_factor_b));
                     (ctx.quantize_block_ac)(
                         &coeffs[2][..size],
                         2,
@@ -2174,26 +2053,21 @@ pub(crate) fn write_ac_group(
                     );
                     if let Some(prices) = rdoq_prices {
                         let strategy_code = dc_data.ac_strategy.strategy_code(global_bx, global_by);
-                        let nzero_map = &num_nzeros[0];
-                        let row_top = (nz_by != 0).then(|| nzero_map.plane_row(2, nz_by - 1));
-                        let predicted = predict_from_top_and_left(
-                            row_top,
-                            nzero_map.plane_row(2, nz_by),
-                            bx,
-                            32,
-                        );
+                        let predicted = predicted_ctx[2];
                         let qf_hi = quant_ac as u32 > qf_threshold;
                         let lambda =
                             rdoq_lambda(ctx.arbiter, quant_ac as f32 / qf_threshold.max(1) as f32)
                                 / visible;
-                        let inputs = TrellisTail::inputs(
-                            raw_strategy,
-                            quantize_ac_q_scaled(quant_ac, scale, ctx.b_qm_mul()),
-                            lambda,
-                            restore_penalty,
-                            distance,
-                            &quantized[2][..size],
-                        );
+                        let inputs = memo.as_ref().map_or(0, |_| {
+                            TrellisTail::inputs(
+                                raw_strategy,
+                                quantize_ac_q_scaled(quant_ac, scale, ctx.b_qm_mul()),
+                                lambda,
+                                restore_penalty,
+                                distance,
+                                &quantized[2][..size],
+                            )
+                        });
                         if let Some(tail) = cached_tail[2].filter(|t| {
                             y_levels_kept
                                 && t.same_pick(
@@ -2232,7 +2106,7 @@ pub(crate) fn write_ac_group(
                                 restore_penalty,
                                 RdoqSearch::of(ctx.speed.effort()),
                                 rdoq.get_or_insert_with(RdoqScratch::default),
-                                Some(&mut new_tails[2]),
+                                memo.is_some().then_some(&mut new_tails[2]),
                             );
                             new_tails[2].inputs = inputs;
                         }
@@ -2508,11 +2382,7 @@ pub(crate) fn write_ac_group(
                     let num_nzeros = &mut num_nzeros[pass];
                     let out = &mut out[pass];
 
-                    let nzeros = if covered_blocks == 1 {
-                        num_nonzero_except_dc(block.first_chunk::<64>().unwrap())
-                    } else {
-                        num_nonzero_except_llf(block, cx, cy)
-                    };
+                    let nzeros = num_nonzero_except_llf(block, cx, cy);
 
                     // libjxl-tiny: NumNonZeroExceptLLF stores `(nzeros + covered_blocks - 1) >> log2_covered_blocks`
                     // to all covered cells in num_nzeros.
@@ -2532,28 +2402,29 @@ pub(crate) fn write_ac_group(
                         }
                     }
 
-                    // Predict from top and left.
-                    let row_top: Option<&[u8]> = if nz_by == 0 {
-                        None
+                    // Pass zero already read both neighbors for the memo key.
+                    let predicted = if pass == 0 {
+                        predicted_ctx[c]
                     } else {
-                        Some(num_nzeros.plane_row(c, nz_by - 1))
+                        let row_top = (nz_by != 0).then(|| num_nzeros.plane_row(c, nz_by - 1));
+                        predict_from_top_and_left(row_top, num_nzeros.plane_row(c, nz_by), bx, 32)
                     };
-                    let row = num_nzeros.plane_row(c, nz_by);
-                    let predicted = predict_from_top_and_left(row_top, row, bx, 32);
 
                     let block_ctx =
                         fine_block_context(c, strategy_code, quant_ac as u32 > qf_threshold);
-                    let nzero_ctx = fine_non_zero_context(predicted as u32, block_ctx);
-                    let histo_offset = fine_zero_density_contexts_offset(block_ctx);
+                    let (nzero_ctx, histo_offset) = if let Some(plan) = fixed {
+                        plan.token_contexts(predicted as u32, block_ctx)
+                    } else {
+                        (
+                            fine_non_zero_context(predicted as u32, block_ctx),
+                            fine_zero_density_contexts_offset(block_ctx),
+                        )
+                    };
 
                     let token_start = out.len();
-                    write_token_into(Token::new(nzero_ctx, nzeros as u32), out);
+                    let count_token = Token::new(nzero_ctx, nzeros as u32);
+                    out.push(count_token);
 
-                    let mut prev: usize = if nzeros as usize > size / 16 { 0 } else { 1 };
-                    let mut remaining = nzeros;
-                    // Hoisted so the per-coefficient lookup stays one indexed
-                    // load, as it was with the static natural-order tables.
-                    let scan = coeff_orders.scan_for(strategy_code, c);
                     // First pass only: tally which raw positions actually carry
                     // nonzeros, so a shorter scan can be derived for pass two.
                     // Counted over the whole block, not just the walked prefix,
@@ -2573,74 +2444,41 @@ pub(crate) fn write_ac_group(
                             }
                         }
                     }
-                    // Skip the first `covered_blocks` positions (LF).
-                    let mut k = covered_blocks;
-                    while k < size && remaining != 0 {
-                        let raw = scan[k] as usize;
-                        let coef = block[raw];
-                        let ctx = histo_offset as usize
-                            + if covered_blocks == 1 {
-                                zero_density_context_8x8(remaining as usize, k, prev)
-                            } else {
-                                zero_density_context(
-                                    remaining as usize,
-                                    k,
-                                    covered_blocks,
-                                    log2_covered_blocks,
-                                    prev,
-                                )
-                            };
-                        write_token_into(Token::new(ctx as u32, pack_signed(coef)), out);
-                        prev = if coef != 0 { 1 } else { 0 };
-                        if coef != 0 {
-                            remaining -= 1;
+                    // A zero count ends the stream for every order.
+                    if nzeros == 0 {
+                        for other in alternative_out.iter_mut() {
+                            other.push(count_token);
                         }
-                        k += 1;
+                        continue;
                     }
-                    for (alternative_out, orders) in
-                        alternative_out.iter_mut().zip(alternative_orders)
-                    {
-                        let alternative_scan = orders.scan_for(strategy_code, c);
-                        if alternative_scan == scan {
-                            alternative_out.extend_from_slice(&out[token_start..]);
-                            continue;
-                        }
-                        write_token_into(Token::new(nzero_ctx, nzeros as u32), alternative_out);
-                        let scan = alternative_scan;
-                        let mut prev = if nzeros as usize > size / 16 { 0 } else { 1 };
-                        let mut remaining = nzeros;
-                        let mut k = covered_blocks;
-                        while k < size && remaining != 0 {
-                            let raw = scan[k] as usize;
-                            let coef = block[raw];
-                            let ctx = histo_offset as usize
-                                + if covered_blocks == 1 {
-                                    zero_density_context_8x8(remaining as usize, k, prev)
-                                } else {
-                                    zero_density_context(
-                                        remaining as usize,
-                                        k,
-                                        covered_blocks,
-                                        log2_covered_blocks,
-                                        prev,
-                                    )
-                                };
-                            write_token_into(
-                                Token::new(ctx as u32, pack_signed(coef)),
-                                alternative_out,
-                            );
-                            prev = if coef != 0 { 1 } else { 0 };
-                            if coef != 0 {
-                                remaining -= 1;
-                            }
-                            k += 1;
-                        }
-                    }
-                    debug_assert_eq!(
-                        remaining, 0,
-                        "remaining nzeros at end: strategy={} c={} pass={}",
-                        strategy_code, c, pass
+
+                    let scan = coeff_orders.scan_for(strategy_code, c);
+                    write_ac_tokens(
+                        block,
+                        scan,
+                        covered_blocks,
+                        log2_covered_blocks,
+                        nzeros,
+                        histo_offset,
+                        out,
                     );
+                    for (other, orders) in alternative_out.iter_mut().zip(alternative_orders) {
+                        let other_scan = orders.scan_for(strategy_code, c);
+                        if other_scan == scan {
+                            other.extend_from_slice(&out[token_start..]);
+                        } else {
+                            other.push(count_token);
+                            write_ac_tokens(
+                                block,
+                                other_scan,
+                                covered_blocks,
+                                log2_covered_blocks,
+                                nzeros,
+                                histo_offset,
+                                other,
+                            );
+                        }
+                    }
                 }
                 if token_memo && let Some(m) = memo.as_deref_mut() {
                     for s in 0..streams {
@@ -2668,12 +2506,119 @@ pub(crate) fn write_ac_group(
 }
 
 #[inline]
-fn write_token_into(t: Token, out: &mut Vec<Token>) {
-    out.push(t);
+fn write_ac_tokens(
+    block: &[i32],
+    scan: &[u32],
+    covered_blocks: usize,
+    log2_covered_blocks: usize,
+    nzeros: i32,
+    histo_offset: u32,
+    out: &mut Vec<Token>,
+) {
+    walk_ac_tokens(
+        block,
+        scan,
+        covered_blocks,
+        log2_covered_blocks,
+        nzeros as usize,
+        |ctx, value| out.push(Token::new(histo_offset + ctx as u32, value)),
+    );
+}
+
+/// Emit the AC part of a nonempty channel in coding order. Shared by
+/// the real writer and the learned transform-rate model.
+#[inline]
+pub(crate) fn walk_ac_tokens(
+    block: &[i32],
+    scan: &[u32],
+    covered_blocks: usize,
+    log2_covered_blocks: usize,
+    mut remaining: usize,
+    mut emit: impl FnMut(usize, u32),
+) {
+    debug_assert!(remaining > 0);
+    let mut prev = usize::from(remaining <= block.len() / 16);
+    for (k, &raw) in scan[..block.len()].iter().enumerate().skip(covered_blocks) {
+        let coef = block[raw as usize];
+        let ctx = if covered_blocks == 1 {
+            zero_density_context_8x8(remaining, k, prev)
+        } else {
+            zero_density_context(remaining, k, covered_blocks, log2_covered_blocks, prev)
+        };
+        emit(ctx, pack_signed(coef));
+        prev = usize::from(coef != 0);
+        remaining -= prev;
+        if remaining == 0 {
+            break;
+        }
+    }
+    debug_assert_eq!(remaining, 0);
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn count_ac_only_excludes_the_llf_rectangle() {
+        for (cx, cy) in [(1, 1), (2, 1), (2, 2), (4, 2), (4, 4), (8, 4), (8, 8)] {
+            let size = cx * cy * 64;
+            let stride = cx * 8;
+            for period in [1, 3, 11, size + 1] {
+                let block: Vec<i32> = (0..size)
+                    .map(|k| if k % period == 0 { i32::MIN } else { 0 })
+                    .collect();
+                let expected = (0..size)
+                    .filter(|&k| (k / stride >= cy || k % stride >= cx) && block[k] != 0)
+                    .count() as i32;
+                assert_eq!(super::num_nonzero_except_llf(&block, cx, cy), expected);
+                if size == 64 {
+                    assert_eq!(
+                        super::num_nonzero_except_dc(block.first_chunk().unwrap()),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ac_cfl_preserves_chroma_dc_for_every_transform_shape() {
+        use super::*;
+
+        let ctx = EncodingContext::default();
+        for strategy in [
+            STRATEGY_DCT,
+            STRATEGY_DCT16X8,
+            STRATEGY_DCT8X16,
+            STRATEGY_DCT16X16,
+            STRATEGY_DCT8X32,
+            STRATEGY_DCT32X8,
+            STRATEGY_DCT16X32,
+            STRATEGY_DCT32X16,
+            STRATEGY_DCT32X32,
+            STRATEGY_DCT64X32,
+            STRATEGY_DCT32X64,
+            STRATEGY_DCT64X64,
+        ] {
+            let w = AcStrategyImage::covered_blocks_x_of(strategy);
+            let h = AcStrategyImage::covered_blocks_y_of(strategy);
+            let (cx, cy) = (w.max(h), w.min(h));
+            let mut y = vec![1.0; w * h * 64];
+            for row in y.chunks_exact_mut(cx * 8).take(cy) {
+                row[..cx].fill(0.0);
+            }
+            let mut x: Vec<_> = (0..y.len()).map(|i| (i % 97) as f32 - 41.0).collect();
+            let mut b = x.clone();
+            let mut expected = vec![f32::NAN; w * h];
+            dc_from_coefficients(&ctx, strategy, &x, &mut expected);
+            (ctx.apply_cfl)(&mut x, &y, &mut b, [-0.375, 0.0, 1.125]);
+            for plane in [&x, &b] {
+                let mut after = vec![f32::NAN; w * h];
+                dc_from_coefficients(&ctx, strategy, plane, &mut after);
+                assert_eq!(after, expected, "strategy {strategy}");
+            }
+        }
+    }
+
     #[test]
     fn capture_clips_source_and_target_at_independent_origins() {
         use crate::image::Plane;
@@ -2702,6 +2647,43 @@ mod tests {
     }
 
     /// The quotient tables must reproduce the division bit for bit.
+    #[test]
+    fn luma_dequantization_matches_scalar_bits() {
+        let special = [
+            0,
+            1,
+            -1,
+            2,
+            -3,
+            15,
+            -16,
+            255,
+            -256,
+            257,
+            -32768,
+            1 << 24,
+            i32::MAX,
+            i32::MIN,
+        ];
+        let levels: [i32; 256] = std::array::from_fn(|i| special[i % special.len()]);
+        let matrix: [f32; 256] = std::array::from_fn(|i| 0.013 * (i + 1) as f32);
+        let kernel = super::select_dequantize_y();
+        for explicit in [true, false] {
+            for bias in super::DequantBias::channels(explicit) {
+                for scale in [0.013, 1.0, 7.3] {
+                    let mut expected = [0.; 256];
+                    let mut actual = [f32::NAN; 256];
+                    super::dequantize_y_scalar(&levels, &matrix, bias, scale, &mut expected);
+                    // SAFETY: the selector checked the kernel's target features.
+                    unsafe {
+                        kernel(&levels, &matrix, bias, scale, &mut actual);
+                    }
+                    assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+                }
+            }
+        }
+    }
+
     #[test]
     fn dequant_bias_tables_match_the_division() {
         use super::DequantBias;
@@ -2913,6 +2895,7 @@ mod tests {
                 8,
                 Some((&mut recon, 0, Some(&mut starts))),
                 memo.as_deref_mut(),
+                None,
                 &mut tokens,
             );
             if let Some(m) = memo {

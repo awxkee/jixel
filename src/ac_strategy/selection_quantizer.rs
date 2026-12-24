@@ -104,30 +104,49 @@ pub(super) fn scale(
     );
     // Rectangular transforms store both orientations in the same wide
     // coefficient layout, irrespective of their footprint in the image.
+    let threshold = VISIBLE_ENERGY * distance * distance;
     let erased = erased_detail(
         luma,
         inverse_matrix_for(ctx, strategy, 1),
         qac,
         cx.max(cy),
         cx.min(cy),
+        threshold * 2.0,
     );
-    1.0 + MAX_BOOST * (erased / (VISIBLE_ENERGY * distance * distance) - 1.0).clamp(0.0, 1.0)
+    1.0 + MAX_BOOST * (erased / threshold - 1.0).clamp(0.0, 1.0)
 }
 
-fn erased_detail(luma: &[f32], inverse: &[f32], qac: f32, cx: usize, cy: usize) -> f32 {
+fn erased_detail(
+    luma: &[f32],
+    inverse: &[f32],
+    qac: f32,
+    cx: usize,
+    cy: usize,
+    saturation: f32,
+) -> f32 {
     let width = cx * 8;
     let mut energy = 0.0f64;
-    for y in 0..cy * 8 {
-        for x in 0..width {
-            // The first quarter of each frequency axis, including every
-            // LLF/DC coefficient, does not justify fine-detail protection.
-            if x < cx * 2 && y < cy * 2 {
-                continue;
-            }
-            let i = y * width + x;
-            if (luma[i] * inverse[i] * qac).abs() < 0.5 {
-                energy += f64::from(luma[i]).powi(2);
-            }
+    let size = width * cy * 8;
+    for (y, (row, inv)) in luma[..size]
+        .chunks_exact(width)
+        .zip(inverse[..size].chunks_exact(width))
+        .enumerate()
+    {
+        // The first quarter of each axis, including every LLF/DC
+        // coefficient, does not justify fine-detail protection.
+        let start = if y < cy * 2 { cx * 2 } else { 0 };
+        for (&value, &scale) in row[start..].iter().zip(&inv[start..]) {
+            let erased = if (value * scale * qac).abs() < 0.5 {
+                value
+            } else {
+                0.0
+            };
+            energy += f64::from(erased).powi(2);
+        }
+        // Each term is nonnegative. Once the boost is at its upper
+        // clamp, no remaining row can change the chosen quantizer.
+        if energy >= f64::from(saturation) {
+            break;
         }
     }
     energy as f32
@@ -169,6 +188,42 @@ mod tests {
     }
 
     #[test]
+    fn saturated_boost_matches_complete_detail_sum() {
+        for (cx, cy) in [(4, 4), (4, 2), (2, 4)] {
+            let size = cx * cy * 64;
+            let inverse = vec![1.0; size];
+            let mut luma = vec![0.0; size];
+            for distance in [1.0f32, 1.51, 2.0, 4.0] {
+                let threshold = VISIBLE_ENERGY * distance * distance;
+                let saturation = threshold * 2.0;
+                let boost =
+                    |energy: f32| 1.0 + MAX_BOOST * (energy / threshold - 1.0).clamp(0.0, 1.0);
+                let boundary = saturation.sqrt();
+                for first in [
+                    0.0,
+                    threshold.sqrt(),
+                    boundary.next_down(),
+                    boundary,
+                    boundary.next_up(),
+                ] {
+                    luma[cx * 2] = first;
+                    for last in [0.0, 0.0001, 0.01, 0.49, 0.5] {
+                        luma[size - 1] = last;
+                        let full = f64::from(first).powi(2)
+                            + if last < 0.5 {
+                                f64::from(last).powi(2)
+                            } else {
+                                0.0
+                            };
+                        let bounded = erased_detail(&luma, &inverse, 1.0, cx, cy, saturation);
+                        assert_eq!(boost(bounded).to_bits(), boost(full as f32).to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn erased_detail_excludes_low_frequencies_and_surviving_coefficients() {
         for (cx, cy) in [(4, 4), (4, 2), (2, 4)] {
             let width = cx * 8;
@@ -177,11 +232,20 @@ mod tests {
             // Even an arbitrarily strong DC/ramp must not activate the rule.
             luma[0] = 100.0;
             luma[(cy * 2 - 1) * width + cx * 2 - 1] = 100.0;
-            assert_eq!(erased_detail(&luma, &inverse, 1.0, cx, cy), 0.0);
+            assert_eq!(
+                erased_detail(&luma, &inverse, 1.0, cx, cy, f32::INFINITY),
+                0.0
+            );
             // Fine detail is eligible only while the coding quantizer erases it.
             luma[cx * 2] = 0.25;
-            assert_eq!(erased_detail(&luma, &inverse, 1.0, cx, cy), 0.0625);
-            assert_eq!(erased_detail(&luma, &inverse, 2.0, cx, cy), 0.0);
+            assert_eq!(
+                erased_detail(&luma, &inverse, 1.0, cx, cy, f32::INFINITY),
+                0.0625
+            );
+            assert_eq!(
+                erased_detail(&luma, &inverse, 2.0, cx, cy, f32::INFINITY),
+                0.0
+            );
         }
     }
 }

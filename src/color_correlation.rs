@@ -471,6 +471,22 @@ fn compute_cmap_tile(
             }
             let stride = opsin.xsize();
             let offset = py * stride + px;
+            // A tile is at most eight blocks wide. Hint four blocks ahead,
+            // wrapping to the first block of the next row inside this tile.
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            if stride >= 1024 && bx.is_multiple_of(4) {
+                let (next_x, next_y) = if bx + 4 < bx_count {
+                    (bx + 4, by)
+                } else {
+                    (0, by + 1)
+                };
+                if next_y < by_count {
+                    let next = ((by0 + next_y) * stride + bx0 + next_x) * K_BLOCK_DIM;
+                    for c in 0..3 {
+                        crate::dct::prefetch_dct8_rows(opsin.plane_data(c), stride, next);
+                    }
+                }
+            }
             (ctx.dct8x8)(
                 DctInput::new(&opsin.plane_data(1)[offset..], stride),
                 &mut block_y,

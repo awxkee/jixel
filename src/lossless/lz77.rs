@@ -40,8 +40,8 @@ mod window_tests;
 mod write;
 
 pub(super) use entropy::{
-    FastPrefix, build_lz_pixel_code_tails, build_lz_pixel_code_tails_with, estimate_coded_bits,
-    estimate_literal_and_run_bits, estimate_literal_and_run_bits_single,
+    FastPrefix, StreamEstimates, build_lz_pixel_code_tails, build_lz_pixel_code_tails_with,
+    estimate_coded_bits, estimate_literal_and_run_bits, estimate_literal_and_run_bits_single,
     estimate_parsed_streams_bits, estimate_streams_bits,
 };
 pub(crate) use entropy::{build_lz_pixel_code, build_lz_pixel_code_ans, lz77_literals};
@@ -475,79 +475,65 @@ pub(super) fn lz77_run_count<T: LiteralToken>(tokens: &[T]) -> usize {
         .sum()
 }
 
-/// Streaming equivalent of `RunLzTokens`. It retains only the current equal
-/// token run, allowing prediction/tokenization to emit directly into the final
-/// LZ stream without staging a raw-token plane.
+/// Streaming equivalent of `RunLzTokens`. Short runs are already complete
+/// in the output. Only a run long enough to copy needs a final edit.
 pub(super) struct RunLzWriter {
     out: Vec<LzToken>,
-    token: Option<Token>,
+    last: u32,
     count: usize,
-    /// Contexts of the run's second and third tokens: a copy's length symbol
-    /// is coded in the first copied position's context, and a run too short
-    /// to copy emits its tokens as literals in their own contexts.
-    next_contexts: [u32; LZ77_MIN_LENGTH as usize],
 }
 
 impl RunLzWriter {
     pub(super) fn with_capacity(capacity: usize) -> Self {
         Self {
             out: Vec::with_capacity(capacity),
-            token: None,
+            last: 0,
             count: 0,
-            next_contexts: [0; LZ77_MIN_LENGTH as usize],
         }
     }
 
     #[inline]
     pub(super) fn push(&mut self, token: Token) {
-        // Runs are value-equal (an LZ77 copy reproduces values whatever the
-        // contexts), matching `RunLzTokens`.
-        if self
-            .token
-            .is_some_and(|current| current.value == token.value)
-        {
-            if self.count <= LZ77_MIN_LENGTH as usize {
-                self.next_contexts[self.count - 1] = token.context;
-            }
-            self.count += 1;
+        let previous = self.count;
+        self.count = if self.last == token.value {
+            previous + 1
         } else {
-            self.flush_run();
-            self.token = Some(token);
-            self.count = 1;
+            1
+        };
+        self.last = token.value;
+        // While a copy grows, only the count changes. The first literal
+        // of the next run closes the copy before it appends its own token.
+        if self.count <= LZ77_MIN_LENGTH as usize {
+            if previous > LZ77_MIN_LENGTH as usize {
+                self.finish_copy(previous);
+            }
+            self.out.push(LzToken::pixel(token.context, token.value));
         }
     }
 
-    /// Explicitly ends a channel so streaming behavior stays identical to
-    /// independently applying run compression to each channel.
+    fn finish_copy(&mut self, count: usize) {
+        // The first three literals are already in the output. A copy
+        // replaces all but the first, under the second one's context.
+        self.out
+            .truncate(self.out.len() - (LZ77_MIN_LENGTH as usize - 2));
+        let copy = self.out.last_mut().unwrap();
+        *copy = LzToken::lz77(
+            copy.context,
+            (count - 1) as u32 - LZ77_MIN_LENGTH,
+            LZ77_DIST_VALUE,
+        );
+    }
+
     pub(super) fn finish_channel(&mut self) {
-        self.flush_run();
+        if self.count > LZ77_MIN_LENGTH as usize {
+            self.finish_copy(self.count);
+        }
+        self.count = 0;
     }
 
     pub(super) fn finish(mut self) -> Vec<LzToken> {
-        self.flush_run();
+        self.finish_channel();
         self.out
-    }
-
-    fn flush_run(&mut self) {
-        let Some(token) = self.token.take() else {
-            return;
-        };
-        let copied = self.count - 1;
-        self.out.push(LzToken::pixel(token.context, token.value));
-        if copied >= LZ77_MIN_LENGTH as usize {
-            self.out.push(LzToken::lz77(
-                self.next_contexts[0],
-                copied as u32 - LZ77_MIN_LENGTH,
-                LZ77_DIST_VALUE,
-            ));
-        } else {
-            self.out.extend(
-                self.next_contexts[..copied]
-                    .iter()
-                    .map(|&context| LzToken::pixel(context, token.value)),
-            );
-        }
-        self.count = 0;
     }
 }
 

@@ -125,6 +125,33 @@ fn dct1d_8(buf: &mut [f32]) {
     }
 }
 
+/// Hint one address per row of an upcoming 8×8 DCT on a wide plane.
+/// At the image edge, only hint rows that are still in the input slice.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn prefetch_dct8_rows(input: &[f32], stride: usize, offset: usize) {
+    let Some(ahead) = input.get(offset..) else {
+        return;
+    };
+    for row in ahead.chunks(stride).take(8) {
+        // SAFETY: each chunk is nonempty and belongs to the input plane.
+        // Both instructions are read hints and leave the pixels unchanged.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!(
+                "prfm pldl1keep, [{addr}]",
+                addr = in(reg) row.as_ptr(),
+                options(readonly, nostack, preserves_flags)
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            _mm_prefetch::<_MM_HINT_T0>(row.as_ptr().cast());
+        }
+    }
+}
+
 /// Validated zero-copy view of a rectangular transform input.
 ///
 /// Private fields guarantee that every row contains `W` readable values, so
@@ -165,7 +192,10 @@ impl<'a, const W: usize, const H: usize> DctInput<'a, W, H> {
     pub(crate) fn row(&self, y: usize) -> &'a [f32; W] {
         assert!(y < H);
         let offset = y * self.stride;
-        self.data[offset..offset + W].first_chunk::<W>().unwrap()
+        // SAFETY: new checks that (H - 1) * stride + W fits in data.
+        // With y < H, the offset cannot overflow and the entire row is
+        // initialized. Avoid repeating the slice checks for every SIMD load.
+        unsafe { &*self.data.as_ptr().add(offset).cast::<[f32; W]>() }
     }
 }
 
@@ -3042,6 +3072,27 @@ mod tests {
         dct8x8(&flat, &mut expected);
         selected_dct8x8()(DctInput::new(&strided, 13), &mut actual);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn strided_input_accepts_unpadded_last_row() {
+        let data = [1.0, 2.0, 0.0, 0.0, 3.0, 4.0];
+        let input = DctInput::<2, 2>::new(&data, 4);
+        assert_eq!(input.row(0), &[1.0, 2.0]);
+        assert_eq!(input.row(1), &[3.0, 4.0]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn strided_input_rejects_out_of_range_row() {
+        let input = DctInput::<2, 2>::new(&[0.0; 12], 4);
+        let _ = input.row(2);
+    }
+
+    #[test]
+    #[should_panic(expected = "DCT input dimensions overflow")]
+    fn strided_input_rejects_overflowing_stride() {
+        let _ = DctInput::<2, 3>::new(&[0.0; 6], usize::MAX);
     }
 
     #[test]

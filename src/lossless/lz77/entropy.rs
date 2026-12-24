@@ -374,12 +374,19 @@ fn pooled_streams<R: Send, S: Sync + ?Sized>(
     acc
 }
 
+/// A priced parse can use the same per-context counts as the literal estimate.
+pub(in crate::lossless) struct StreamEstimates {
+    pub(in crate::lossless) literal_bits: f64,
+    pub(in crate::lossless) run_bits: f64,
+    pub(in crate::lossless) literal_counts: Vec<Histogram>,
+}
+
 /// `estimate_literal_and_run_bits` for one stream on the calling thread.
 pub(in crate::lossless) fn estimate_literal_and_run_bits_single<T: LiteralToken>(
     tokens: &[T],
     num_contexts: usize,
     min_symbol: u32,
-) -> (f64, f64) {
+) -> StreamEstimates {
     let distance_context = num_contexts - 1;
     let mut literal = vec![Histogram::new(); num_contexts];
     let mut runs = vec![Histogram::new(); num_contexts];
@@ -393,12 +400,15 @@ pub(in crate::lossless) fn estimate_literal_and_run_bits_single<T: LiteralToken>
         &mut literal_bits,
         &mut run_bits,
     );
-    (
-        histogram_bits(&literal, literal_bits),
-        histogram_bits(&runs, run_bits),
-    )
+    StreamEstimates {
+        literal_bits: histogram_bits(&literal, literal_bits),
+        run_bits: histogram_bits(&runs, run_bits),
+        literal_counts: literal,
+    }
 }
 
+/// The estimate charges each length to the run's initial context. The
+/// writer uses the first copied pixel's context, which can differ.
 fn accumulate_literal_and_run_bits<T: LiteralToken>(
     tokens: &[T],
     distance_context: usize,
@@ -415,20 +425,25 @@ fn accumulate_literal_and_run_bits<T: LiteralToken>(
         start += count;
         let (symbol, nbits, _) = crate::entropy::uint_encode(token.value);
         let context = token.context as usize;
-        for member in run {
-            literal[member.as_token().context as usize].add(symbol);
-        }
         *literal_bits += nbits as u64 * count as u64;
-        if count > LZ77_MIN_LENGTH as usize {
-            runs[context].add(symbol);
+        literal[context].add(symbol);
+        runs[context].add(symbol);
+        if count == 1 {
+            *run_bits += nbits as u64;
+        } else if count > LZ77_MIN_LENGTH as usize {
+            for member in &run[1..] {
+                literal[member.as_token().context as usize].add(symbol);
+            }
             let (length, length_bits, _) = lz77_length_encode((count - 1) as u32 - LZ77_MIN_LENGTH);
             runs[context].add(min_symbol + length);
             let (distance, distance_bits, _) = crate::entropy::uint_encode(LZ77_DIST_VALUE);
             runs[distance_context].add(distance);
             *run_bits += nbits as u64 + length_bits as u64 + distance_bits as u64;
         } else {
-            for member in run {
-                runs[member.as_token().context as usize].add(symbol);
+            for member in &run[1..] {
+                let ctx = member.as_token().context as usize;
+                literal[ctx].add(symbol);
+                runs[ctx].add(symbol);
             }
             *run_bits += nbits as u64 * count as u64;
         }
@@ -444,7 +459,7 @@ pub(in crate::lossless) fn estimate_literal_and_run_bits<T: LiteralToken>(
     min_symbol: u32,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
-) -> (f64, f64) {
+) -> StreamEstimates {
     let distance_context = num_contexts - 1;
     let (literal, runs, literal_bits, run_bits) = pooled_streams(
         streams,
@@ -476,10 +491,11 @@ pub(in crate::lossless) fn estimate_literal_and_run_bits<T: LiteralToken>(
             acc.3 += part.3;
         },
     );
-    (
-        histogram_bits(&literal, literal_bits),
-        histogram_bits(&runs, run_bits),
-    )
+    StreamEstimates {
+        literal_bits: histogram_bits(&literal, literal_bits),
+        run_bits: histogram_bits(&runs, run_bits),
+        literal_counts: literal,
+    }
 }
 
 /// Order-0 estimate of `streams` under their raw contexts (no clustering):
@@ -809,6 +825,92 @@ pub(in crate::lossless) struct FastPrefix {
 }
 
 impl FastPrefix {
+    /// Count the literals shared by both parses once. Each copy contributes
+    /// extra literals to one histogram and a length and distance to the other.
+    pub(in crate::lossless) fn count_rgb(
+        channels: &[Vec<Token>],
+        distance_context: u32,
+        min_symbol: u32,
+    ) -> (Self, Self) {
+        let distance = distance_context as usize;
+        let mut shared = vec![Histogram::new(); distance + 1];
+        let mut literal = vec![Histogram::new(); distance + 1];
+        let mut runs = vec![Histogram::new(); distance + 1];
+        let (mut shared_bits, mut literal_bits, mut run_bits) = (0u64, 0u64, 0u64);
+        const MIN: usize = LZ77_MIN_LENGTH as usize;
+        let (dist, dist_bits, _) = uint_encode(LZ77_DIST_VALUE);
+        for channel in channels {
+            let mut first = 0;
+            let mut i = 0;
+            while i + MIN < channel.len() {
+                // One literal and MIN copied values must agree. A mismatch
+                // rules out every start through the earlier position.
+                let value = channel[i + MIN].value;
+                let mut start = i + MIN;
+                while start > i && channel[start - 1].value == value {
+                    start -= 1;
+                }
+                if start > i {
+                    i = start;
+                    continue;
+                }
+                let mut end = i + MIN + 1;
+                while end < channel.len() && channel[end].value == value {
+                    end += 1;
+                }
+                shared_bits += lz_add_histograms(
+                    lz_tokens(&channel[first..=i]),
+                    &mut shared,
+                    min_symbol,
+                    distance_context,
+                );
+                // Equal values can span contexts. Each copied literal uses
+                // its own context, and the first copied one owns the length.
+                let copied = &channel[i + 1..end];
+                let (symbol, nbits, _) = uint_encode(value);
+                for token in copied {
+                    literal[token.context as usize].add(symbol);
+                }
+                let (length, length_bits, _) =
+                    lz77_length_encode(copied.len() as u32 - LZ77_MIN_LENGTH);
+                runs[copied[0].context as usize].add(min_symbol + length);
+                runs[distance].add(dist);
+                literal_bits += u64::from(nbits) * copied.len() as u64;
+                run_bits += u64::from(length_bits + dist_bits);
+                first = end;
+                i = end;
+            }
+            shared_bits += lz_add_histograms(
+                lz_tokens(&channel[first..]),
+                &mut shared,
+                min_symbol,
+                distance_context,
+            );
+        }
+        merge_histograms(&mut literal, &shared);
+        merge_histograms(&mut runs, &shared);
+        // The distance symbol accompanies a copy and is not a separate token.
+        let run_count = runs[..distance]
+            .iter()
+            .map(|hist| hist.total_count as usize)
+            .sum();
+        (
+            Self {
+                histograms: runs,
+                extra_bits: (shared_bits + run_bits) as usize,
+                min_symbol,
+                token_count: run_count,
+            },
+            Self {
+                histograms: literal,
+                extra_bits: (shared_bits + literal_bits) as usize,
+                min_symbol,
+                token_count: channels.iter().map(Vec::len).sum(),
+            },
+        )
+    }
+
+    #[cfg(test)]
     pub(in crate::lossless) fn count(
         tokens: impl Iterator<Item = LzToken>,
         distance_context: u32,
@@ -840,6 +942,37 @@ impl FastPrefix {
                 .iter()
                 .map(huffman_merge_bits)
                 .sum::<usize>()
+    }
+
+    /// The Fast RGB run stream has no constant tail or config search. Its
+    /// unclustered counts are exactly the ones gathered by the prefix trial.
+    pub(in crate::lossless) fn build_ans<'scratch>(
+        mut self,
+        scratch: &'scratch mut LzEntropyScratch,
+        huffman_pool: &mut Vec<crate::entropy::HuffmanNode>,
+    ) -> EntropyCode<'scratch> {
+        let context_map = &mut scratch.context_map[..self.histograms.len()];
+        let num_clusters = crate::entropy::cluster_histograms_ans(
+            &mut self.histograms,
+            context_map,
+            None,
+            false,
+            crate::entropy::ANS_CLUSTERS_LIMIT,
+            2,
+        );
+        let configs = &mut scratch.configs[..num_clusters];
+        configs.fill(HybridUintConfig::DEFAULT);
+        finish_lz_entropy(
+            &self.histograms[..num_clusters],
+            None,
+            &mut scratch.prefix_codes,
+            context_map,
+            configs,
+            &mut scratch.ans,
+            huffman_pool,
+            true,
+            self.min_symbol,
+        )
     }
 
     pub(in crate::lossless) fn build<'scratch>(
@@ -1744,28 +1877,29 @@ fn build_lz_pixel_code_slices<'scratch, T: LzTokenSource>(
             // with that symbol raised, kept when it codes smaller.
             // Last, a wide code: 256 symbols with the first LZ77 symbol at
             // 192, for one more header bit per cluster.
-            let search = |limit: u32, wide: bool| {
-                samples.select_free(
-                    &configs[..num_clusters],
+            let incumbents = &configs[..num_clusters];
+            let [(mut best, mut best_bits), (raised, raised_bits)] = samples
+                .select_free::<ALPHABET_SIZE, 2>(
+                    incumbents,
                     &maxima,
-                    limit,
-                    wide,
+                    [min_symbol, LZ77_RAISED_MIN_SYMBOL.max(min_symbol)],
                     pool,
                     &mut CoderScratch::lossless(),
-                )
-            };
-            let (mut best, mut best_bits) = search(min_symbol, false);
-            if LZ77_RAISED_MIN_SYMBOL > min_symbol {
-                let (raised, raised_bits) = search(LZ77_RAISED_MIN_SYMBOL, false);
-                if raised_bits < best_bits {
-                    (best, best_bits) = (raised, raised_bits);
-                    lz_min_symbol = LZ77_RAISED_MIN_SYMBOL;
-                }
+                );
+            if LZ77_RAISED_MIN_SYMBOL > min_symbol && raised_bits < best_bits {
+                (best, best_bits) = (raised, raised_bits);
+                lz_min_symbol = LZ77_RAISED_MIN_SYMBOL;
             }
             // Only a code the raised symbol already helped is short of
             // literal symbols.
             if LZ77_WIDE_MIN_SYMBOL > min_symbol && lz_min_symbol != min_symbol {
-                let (wide, wide_bits) = search(LZ77_WIDE_MIN_SYMBOL, true);
+                let [(wide, wide_bits)] = samples.select_free::<WIDE_TABLE_ENTRIES, 1>(
+                    incumbents,
+                    &maxima,
+                    [LZ77_WIDE_MIN_SYMBOL],
+                    pool,
+                    &mut CoderScratch::lossless(),
+                );
                 if wide_bits < best_bits * LZ77_WIDE_MARGIN {
                     best = wide;
                     lz_min_symbol = LZ77_WIDE_MIN_SYMBOL;
@@ -1917,6 +2051,102 @@ fn finish_lz_entropy<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb_run_counts_match_the_parser_at_every_short_run_boundary() {
+        use super::super::run_tokens_in_channels;
+
+        // Include overlapping candidate runs, different contexts within a
+        // copy, empty channels and equal values across channel boundaries.
+        for pattern in 0u32..1024 {
+            let tokens: Vec<_> = (0..10)
+                .map(|i| Token::new(i % 3, if pattern & (1 << i) == 0 { 0 } else { 511 }))
+                .collect();
+            let channels = [tokens.clone(), Vec::new(), tokens];
+            let (actual, _) = FastPrefix::count_rgb(&channels, 3, 64);
+            let expected = FastPrefix::count(run_tokens_in_channels(&channels), 3, 64);
+            assert_eq!(actual.token_count, expected.token_count);
+            assert_eq!(actual.extra_bits, expected.extra_bits);
+            for (a, b) in actual.histograms.iter().zip(&expected.histograms) {
+                assert_eq!(a.counts, b.counts, "pattern {pattern:010b}");
+                assert_eq!(a.total_count, b.total_count);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_rgb_reuses_the_run_histogram_for_ans() {
+        use super::super::{
+            lz77_compress_runs_channels, run_tokens_in_channels, write_literal_ans_chunks,
+            write_lz_section,
+        };
+        use crate::bit_writer::BitWriter;
+        use crate::entropy::write_entropy_code;
+
+        for run in [0, 3, 4, 20] {
+            let channels: Vec<Vec<_>> = (0..3)
+                .map(|c| {
+                    (0..2048)
+                        .map(|i| Token::new((i + c) % 5, if i < run { 0 } else { i % 509 }))
+                        .collect()
+                })
+                .collect();
+            let tokens = lz77_compress_runs_channels(channels.clone());
+            let mut scratch = CoderScratch::lossless();
+            let reference = build_lz_pixel_code_ans(
+                false,
+                std::iter::once(tokens.as_slice()),
+                5,
+                64,
+                false,
+                true,
+                &mut scratch.lz_entropy,
+                &mut scratch.huffman_pool,
+            );
+            let mut expected = BitWriter::new();
+            write_entropy_code(&reference, &mut scratch.huffman_pool, &mut expected);
+            write_lz_section(&tokens, 5, &reference, 64, &mut expected);
+
+            let (prefix, literal) = FastPrefix::count_rgb(&channels, 5, 64);
+            let check = |a: &FastPrefix, b: FastPrefix| {
+                assert_eq!(a.token_count, b.token_count);
+                assert_eq!(a.extra_bits, b.extra_bits);
+                for (x, y) in a.histograms.iter().zip(b.histograms) {
+                    assert_eq!(x.counts, y.counts);
+                    assert_eq!(x.total_count, y.total_count);
+                }
+            };
+            check(
+                &prefix,
+                FastPrefix::count(run_tokens_in_channels(&channels), 5, 64),
+            );
+            check(
+                &literal,
+                FastPrefix::count(
+                    channels
+                        .iter()
+                        .flatten()
+                        .map(|t| LzToken::pixel(t.context, t.value)),
+                    5,
+                    64,
+                ),
+            );
+            assert_eq!(prefix.token_count, tokens.len());
+            let code = prefix.build_ans(&mut scratch.lz_entropy, &mut scratch.huffman_pool);
+            let mut actual = BitWriter::new();
+            write_entropy_code(&code, &mut scratch.huffman_pool, &mut actual);
+            if tokens.len() == 3 * 2048 {
+                let chunks: Vec<_> = channels.iter().map(Vec::as_slice).collect();
+                write_literal_ans_chunks(&chunks, &code, &mut actual);
+            } else {
+                write_lz_section(&tokens, 5, &code, 64, &mut actual);
+            }
+            assert_eq!(expected.bits_written(), actual.bits_written());
+            expected.zero_pad_to_byte();
+            actual.zero_pad_to_byte();
+            assert_eq!(expected.into_bytes(), actual.into_bytes());
+        }
+    }
 
     #[test]
     fn refined_histograms_keep_default_clusters_when_a_literal_is_invalid() {

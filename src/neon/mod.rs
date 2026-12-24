@@ -54,6 +54,8 @@ mod xyb;
 mod yellow_opsin;
 mod ytob;
 
+#[cfg(feature = "splines")]
+pub(crate) use ac_strategy::spline_sse_and_rate_neon;
 pub(crate) use ac_strategy::{sse_and_rate_neon, sse_and_rate_neon_impl};
 pub(crate) use adaptive_quant::{chroma_hf_stats_neon, fill_quant_field};
 pub(crate) use afv::{afv0_neon, afv1_neon, afv2_neon, afv3_neon};
@@ -102,8 +104,8 @@ pub(crate) use modular::{
 };
 pub(crate) use noise::{noise_laplacian_stats_neon, noise_shrink_neon, noise_texture_score_neon};
 pub(crate) use quant::{
-    quantize_block_ac_neon, quantize_dc_cfl_i32_neon, quantize_dc_cfl_neon, quantize_dc_i32_neon,
-    quantize_dc_neon,
+    dequantize_y_neon, quantize_block_ac_neon, quantize_dc_cfl_i32_neon, quantize_dc_cfl_neon,
+    quantize_dc_i32_neon, quantize_dc_neon,
 };
 pub(crate) use quantize_xyb::{
     quantize_xyb_channels_neon, quantize_xyb_tile_colors_neon, round_lattice_pow2_neon,

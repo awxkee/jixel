@@ -188,6 +188,8 @@ pub(crate) const MA_LITE_CANDIDATES: usize = 16;
 /// layout; only the winning layout is deepened.
 pub(crate) struct CoarseLearn {
     pub(crate) samples: MaSamples,
+    /// Count before coarse selection, also used to price the second WP trial.
+    pub(crate) total_samples: usize,
     pub(crate) stride: usize,
     pub(crate) max_candidates: usize,
     /// Leaf predictor offsets apply (RCT sources; palette indices lose).

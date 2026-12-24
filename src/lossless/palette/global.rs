@@ -31,7 +31,7 @@
 
 use super::super::GroupLayout;
 use super::super::entropy::EntropyOfHistFn;
-use super::super::ma_learning::{rank_bits, rank_coarse};
+use super::super::ma_learning::{LearnMode, learn_ma_candidate, rank_bits};
 use super::super::ma_source::MA_LITE_SAMPLING;
 use super::super::ma_source::{MaChannel, MaPixels, MaSource, MaTransform};
 use super::super::rct::selected_rct_row_fn;
@@ -1414,6 +1414,11 @@ pub(in crate::lossless) struct OrderRace {
     pub(in crate::lossless) small: bool,
 }
 
+impl OrderRace {
+    /// Above this size, concurrent learns would hold too many sample rows.
+    pub(in crate::lossless) const PARALLEL_MAX_PIXELS: usize = 1 << 15;
+}
+
 /// The global palette under the order the cheap estimate ranks first and,
 /// with `race`, under the best other order by the coarse tree learn when
 /// that learn puts it ahead. The estimate picks an order coding 5-16 %
@@ -1643,17 +1648,21 @@ pub(in crate::lossless) fn build_global_palettes(
                 .collect(),
         )
     };
-    let mut coarse = |palette: &GlobalPalette, gain_order: bool| {
+    let coarse = |palette: &GlobalPalette,
+                  gain_order: bool,
+                  pool: &ThreadPool,
+                  scratch: &mut CoderScratch| {
         let mut source = palette.source(xsize, ysize);
         source.gain_order = gain_order;
-        rank_coarse(
+        learn_ma_candidate(
             &source,
             xsize,
             ysize,
+            GroupLayout::LARGE,
             race.min_symbol,
             WpParams::DEFAULT,
             race.use_wp,
-            GroupLayout::LARGE,
+            LearnMode::RankOnly,
             MA_LITE_SAMPLING,
             pool,
             scratch,
@@ -1673,7 +1682,7 @@ pub(in crate::lossless) fn build_global_palettes(
             } else {
                 1.0
             };
-            let bits = coarse(&palette, false) * handicap;
+            let bits = coarse(&palette, false, pool, scratch) * handicap;
             if best.as_ref().is_none_or(|(least, _)| bits < *least) {
                 best = Some((bits, palette));
             }
@@ -1684,15 +1693,37 @@ pub(in crate::lossless) fn build_global_palettes(
     // order of the gains: index first, a fractal's two orders came within
     // the lead of each other, both were learned and written (1.6 times the
     // encode) and the second lost.
-    let first = under(&orders[best_order]);
-    let first_bits = coarse(&first, true);
-    let mut second: Option<(f64, GlobalPalette)> = None;
-    for (k, order) in orders.iter().enumerate() {
-        if k == best_order || orders[..k].contains(order) {
-            continue;
+    let score = |k: usize, workers: &ThreadPool, scratch: &mut CoderScratch| {
+        let order = &orders[k];
+        if k != best_order && orders[..k].contains(order) {
+            return None;
         }
         let palette = under(order);
-        let bits = coarse(&palette, true);
+        Some((coarse(&palette, true, workers, scratch), palette))
+    };
+    // On a small index image (e.g. a dot atlas), race independent orders
+    // instead of parallelizing individual tree nodes. Larger images keep
+    // one learn in flight to bound the live sample and index storage.
+    let mut scores = (npx <= OrderRace::PARALLEL_MAX_PIXELS && pool.num_threads() > 1).then(|| {
+        let serial = ThreadPool::new_lossless(1);
+        pool.steal_map(scratch, orders.len(), |k, scratch| {
+            score(k, &serial, scratch)
+        })
+    });
+    // Consume in the original order to preserve the strict tie-break.
+    let mut take = |k: usize| match &mut scores {
+        Some(scores) => scores[k].take(),
+        None => score(k, pool, scratch),
+    };
+    let (first_bits, first) = take(best_order).expect("the estimated order is always scored");
+    let mut second: Option<(f64, GlobalPalette)> = None;
+    for k in 0..orders.len() {
+        if k == best_order {
+            continue;
+        }
+        let Some((bits, palette)) = take(k) else {
+            continue;
+        };
         let to_beat = second
             .as_ref()
             .map_or(first_bits * ORDER_RACE_COARSE_LEAD, |(best, _)| *best);

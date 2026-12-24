@@ -129,8 +129,10 @@ fn plan_super_block(
     scratch: &mut CoderScratch,
     ac_strategy: &AcStrategyImage,
     leaves: &LeafBand<'_>,
+    squares: &mut SquareCosts,
     bx0: usize,
     by0: usize,
+    site_bias: Option<f32>,
     upgrades: &mut Vec<MergeUpgradeCandidate>,
 ) -> SuperPlan {
     let params = selection.params;
@@ -182,6 +184,7 @@ fn plan_super_block(
     let (h_top, h_top_raw) = rect_cost(px0, py0, STRATEGY_DCT8X16, qac[0][0].max(qac[0][1]));
     let (h_bot, h_bot_raw) = rect_cost(px0, py0 + 8, STRATEGY_DCT8X16, qac[1][0].max(qac[1][1]));
 
+    let qac16 = aggregate_qac_2x2(qac, params.scale, params.distance);
     let c16_raw = strategy_cost(
         ctx,
         scratch,
@@ -189,13 +192,16 @@ fn plan_super_block(
         params.opsin,
         px0,
         py0,
-        aggregate_qac_2x2(qac, params.scale, params.distance),
+        qac16,
         params.qm_mult_x,
         selection.meta_r,
         params.distance,
         cmap_factor,
     );
-    let c16 = merge.bias_16x16 * merge.site_bias(params.opsin, px0, py0, 16) * c16_raw;
+    squares.save16(selection, bx0, by0, qac16, c16_raw);
+    let c16 = merge.bias_16x16
+        * site_bias.unwrap_or_else(|| merge.site_bias(params.opsin, px0, py0, 16))
+        * c16_raw;
 
     // Pairs must beat the two leaves they replace by the pair margin.
     let use_v_left = ac_strategy.can_place_strategy(bx0, by0, STRATEGY_DCT16X8)
@@ -435,6 +441,11 @@ pub(super) fn select_band_leaf_first(
             );
         }
     }
+    // Sub-8 choices below can overwrite the original DCT8 score.
+    let squares = &mut output.square_costs;
+    for (cost, leaf) in squares.dct8.iter_mut().zip(&output.leaves) {
+        *cost = leaf.j;
+    }
     for by in y_begin..y_end {
         for bx in 0..xsize {
             let qac = region_qac(quant_field, bx, by, 1, 1, scale, distance);
@@ -533,6 +544,11 @@ pub(super) fn select_band_leaf_first(
                     child: None,
                     leaves: [STRATEGY_DCT; 4],
                 }; 2]; 2];
+                let (bias16, m32) = merge.site_biases(
+                    params.opsin,
+                    params.dc_group_px + bx * 8,
+                    params.dc_group_py + by * 8,
+                );
                 let mut children = [[0.0f32; 2]; 2];
                 let mut baseline = [[0.0f32; 2]; 2];
                 for sy in 0..2 {
@@ -542,8 +558,10 @@ pub(super) fn select_band_leaf_first(
                             scratch,
                             ac_strategy,
                             &leaves,
+                            squares,
                             bx + sx * 2,
                             by + sy * 2,
+                            Some(bias16[sy][sx]),
                             upgrades,
                         );
                         children[sy][sx] = plan.j;
@@ -596,6 +614,7 @@ pub(super) fn select_band_leaf_first(
                 let ct = rect32(bx, by, STRATEGY_DCT16X32, 4, 2);
                 let cb = rect32(bx, by + 2, STRATEGY_DCT16X32, 4, 2);
 
+                squares.save32(bx, by, cost32);
                 let raw = [cost32, cl, cr, ct, cb];
                 if CandidateSearch::for_speed(ctx.speed, ctx.arbiter).merge32_upgrades
                     && distance >= MERGE_UPGRADE_MIN_DISTANCE
@@ -603,12 +622,6 @@ pub(super) fn select_band_leaf_first(
                     record_upgrade32_candidates(upgrades, ac_strategy, bx, by, raw, children);
                 }
                 let sites = merge32_sites(bx, by);
-                let m32 = merge.site_bias(
-                    params.opsin,
-                    params.dc_group_px + bx * 8,
-                    params.dc_group_py + by * 8,
-                    32,
-                );
                 let mut costs = raw.map(|c| merge.bias_rect32 * m32 * c);
                 costs[0] = merge.bias_32x32 * m32 * cost32;
                 for (k, &(x, y, strategy)) in sites.iter().enumerate() {
@@ -685,16 +698,27 @@ pub(super) fn select_band_leaf_first(
                         scratch,
                         ac_strategy,
                         &leaves,
+                        squares,
                         bx,
                         sby,
+                        None,
                         upgrades,
                     );
                     commit_super_block(ac_strategy, saved, bx, sby, &plan);
                 }
                 bx += 2;
             } else {
-                let plan =
-                    plan_super_block(selection, scratch, ac_strategy, &leaves, bx, by, upgrades);
+                let plan = plan_super_block(
+                    selection,
+                    scratch,
+                    ac_strategy,
+                    &leaves,
+                    squares,
+                    bx,
+                    by,
+                    None,
+                    upgrades,
+                );
                 commit_super_block(ac_strategy, saved, bx, by, &plan);
                 bx += 2;
             }

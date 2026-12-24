@@ -29,7 +29,7 @@
 
 use crate::ac_strategy::{
     Chosen32Cost, FineMosaicScratch, LayoutDpScratch, LeafChoice, Recon64Scratch, SavedChild,
-    ScoreStrips,
+    ScoreStrips, SquareCosts,
 };
 use crate::adaptive_quant::AqMapScratch;
 use crate::dc_group_data::AcStrategyImage;
@@ -255,9 +255,7 @@ pub(crate) struct AcStrategyBandScratch {
     pub(crate) leaves: Vec<LeafChoice>,
     pub(crate) upgrade_candidates: Vec<MergeUpgradeCandidate>,
     pub(crate) merge_upgrades: Vec<MergeUpgrade>,
-    /// The merge search's DCT8 costs of this band's rows (`(by - y0) *
-    /// xsize + bx`, NaN where it scored none), for the coefficient DP.
-    pub(crate) dct8_costs: Vec<f32>,
+    pub(crate) square_costs: SquareCosts,
 }
 
 impl Default for AcStrategyBandScratch {
@@ -279,7 +277,7 @@ impl Default for AcStrategyBandScratch {
             leaves: Vec::new(),
             upgrade_candidates: Vec::new(),
             merge_upgrades: Vec::new(),
-            dct8_costs: Vec::new(),
+            square_costs: SquareCosts::default(),
         }
     }
 }
@@ -399,7 +397,6 @@ pub(crate) struct CoderScratch {
     pub(crate) order0_entropy: Vec<u64>,
     pub(crate) threshold: PickThresholdScratch,
     pub(crate) ma_property: MaPropertyScratch,
-    pub(crate) dct8_costs: Vec<f32>,
     pub(crate) ac_strategy: AcStrategyPipelineScratch,
     pub(crate) dc_cfl_cur: Vec<i32>,
     pub(crate) dc_cfl_prev: Vec<i32>,
@@ -420,7 +417,6 @@ impl CoderScratch {
     /// Repeated AC groups keep reusing their own scratch as usual.
     pub(crate) fn finish_strategy_search(&mut self) {
         self.ac_strategy = AcStrategyPipelineScratch::default();
-        self.dct8_costs = Vec::new();
         self.aq_map = AqMapScratch::default();
         self.recon.value = None;
         self.transform_gather.value = None;
@@ -474,7 +470,6 @@ impl CoderScratch {
             order0_entropy,
             threshold,
             ma_property: MaPropertyScratch::default(),
-            dct8_costs: Vec::new(),
             ac_strategy: AcStrategyPipelineScratch::default(),
             dc_cfl_cur: Vec::new(),
             dc_cfl_prev: Vec::new(),

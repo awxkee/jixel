@@ -29,17 +29,12 @@
 
 //! Bright and dark isolated dots as signed Gaussians from a small template atlas.
 //!
-//! Candidates ride through the spline RD selection as one-point
-//! `QuantizedSpline`s (a one-point spline renders nothing in the format, so
-//! the shape is free as a marker): points[0] = center pixel, dct[1][0] = Y
-//! level on a geometric lattice, dct[0][0] = X/Y ratio steps,
-//! dct[2][0] = (B-Y)/Y ratio steps, dct[3][0] = signed sigma lattice index
-//! (negative for dark dots). Selected
-//! dots become lattice templates in a modular reference frame, placed with
-//! kAdd patch entries.
+//! Each dot stores a center and a template key per alternative. The key
+//! holds a signed sigma index (negative for dark dots), a geometric Y level,
+//! and steps for the X/Y and (B-Y)/Y ratios. Selected dots become lattice
+//! templates in a modular reference frame, placed with kAdd patch entries.
 
 use super::dot_morphology::{ColumnExtremaFn, R as OPEN_RADIUS};
-use super::fit::Candidate;
 use super::{
     BlobWeightRow, CHANNEL_WEIGHT, LN_RENDER_CUTOFF, Point, QUANT_ADJUST, QuantizedSpline,
     SplinesContext, adjusted_quant, round_i32,
@@ -70,6 +65,19 @@ const MAX_RATIO_STEPS: f32 = 4.0;
 
 pub(crate) type TemplateKey = (i32, i32, i32, i32);
 
+/// All fitted alternatives share one center and use only the four DC values.
+/// A dense field can have millions of alternatives, so keep the keys directly.
+pub(super) struct DotCandidate {
+    pub(super) center: Point<i32>,
+    pub(super) alts: Vec<TemplateKey>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Dot {
+    pub(super) center: Point<i32>,
+    pub(super) key: TemplateKey,
+}
+
 const BAND: usize = 64;
 
 /// Elementwise min or max of the clipped `2 * OPEN_RADIUS + 1` rows around
@@ -97,9 +105,8 @@ fn column_extrema(
 
 /// Local maxima of the white and black Y top-hats, `Y - opening(Y)` and
 /// `closing(Y) - Y`, at or above each polarity's threshold. Raster order,
-/// bright before dark at a pixel; dark peaks are negated. Each band computes
-/// its own top-hat rows, and closing(Y) = -opening(-Y) lets both polarities
-/// share the opening, so no image-sized buffer is formed.
+/// bright before dark at a pixel. Closing swaps the two extrema in the
+/// opening, so both passes can read Y directly and reuse the same buffers.
 fn top_hat_peaks(
     kernels: &SplinesContext,
     pool: &ThreadPool,
@@ -116,86 +123,82 @@ fn top_hat_peaks(
         let (t0, t1) = (ya - 1, yb + 1);
         let (e0, e1) = (t0.saturating_sub(r), (t1 + r).min(h));
         let (i0, i1) = (t0.saturating_sub(2 * r), (t1 + 2 * r).min(h));
-        let mut line = vec![0f32; w];
-        let mut eroded_rows = Vec::with_capacity((i1 - i0) * w);
-        let mut eroded = Vec::with_capacity((e1 - e0) * w);
-        let mut dilated_rows = Vec::with_capacity((e1 - e0) * w);
+        let mut horizontal = vec![0f32; (i1 - i0) * w];
+        let mut vertical = Vec::with_capacity((e1 - e0) * w);
         let mut th: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
         for (polarity, th) in th.iter_mut().enumerate() {
-            let sign = if polarity == 0 { 1.0 } else { -1.0 };
-            eroded_rows.clear();
-            for y in i0..i1 {
-                for (l, &v) in line.iter_mut().zip(xyb.plane_row(1, y)) {
-                    *l = sign * v;
-                }
-                let start = eroded_rows.len();
-                eroded_rows.resize(start + w, 0.0);
-                (kernels.dot_row_extrema)(&line, &mut eroded_rows[start..], false);
+            let dark = polarity != 0;
+            for (y, dst) in (i0..i1).zip(horizontal.chunks_exact_mut(w)) {
+                (kernels.dot_row_extrema)(xyb.plane_row(1, y), dst, dark);
             }
             column_extrema(
                 kernels.dot_column_extrema,
-                &eroded_rows,
+                &horizontal,
                 i0,
                 h,
                 w,
                 e0..e1,
-                &mut eroded,
-                false,
+                &mut vertical,
+                dark,
             );
-            dilated_rows.clear();
-            dilated_rows.resize((e1 - e0) * w, 0.0);
-            for (src, dst) in eroded.chunks_exact(w).zip(dilated_rows.chunks_exact_mut(w)) {
-                (kernels.dot_row_extrema)(src, dst, true);
+            let rows = &mut horizontal[..vertical.len()];
+            for (src, dst) in vertical.chunks_exact(w).zip(rows.chunks_exact_mut(w)) {
+                (kernels.dot_row_extrema)(src, dst, !dark);
             }
             column_extrema(
                 kernels.dot_column_extrema,
-                &dilated_rows,
+                rows,
                 e0,
                 h,
                 w,
                 t0..t1,
                 th,
-                true,
+                !dark,
             );
             for (y, row) in (t0..t1).zip(th.chunks_exact_mut(w)) {
                 for (o, &v) in row.iter_mut().zip(xyb.plane_row(1, y)) {
-                    *o = (sign * v - *o).max(0.0);
+                    let contrast = if dark { *o - v } else { v - *o };
+                    *o = contrast.max(0.0);
                 }
             }
         }
         let mut peaks = Vec::new();
+        // Separate the fixed comparisons from the variable-length output so
+        // the compiler can vectorize neighboring pixels. Each bit is one
+        // polarity. The first pixel wins ties in a flat maximum.
+        let mut mask = vec![0u8; w - 2 * BORDER];
         for y in ya..yb {
-            for x in BORDER..w - BORDER {
-                for (polarity, th) in th.iter().enumerate() {
-                    let at = |dx: isize, dy: isize| {
-                        th[((y as isize + dy) as usize - t0) * w + (x as isize + dx) as usize]
-                    };
-                    let v = at(0, 0);
-                    let threshold = if polarity == 0 {
-                        MIN_TOP_HAT
-                    } else {
-                        MIN_DARK_TOP_HAT
-                    };
-                    if v < threshold {
-                        continue;
-                    }
-                    let mut is_max = true;
-                    'n: for dy in -1isize..=1 {
-                        for dx in -1isize..=1 {
-                            if dx == 0 && dy == 0 {
-                                continue;
-                            }
-                            let o = at(dx, dy);
-                            let earlier = dy < 0 || (dy == 0 && dx < 0);
-                            if o > v || (earlier && o == v) {
-                                is_max = false;
-                                break 'n;
-                            }
-                        }
-                    }
-                    if is_max {
-                        peaks.push((if polarity == 0 { v } else { -v }, x, y));
-                    }
+            let at = (y - t0) * w;
+            mask.fill(0);
+            for (polarity, t) in th.iter().enumerate() {
+                let threshold = if polarity == 0 {
+                    MIN_TOP_HAT
+                } else {
+                    MIN_DARK_TOP_HAT
+                };
+                let above = &t[at - w..at];
+                let row = &t[at..at + w];
+                let below = &t[at + w..at + 2 * w];
+                for (x, bits) in (BORDER..w - BORDER).zip(&mut mask) {
+                    let v = row[x];
+                    let peak = (v >= threshold)
+                        & (v > above[x - 1])
+                        & (v > above[x])
+                        & (v > above[x + 1])
+                        & (v > row[x - 1])
+                        & (v >= row[x + 1])
+                        & (v >= below[x - 1])
+                        & (v >= below[x])
+                        & (v >= below[x + 1]);
+                    *bits |= u8::from(peak) << polarity;
+                }
+            }
+            for (x, &bits) in (BORDER..).zip(&mask) {
+                if bits & 1 != 0 {
+                    peaks.push((th[0][at + x], x, y));
+                }
+                if bits & 2 != 0 {
+                    peaks.push((-th[1][at + x], x, y));
                 }
             }
         }
@@ -204,9 +207,61 @@ fn top_hat_peaks(
     .concat()
 }
 
-fn median(v: &mut [f32]) -> f32 {
-    let k = v.len() / 2;
-    *v.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1
+// The signed integer ordering used by f32::total_cmp. Flipping the low
+// bits of negative values is its own inverse, including for -0 and NaNs.
+fn flip_negative(bits: i32) -> i32 {
+    bits ^ ((bits >> 31) & i32::MAX)
+}
+
+fn gradient_median(values: [f32; 9]) -> f32 {
+    fn middle(a: i32, b: i32, c: i32) -> i32 {
+        a.max(b).min(c.max(a.min(b)))
+    }
+    let k = values.map(|v| flip_negative(v.to_bits() as i32));
+    // After sorting each column, the middle value is the median of the
+    // largest minimum, the middle of the middles and the smallest maximum.
+    let [a, b, c] = std::array::from_fn(|i| {
+        let (x, y, z) = (k[i], k[i + 3], k[i + 6]);
+        [x.min(y).min(z), middle(x, y, z), x.max(y).max(z)]
+    });
+    let m = middle(
+        a[0].max(b[0]).max(c[0]),
+        middle(a[1], b[1], c[1]),
+        a[2].min(b[2]).min(c[2]),
+    );
+    f32::from_bits(flip_negative(m) as u32)
+}
+
+/// Upper median of the 32 samples on the perimeter. Fixed compare-exchange
+/// stages avoid data-dependent partitioning for every peak and channel.
+fn ring_median(values: &[f32; 32]) -> f32 {
+    #[inline(always)]
+    fn stage<const HALF: usize>(keys: &mut [i32; 32], reverse: bool) {
+        for group in keys.chunks_exact_mut(2 * HALF) {
+            let (lo, hi) = group.split_at_mut(HALF);
+            for i in 0..HALF {
+                let j = if reverse { HALF - 1 - i } else { i };
+                let (a, b) = (lo[i], hi[j]);
+                lo[i] = a.min(b);
+                hi[j] = a.max(b);
+            }
+        }
+    }
+    let mut keys = values.map(|v| flip_negative(v.to_bits() as i32));
+    // Bitonic merges of pairs of ascending runs, up to two sorted halves.
+    stage::<1>(&mut keys, false);
+    stage::<2>(&mut keys, true);
+    stage::<1>(&mut keys, false);
+    stage::<4>(&mut keys, true);
+    stage::<2>(&mut keys, false);
+    stage::<1>(&mut keys, false);
+    stage::<8>(&mut keys, true);
+    stage::<4>(&mut keys, false);
+    stage::<2>(&mut keys, false);
+    stage::<1>(&mut keys, false);
+    // The final merge needs only the smallest element of the upper half.
+    let m = (0..16).map(|i| keys[i].max(keys[31 - i])).min().unwrap();
+    f32::from_bits(flip_negative(m) as u32)
 }
 
 fn sigma_step() -> f32 {
@@ -235,28 +290,11 @@ pub(crate) fn is_dot(sp: &QuantizedSpline) -> bool {
     sp.points.len() == 1
 }
 
-/// center, [X, Y, B] color and sigma of a dot.
-pub(crate) fn dot_params(sp: &QuantizedSpline) -> (Point<f32>, [f32; 3], f32) {
-    let c = Point {
-        x: sp.points[0].x as f32,
-        y: sp.points[0].y as f32,
-    };
-    let (color, sigma) = template_params(template_key(sp));
-    (c, color, sigma)
-}
-
 /// Render reach, the spline renderer's rule.
 pub(crate) fn dot_reach(color: [f32; 3], sigma: f32) -> f32 {
     let max_color = color.iter().fold(0.01f32, |m, c| m.max(c.abs()));
     (-2.0 * sigma * sigma * (LN_RENDER_CUTOFF - dirty_log2f(max_color) * std::f32::consts::LN_2))
         .sqrt()
-}
-
-/// Template box: top-left pixel and side.
-fn dot_box(sp: &QuantizedSpline) -> (i32, i32, usize) {
-    let (_, color, sigma) = dot_params(sp);
-    let r = dot_reach(color, sigma).ceil() as i32;
-    (sp.points[0].x - r, sp.points[0].y - r, (2 * r + 1) as usize)
 }
 
 pub(crate) fn template_key(sp: &QuantizedSpline) -> TemplateKey {
@@ -273,9 +311,28 @@ struct FitKernel {
 type FitKernelKey = (i32, isize, i32, i32, Option<(i32, i32)>);
 type FitKernels = HashMap<FitKernelKey, FitKernel>;
 
-/// Gray and colored dots at the sigma lattice widths around `n0` whose Y
-/// projection explains at least `min_explained` of the target's Y energy,
-/// with that share.
+// A peak has at most three fitted widths. Keep only the template keys
+// and compactness decisions until the density and shared colors are known.
+// Each full spline would otherwise allocate a point and 128 coefficients.
+#[derive(Default)]
+struct DotFit {
+    center: Point<i32>,
+    widths: [(TemplateKey, bool); 3],
+    len: usize,
+}
+
+impl DotFit {
+    fn widths(&self) -> &[(TemplateKey, bool)] {
+        &self.widths[..self.len]
+    }
+
+    fn bright(&self) -> bool {
+        let ((n, ..), _) = self.widths[0];
+        n > 0
+    }
+}
+
+/// Fit the sigma lattice widths around `n0` by projecting the Y contrast.
 #[allow(clippy::too_many_arguments)]
 fn dot_alts(
     kernels: &SplinesContext,
@@ -291,10 +348,13 @@ fn dot_alts(
     polarity: f32,
     min_explained: f32,
     cache: &mut FitKernels,
-) -> Vec<(QuantizedSpline, f32)> {
+) -> DotFit {
     let side = (2 * r + 1) as usize;
     let (px, py) = (cx.round() as i32, cy.round() as i32);
-    let mut alts = Vec::new();
+    let mut fit = DotFit {
+        center: Point::new(px, py),
+        ..DotFit::default()
+    };
     let energy: f32 = luma.iter().map(|v| v * v).sum();
     let mut init_chroma = Some(init_chroma);
     for n in [n0 - 1, n0, n0 + 1] {
@@ -357,20 +417,11 @@ fn dot_alts(
         let bc = ((cbv / yq - 1.0) / B_RATIO_STEP)
             .round()
             .clamp(-MAX_RATIO_STEPS, MAX_RATIO_STEPS) as i32;
-        let mut dct = [[0i32; 32]; 4];
-        dct[0][0] = xc;
-        dct[1][0] = level;
-        dct[2][0] = bc;
-        dct[3][0] = n * polarity as i32;
-        alts.push((
-            QuantizedSpline {
-                points: vec![Point { x: px, y: py }],
-                dct,
-            },
-            explained / energy,
-        ));
+        let key = (n * polarity as i32, level, xc, bc);
+        fit.widths[fit.len] = (key, explained / energy >= MIN_EXPLAINED);
+        fit.len += 1;
     }
-    alts
+    fit
 }
 
 /// Isolated extrema of the signed Y top-hat, strongest contrast first.
@@ -379,7 +430,7 @@ pub(super) fn dot_candidates(
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
     xyb: &Image3F,
-) -> Vec<Candidate> {
+) -> Vec<DotCandidate> {
     let (w, h) = (xyb.xsize(), xyb.ysize());
     if w <= 2 * BORDER || h <= 2 * BORDER {
         return Vec::new();
@@ -387,7 +438,7 @@ pub(super) fn dot_candidates(
     let peaks = top_hat_peaks(kernels, pool, scratch, xyb);
     // Fit in raster order, which keeps each chunk's ring reads local, then
     // put candidates strongest contrast first, ties in raster order.
-    let mut fitted: Vec<(usize, Candidate, Vec<f32>)> = pool
+    let mut fitted: Vec<(usize, DotFit)> = pool
         .steal_map(scratch, peaks.len().div_ceil(PEAK_CHUNK), |chunk, _| {
             let start = chunk * PEAK_CHUNK;
             let mut fitted = fit_peaks(
@@ -395,7 +446,7 @@ pub(super) fn dot_candidates(
                 xyb,
                 &peaks[start..(start + PEAK_CHUNK).min(peaks.len())],
             );
-            for (index, _, _) in &mut fitted {
+            for (index, _) in &mut fitted {
                 *index += start;
             }
             fitted
@@ -403,31 +454,40 @@ pub(super) fn dot_candidates(
         .into_iter()
         .flatten()
         .collect();
-    fitted.shared_sort_unstable_by_key(|&(index, _, _)| (!peaks[index].0.abs().to_bits(), index));
     // Star fields keep loosely fitted bright dots: neighbors and nebulae
     // share a star's fit window. Elsewhere, such dots are non-Gaussian blobs
     // the block model over-prices, and only compact fits compete.
-    let compact = |explained: &f32| *explained >= MIN_EXPLAINED;
-    let bright = |candidate: &Candidate| candidate.alts[0].dct[3][0] > 0;
     let compact_bright = fitted
         .iter()
-        .filter(|(_, candidate, explained)| bright(candidate) && explained.iter().any(compact))
+        .filter(|(_, fit)| fit.bright() && fit.widths().iter().any(|&(_, compact)| compact))
         .count();
     let star_field = compact_bright as f32 * 1e6 >= STAR_FIELD_DENSITY * (w * h) as f32;
-    let mut out: Vec<Candidate> = fitted
-        .into_iter()
-        .filter_map(|(_, mut candidate, explained)| {
-            if !star_field && bright(&candidate) {
-                let mut explained = explained.iter();
-                candidate
-                    .alts
-                    .retain(|_| compact(explained.next().unwrap()));
+    if !star_field {
+        fitted.retain_mut(|(_, fit)| {
+            if fit.bright() {
+                let mut kept = 0;
+                for i in 0..fit.len {
+                    if fit.widths[i].1 {
+                        fit.widths[kept] = fit.widths[i];
+                        kept += 1;
+                    }
+                }
+                fit.len = kept;
             }
-            (!candidate.alts.is_empty()).then_some(candidate)
-        })
+            fit.len > 0
+        });
+    }
+    // Retained fits are still in peak order. A fit index therefore breaks
+    // ties exactly like a peak index. Sort only keys and indices, leaving
+    // the three-width fits in place and reading each peak strength once.
+    let mut order: Vec<_> = fitted
+        .iter()
+        .enumerate()
+        .map(|(i, &(peak, _))| (!peaks[peak].0.abs().to_bits(), i))
         .collect();
-    finish_alts(pool, scratch, &mut out, w, h);
-    out
+    drop(peaks);
+    order.sort_unstable();
+    finish_alts(pool, scratch, &fitted, &order, w, h)
 }
 
 const PEAK_CHUNK: usize = 1024;
@@ -469,15 +529,14 @@ pub(super) fn dot_contrast_scalar(
 }
 
 /// Fits dot alternatives to `peaks`, skipping peaks in busy surroundings.
-/// Returns each candidate's peak index and its alternatives' explained Y
-/// energy shares.
+/// Returns each candidate's peak index and fitted widths.
 fn fit_peaks(
     kernels: &SplinesContext,
     xyb: &Image3F,
     peaks: &[(f32, usize, usize)],
-) -> Vec<(usize, Candidate, Vec<f32>)> {
+) -> Vec<(usize, DotFit)> {
     let mut out = Vec::new();
-    let mut ring = Vec::with_capacity(32);
+    let mut ring = [0.0; 8 * RING as usize];
     let mut cache = FitKernels::new();
     let mut luma = [0.0; FIT_AREA];
     let mut chroma = [[0.0; FIT_AREA]; 2];
@@ -489,7 +548,7 @@ fn fit_peaks(
         let px = |c: usize, dx: isize, dy: isize| {
             xyb.plane_row(c, (yi + dy) as usize)[(xi + dx) as usize]
         };
-        let background = |c: usize, ring: &mut Vec<f32>| {
+        let background = |c: usize, ring: &mut [f32; 32]| {
             let mut slope = [0f32; 2];
             if polarity < 0.0 {
                 // Opposite ring differences estimate the illumination slope
@@ -498,24 +557,23 @@ fn fit_peaks(
                 for (i, k) in (-RING..=RING).enumerate() {
                     gradients[i] = (px(c, RING, k) - px(c, -RING, k)) / (2 * RING) as f32;
                 }
-                slope[0] = median(&mut gradients);
+                slope[0] = gradient_median(gradients);
                 for (i, k) in (-RING..=RING).enumerate() {
                     gradients[i] = (px(c, k, RING) - px(c, k, -RING)) / (2 * RING) as f32;
                 }
-                slope[1] = median(&mut gradients);
+                slope[1] = gradient_median(gradients);
             }
             let detrended =
                 |dx: isize, dy: isize| px(c, dx, dy) - slope[0] * dx as f32 - slope[1] * dy as f32;
-            ring.clear();
-            for k in -RING..=RING {
-                ring.push(detrended(k, -RING));
-                ring.push(detrended(k, RING));
-                if k != -RING && k != RING {
-                    ring.push(detrended(-RING, k));
-                    ring.push(detrended(RING, k));
-                }
+            for (i, k) in (-RING..=RING).enumerate() {
+                ring[i] = detrended(k, -RING);
+                ring[9 + i] = detrended(k, RING);
             }
-            (median(ring), slope)
+            for (i, k) in (1 - RING..RING).enumerate() {
+                ring[18 + i] = detrended(-RING, k);
+                ring[25 + i] = detrended(RING, k);
+            }
+            (ring_median(ring), slope)
         };
         let luma_bg = background(1, &mut ring);
         // The scaled median absolute deviation passes exactly when more than
@@ -562,7 +620,7 @@ fn fit_peaks(
             fill_contrast(&xyb.plane_data(c)[start..], stride, values, side, bg, slope);
         };
         target(1, luma_bg, &mut luma);
-        let alts = dot_alts(
+        let fit = dot_alts(
             kernels,
             cx,
             cy,
@@ -585,17 +643,8 @@ fn fit_peaks(
             },
             &mut cache,
         );
-        if !alts.is_empty() {
-            let (alts, explained) = alts.into_iter().unzip();
-            out.push((
-                index,
-                Candidate {
-                    alts,
-                    bits_factor: 1.0,
-                    dot: true,
-                },
-                explained,
-            ));
+        if fit.len > 0 {
+            out.push((index, fit));
         }
     }
     out
@@ -606,16 +655,15 @@ fn fit_peaks(
 fn finish_alts(
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
-    out: &mut Vec<Candidate>,
+    fitted: &[(usize, DotFit)],
+    order: &[(u32, usize)],
     w: usize,
     h: usize,
-) {
-    let mut counts: BTreeMap<(bool, i32, i32), usize> = BTreeMap::new();
-    for c in out.iter() {
-        let sp = &c.alts[c.alts.len() / 2];
-        *counts
-            .entry((sp.dct[3][0] < 0, sp.dct[0][0], sp.dct[2][0]))
-            .or_insert(0) += 1;
+) -> Vec<DotCandidate> {
+    let mut counts = BTreeMap::new();
+    for (_, fit) in fitted {
+        let ((n, _, x, b), _) = fit.widths[fit.len / 2];
+        *counts.entry((n < 0, x, b)).or_insert(0usize) += 1;
     }
     // Chroma ratios of dark spots can differ from highlights on the same
     // image. Share each polarity's most common fitted color separately.
@@ -626,39 +674,47 @@ fn finish_alts(
             .max_by_key(|&(&(_, x, b), &n)| (n, std::cmp::Reverse((x, b))))
             .map_or((0, 0), |(&(_, x, b), _)| (x, b))
     });
-    let inside = |sp: &QuantizedSpline| {
-        let (x0, y0, side) = dot_box(sp);
-        x0 >= 0 && y0 >= 0 && x0 as usize + side <= w && y0 as usize + side <= h
-    };
     const CHUNK: usize = 512;
-    let mut chunks: Vec<&mut [Candidate]> = out.chunks_mut(CHUNK).collect();
-    pool.steal_for_each_mut(scratch, &mut chunks, |_, chunk, _| {
-        for c in chunk.iter_mut() {
-            let common = common[usize::from(c.alts[0].dct[3][0] < 0)];
+    pool.steal_map(scratch, fitted.len().div_ceil(CHUNK), |chunk, _| {
+        let mut out = Vec::new();
+        for &(_, i) in order[chunk * CHUNK..].iter().take(CHUNK) {
+            let fit = &fitted[i].1;
+            let common = common[usize::from(!fit.bright())];
             let shared: &[(i32, i32)] = if common == (0, 0) {
                 &[(0, 0)]
             } else {
                 &[common, (0, 0)]
             };
-            let fitted = std::mem::take(&mut c.alts);
-            c.alts.reserve(fitted.len() * (shared.len() + 1));
-            for sp in fitted {
-                let color = (sp.dct[0][0], sp.dct[2][0]);
-                if !shared.contains(&color) && inside(&sp) {
-                    c.alts.push(sp.clone());
+            let mut alts = Vec::with_capacity(fit.len * (shared.len() + 1));
+            for &((n, level, xc, bc), _) in fit.widths() {
+                let mut push = |(x, b)| {
+                    let (color, sigma) = template_params((n, level, x, b));
+                    let r = dot_reach(color, sigma).ceil() as i32;
+                    let p = fit.center;
+                    if p.x < r || p.y < r || (p.x + r) as usize >= w || (p.y + r) as usize >= h {
+                        return;
+                    }
+                    alts.push((n, level, x, b));
+                };
+                if !shared.contains(&(xc, bc)) {
+                    push((xc, bc));
                 }
                 for &color in shared {
-                    let mut alt = sp.clone();
-                    (alt.dct[0][0], alt.dct[2][0]) = color;
-                    if inside(&alt) {
-                        c.alts.push(alt);
-                    }
+                    push(color);
                 }
             }
+            if !alts.is_empty() {
+                out.push(DotCandidate {
+                    center: fit.center,
+                    alts,
+                });
+            }
         }
-    });
-    drop(chunks);
-    out.retain(|c| !c.alts.is_empty());
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Dot templates on the default LF dequant lattice and their placements.
@@ -807,19 +863,31 @@ impl DotTemplate {
     }
 }
 
-/// Share each fitted shape across all placements and repricing passes.
-pub(super) fn share_templates(
-    templates: impl IntoIterator<Item = (TemplateKey, DotTemplate)>,
-) -> HashMap<TemplateKey, Arc<DotTemplate>> {
-    templates
-        .into_iter()
-        .map(|(key, template)| (key, Arc::new(template)))
-        .collect()
+/// Dense template indices follow key order so atlas packing never depends
+/// on the order of a hash table or completion of parallel fits.
+pub(super) struct DotTemplates {
+    pub(super) items: Vec<Arc<DotTemplate>>,
+    indices: HashMap<TemplateKey, usize>,
+}
+
+impl DotTemplates {
+    pub(super) fn new(templates: impl IntoIterator<Item = DotTemplate>) -> Self {
+        let items: Vec<_> = templates.into_iter().map(Arc::new).collect();
+        debug_assert!(items.windows(2).all(|p| p[0].key < p[1].key));
+        let indices = items.iter().enumerate().map(|(i, t)| (t.key, i)).collect();
+        Self { items, indices }
+    }
+
+    pub(super) fn index(&self, key: TemplateKey) -> usize {
+        self.indices[&key]
+    }
 }
 
 /// Encoded dot atlas and its matching dictionary, priced without alpha.
 #[derive(Clone)]
 pub(crate) struct DotEncoding {
+    /// Alpha frames repack the original padded layout with a zero alpha plane.
+    pub(crate) dots: Vec<Dot>,
     pub(crate) atlas: Arc<crate::bit_writer::BitWriter>,
     pub(crate) dictionary: Arc<crate::bit_writer::BitWriter>,
     pub(crate) references: Vec<PatchReference>,
@@ -835,44 +903,54 @@ impl std::fmt::Debug for DotEncoding {
 }
 
 /// Groups dots by template and shelf-packs the atlas.
-pub(crate) fn build_dot_patches(kernels: &SplinesContext, dots: &[QuantizedSpline]) -> DotPatches {
-    let keys: std::collections::BTreeSet<_> = dots.iter().map(template_key).collect();
-    let templates = share_templates(
-        keys.into_iter()
-            .map(|key| (key, DotTemplate::new(kernels, key))),
+pub(crate) fn build_dot_patches(kernels: &SplinesContext, dots: &[Dot]) -> DotPatches {
+    let keys: std::collections::BTreeSet<_> = dots.iter().map(|dot| dot.key).collect();
+    let templates = DotTemplates::new(keys.into_iter().map(|key| DotTemplate::new(kernels, key)));
+    let groups = group_positions(
+        &templates,
+        dots.iter()
+            .map(|dot| (templates.index(dot.key), dot.center)),
     );
-    build_dot_patches_with_templates(dots, &templates, false)
+    pack_dot_patches(&templates, &groups, false)
 }
 
-pub(super) fn build_dot_patches_with_templates<'a>(
-    dots: impl IntoIterator<Item = &'a QuantizedSpline>,
-    templates: &HashMap<TemplateKey, Arc<DotTemplate>>,
+/// Sort centers just once. Shifting a whole group by its atlas radius
+/// preserves raster order for both the padded and trimmed dictionaries.
+pub(super) fn group_positions(
+    templates: &DotTemplates,
+    dots: impl IntoIterator<Item = (usize, Point<i32>)>,
+) -> Vec<Vec<(usize, usize)>> {
+    let mut groups = vec![Vec::new(); templates.items.len()];
+    for (index, p) in dots {
+        groups[index].push((p.x as usize, p.y as usize));
+    }
+    for positions in &mut groups {
+        positions.shared_sort_unstable_by_key(|&(x, y)| (y, x));
+    }
+    groups
+}
+
+pub(super) fn pack_dot_patches(
+    templates: &DotTemplates,
+    groups: &[Vec<(usize, usize)>],
     trim: bool,
 ) -> DotPatches {
-    type TemplatePlacements = (Arc<DotTemplate>, Vec<(usize, usize)>);
-    let mut groups: BTreeMap<TemplateKey, TemplatePlacements> = BTreeMap::new();
-    for sp in dots {
-        let template = &templates[&template_key(sp)];
-        groups
-            .entry(template.key)
-            .or_insert_with(|| (template.clone(), Vec::new()))
-            .1
-            .push((sp.points[0].x as usize, sp.points[0].y as usize));
-    }
-    let templates: Vec<_> = groups
-        .into_values()
-        .map(|(template, mut positions)| {
+    let templates: Vec<_> = templates
+        .items
+        .iter()
+        .zip(groups)
+        .filter(|(_, positions)| !positions.is_empty())
+        .map(|(template, centers)| {
             let radius = if trim {
                 template.radius
             } else {
                 template.atlas_radius
-            };
-            let side = (2 * radius + 1) as usize;
-            for (x, y) in &mut positions {
-                *x -= radius as usize;
-                *y -= radius as usize;
-            }
-            positions.shared_sort_unstable_by_key(|&(x, y)| (y, x));
+            } as usize;
+            let side = 2 * radius + 1;
+            let positions = centers
+                .iter()
+                .map(|&(x, y)| (x - radius, y - radius))
+                .collect();
             (side, template, positions)
         })
         .collect();
@@ -970,8 +1048,9 @@ mod tests {
                     MIN_EXPLAINED,
                     cache,
                 )
+                .widths()
                 .iter()
-                .map(|(sp, _)| template_key(sp))
+                .map(|&(key, _)| key)
                 .collect::<Vec<_>>()
             };
             assert_eq!(fit(&mut cache), fit(&mut FitKernels::new()), "x={x}");
@@ -979,6 +1058,35 @@ mod tests {
     }
 
     const SIGNALING_NAN: f32 = f32::from_bits(0x7f80_0001);
+
+    #[test]
+    fn fixed_medians_match_total_order() {
+        let mut state = 12345u32;
+        for case in 0..4096 {
+            let mut ring = std::array::from_fn(|i| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                match case % 4 {
+                    0 => f32::from_bits(state),
+                    1 => extrema_sample(state as usize % 19),
+                    2 => {
+                        if state & 0x8000 != 0 {
+                            -0.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => (i.wrapping_add(case) % 32) as f32,
+                }
+            });
+            let mut gradients = *ring.first_chunk::<9>().unwrap();
+            let bg = ring_median(&ring);
+            let slope = gradient_median(gradients);
+            ring.sort_unstable_by(f32::total_cmp);
+            gradients.sort_unstable_by(f32::total_cmp);
+            assert_eq!(bg.to_bits(), ring[16].to_bits());
+            assert_eq!(slope.to_bits(), gradients[4].to_bits());
+        }
+    }
 
     fn extrema_sample(i: usize) -> f32 {
         match i % 19 {
@@ -1078,6 +1186,69 @@ mod tests {
     }
 
     #[test]
+    fn top_hat_ties_and_polarities_across_bands() {
+        let (w, h) = (47, 143);
+        let mut image = Image3F::new(w, h);
+        for y in 0..h {
+            image.plane_row_mut(1, y).fill(0.5);
+        }
+        // Two adjacent rows straddle the first band boundary. All three
+        // plateaus include a tie with an earlier neighbor.
+        let y = BORDER + BAND - 1;
+        for row in y..=y + 1 {
+            image.plane_row_mut(1, row)[5..7].fill(0.75);
+            image.plane_row_mut(1, row)[21..23].fill(0.375);
+        }
+        image.plane_row_mut(1, y)[41] = 0.25;
+        image.plane_row_mut(1, y + 1)[40] = 0.25;
+        let peaks = top_hat_peaks(
+            SplinesContext::get(),
+            &ThreadPool::new(4),
+            &mut CoderScratch::default(),
+            &image,
+        );
+        assert_eq!(peaks, [(0.25, 5, y), (-0.125, 21, y), (-0.25, 41, y)]);
+    }
+
+    #[test]
+    fn star_field_preserves_widths_and_raster_ties_across_chunks() {
+        let (cols, rows) = (41, 32);
+        let mut image = Image3F::new(16 * cols, 16 * rows);
+        let centers: Vec<_> = (0..cols * rows)
+            .map(|i| Point::new((16 * (i % cols) + 8) as i32, (16 * (i / cols) + 8) as i32))
+            .collect();
+        assert!(centers.len() > PEAK_CHUNK);
+        for center in &centers {
+            for dy in -4..=4 {
+                for dx in -4..=4 {
+                    let d2 = (dx * dx + dy * dy) as f32;
+                    let value = 0.15 * (-0.5 * d2 / 0.64).exp();
+                    for c in [1, 2] {
+                        image.plane_row_mut(c, (center.y + dy) as usize)
+                            [(center.x + dx) as usize] = value;
+                    }
+                }
+            }
+        }
+        let mut expected = None;
+        for threads in [1, 4] {
+            let candidates = dot_candidates(
+                SplinesContext::get(),
+                &ThreadPool::new(threads),
+                &mut CoderScratch::default(),
+                &image,
+            );
+            assert_eq!(candidates.len(), centers.len());
+            for (candidate, center) in candidates.iter().zip(&centers) {
+                let keys = &candidate.alts;
+                assert_eq!(keys.len(), 3);
+                assert_eq!(keys, expected.get_or_insert_with(|| keys.clone()));
+                assert_eq!(candidate.center, *center);
+            }
+        }
+    }
+
+    #[test]
     fn bright_and_dark_candidates_are_symmetric_and_thread_deterministic() {
         let (w, h) = (80, 64);
         let make = |polarity: f32| {
@@ -1108,8 +1279,7 @@ mod tests {
                 image,
             )
             .into_iter()
-            .flat_map(|c| c.alts)
-            .map(|sp| (sp.points[0], template_key(&sp)))
+            .flat_map(|c| c.alts.into_iter().map(move |key| (c.center, key)))
             .collect::<Vec<_>>()
         };
         let bright = detect(&make(1.0), 1);
@@ -1188,25 +1358,21 @@ mod tests {
     #[test]
     fn atlas_layout_preserves_added_pixels() {
         let kernels = SplinesContext::get();
-        let mut splines = Vec::new();
-        for (i, (x, y)) in [(16, 17), (42, 22), (31, 47), (57, 53)]
+        let dots: Vec<_> = [(16, 17), (42, 22), (31, 47), (57, 53)]
             .into_iter()
             .enumerate()
-        {
-            let mut sp = QuantizedSpline {
-                points: vec![Point::new(x, y)],
-                dct: [[0; 32]; 4],
-            };
-            sp.dct[3][0] = 5 + (i % 2) as i32;
-            sp.dct[1][0] = 12;
-            sp.dct[0][0] = -2;
-            sp.dct[2][0] = 1;
-            splines.push(sp);
-        }
-        let keys: std::collections::BTreeSet<_> = splines.iter().map(template_key).collect();
-        let templates = share_templates(
-            keys.into_iter()
-                .map(|key| (key, DotTemplate::new(kernels, key))),
+            .map(|(i, (x, y))| Dot {
+                center: Point::new(x, y),
+                key: (5 + (i % 2) as i32, 12, -2, 1),
+            })
+            .collect();
+        let keys: std::collections::BTreeSet<_> = dots.iter().map(|dot| dot.key).collect();
+        let templates =
+            DotTemplates::new(keys.into_iter().map(|key| DotTemplate::new(kernels, key)));
+        let groups = group_positions(
+            &templates,
+            dots.iter()
+                .map(|dot| (templates.index(dot.key), dot.center)),
         );
         let decode = |plan: &DotPatches| {
             let mut pixels = vec![[0i32; 3]; 80 * 80];
@@ -1224,11 +1390,9 @@ mod tests {
             }
             pixels
         };
-        let expected = decode(&build_dot_patches_with_templates(
-            &splines, &templates, false,
-        ));
+        let expected = decode(&build_dot_patches(kernels, &dots));
         for trim in [false, true] {
-            let plan = build_dot_patches_with_templates(&splines, &templates, trim);
+            let plan = pack_dot_patches(&templates, &groups, trim);
             assert_eq!(decode(&plan), expected);
         }
     }

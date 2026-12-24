@@ -112,126 +112,106 @@ pub(crate) fn sse_and_rate_sse_impl<const BIASED: bool, const SAVE_LEVELS: bool>
     scan_pos: &[u32],
     levels: &mut [i32],
 ) -> (f32, usize, f32, u32) {
-    let n = width * height;
+    let n = width
+        .checked_mul(height)
+        .expect("coefficient size overflow");
     assert!(coeff.len() >= n && inv_matrix.len() >= n);
     assert!(if SAVE_LEVELS {
         levels.len() >= n
     } else {
         scan_pos.len() >= n
     });
-    debug_assert!(width.is_multiple_of(4) && half.is_multiple_of(4));
+    assert!(width.is_multiple_of(4) && half.is_multiple_of(4));
 
+    // With ties away from zero a level is nonzero exactly when it
+    // clears both the quantizer threshold and the half step. Test this
+    // before rounding so empty vectors need only their squared error.
+    let thr = thr.map(|t| if t < 0.5 { 0.5 } else { t });
     let qs = _mm_set1_ps(q_scaled);
     let mut sse_acc = _mm_setzero_ps();
     let mut mag_acc = _mm_setzero_ps();
     let mut nonzero_acc = _mm_setzero_si128();
     let mut scan_acc = _mm_setzero_si128();
 
-    let zero = _mm_setzero_ps();
     let sign_mask = _mm_set1_ps(-0.0);
 
     let lane_ids = _mm_setr_epi32(0, 1, 2, 3);
     let izero = _mm_setzero_si128();
     let all_active_i = _mm_cmpeq_epi32(izero, izero);
 
-    // round-to-nearest-even via SSE4.1
-
-    for (y, (coeffs, inv_matrix)) in coeff
-        .chunks_exact(width)
-        .zip(inv_matrix.chunks_exact(width))
-        .take(height)
+    // Every row consists of complete chunks. Walk the block in one
+    // pass, preserving the reduction order. The flat offset selects
+    // the row half and LLF rows, while x wraps at each row boundary.
+    // SAFETY: each chunk spans 4 elements at its offset. The length
+    // checks above cover the same range in scan_pos or levels.
+    let split = width * (height / 2);
+    let llf_end = width * cy.min(height);
+    let mut x = 0usize;
+    for (i, (coeff4, inv4)) in coeff[..n]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(inv_matrix[..n].as_chunks::<4>().0)
         .enumerate()
     {
-        let yfix = if y >= height / 2 { 2 } else { 0 };
+        let offset = i * 4;
+        let yfix = if offset >= split { 2 } else { 0 };
         let thr_lo = thr[yfix];
         let thr_hi = thr[yfix + 1];
+        let threshold = if x >= half { thr_hi } else { thr_lo };
+        let thrv = _mm_set1_ps(threshold);
 
-        for (x0, (coeff4, inv4)) in coeffs
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(inv_matrix.as_chunks::<4>().0.iter())
-            .enumerate()
-        {
-            let x = x0 * 4;
+        let cv = unsafe { _mm_loadu_ps(coeff4.as_ptr()) };
+        let mv = unsafe { _mm_loadu_ps(inv4.as_ptr()) };
 
-            let threshold = if x >= half { thr_hi } else { thr_lo };
-            let thrv = _mm_set1_ps(threshold);
+        // a = inv_matrix * q_scaled * coeff
+        let a = _mm_mul_ps(_mm_mul_ps(mv, qs), cv);
+        let absa = _mm_andnot_ps(sign_mask, a);
 
-            let cv = unsafe { _mm_loadu_ps(coeff4.as_ptr()) };
-            let mv = unsafe { _mm_loadu_ps(inv4.as_ptr()) };
+        let active_i = if offset < llf_end && x < cx {
+            let lane_x = _mm_add_epi32(_mm_set1_epi32(x as i32), lane_ids);
+            let cxv = _mm_set1_epi32(cx as i32);
 
-            // a = inv_matrix * q_scaled * coeff
-            let a = _mm_mul_ps(_mm_mul_ps(mv, qs), cv);
-            let absa = _mm_andnot_ps(sign_mask, a);
+            // llf = cx > lane_x  <=> lane_x < cx
+            let llf = _mm_cmpgt_epi32(cxv, lane_x);
 
-            // keep = |a| >= threshold
-            let keep = _mm_cmpge_ps(absa, thrv);
+            // active = !llf
+            _mm_andnot_si128(llf, all_active_i)
+        } else {
+            all_active_i
+        };
 
-            // Ties away from zero, as the scalar kernel and the coding quantizer.
-            let rounded = super::inflated_cost::round_ties_away(a);
-            let q = _mm_and_ps(rounded, keep);
+        let active = _mm_castsi128_ps(active_i);
 
-            let d = if BIASED {
+        let nz = _mm_cmpge_ps(absa, thrv);
+        let rate_mask = _mm_and_ps(nz, active);
+        let mut quantized = izero;
+        let d = if _mm_movemask_ps(rate_mask) != 0 {
+            nonzero_acc = _mm_sub_epi32(nonzero_acc, _mm_castps_si128(rate_mask));
+            let q = _mm_and_ps(super::inflated_cost::round_ties_away(a), rate_mask);
+            if SAVE_LEVELS {
+                quantized = _mm_cvttps_epi32(q);
+            } else {
+                let ratev = sse_log2p1_f32(_mm_andnot_ps(sign_mask, q));
+                mag_acc = _mm_add_ps(mag_acc, _mm_and_ps(ratev, rate_mask));
+                let sv = unsafe { _mm_loadu_si128(scan_pos.as_ptr().add(offset).cast()) };
+                scan_acc = _mm_max_epu32(scan_acc, _mm_and_si128(sv, _mm_castps_si128(rate_mask)));
+            }
+            if BIASED {
                 _mm_sub_ps(a, sse_dequantized_level_f32(q, bias))
             } else {
                 _mm_sub_ps(a, q)
-            };
-            let d2 = _mm_mul_ps(d, d);
-
-            // Active mask: keep lanes where !(y < cy && x + lane < cx).
-            let active_i = if y < cy && x < cx {
-                let lane_x = _mm_add_epi32(_mm_set1_epi32(x as i32), lane_ids);
-                let cxv = _mm_set1_epi32(cx as i32);
-
-                // llf = cx > lane_x  <=> lane_x < cx
-                let llf = _mm_cmpgt_epi32(cxv, lane_x);
-
-                // active = !llf
-                _mm_andnot_si128(llf, all_active_i)
-            } else {
-                all_active_i
-            };
-
-            let active = _mm_castsi128_ps(active_i);
-
-            // SSE: zero LLF lanes.
-            let d2 = _mm_and_ps(d2, active);
-            sse_acc = _mm_add_ps(sse_acc, d2);
-
-            // Rate mask: active && abs(q) > 0.
-            let absq = _mm_andnot_ps(sign_mask, q);
-            let nz = _mm_cmpgt_ps(absq, zero);
-            let rate_mask = _mm_and_ps(nz, active);
-
-            // Comparison masks contain -1 for each nonzero lane.
-            nonzero_acc = _mm_sub_epi32(nonzero_acc, _mm_castps_si128(rate_mask));
-
-            if SAVE_LEVELS {
-                let truncated = _mm_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(a);
-                let frac = _mm_sub_ps(a, truncated);
-                let ge_half = _mm_cmpge_ps(_mm_andnot_ps(sign_mask, frac), _mm_set1_ps(0.5));
-                let signed_one = _mm_or_ps(_mm_set1_ps(1.0), _mm_and_ps(a, sign_mask));
-                let quantized =
-                    _mm_cvttps_epi32(_mm_add_ps(truncated, _mm_and_ps(signed_one, ge_half)));
-                let quantized =
-                    _mm_and_si128(quantized, _mm_and_si128(_mm_castps_si128(keep), active_i));
-                unsafe {
-                    _mm_storeu_si128(levels.as_mut_ptr().add(y * width + x).cast(), quantized)
-                };
             }
+        } else {
+            a
+        };
+        let d2 = _mm_mul_ps(d, d);
+        sse_acc = _mm_add_ps(sse_acc, _mm_and_ps(d2, active));
 
-            if !SAVE_LEVELS && _mm_movemask_ps(rate_mask) != 0 {
-                let ratev = sse_log2p1_f32(absq);
-                mag_acc = _mm_add_ps(mag_acc, _mm_and_ps(ratev, rate_mask));
-                // Scan position of the nonzeros (masked lanes drop to zero,
-                // which is neutral: LLF slots are never nonzero here).
-                let sv = unsafe {
-                    _mm_loadu_si128(scan_pos.as_ptr().add(y * width + x) as *const __m128i)
-                };
-                scan_acc = _mm_max_epu32(scan_acc, _mm_and_si128(sv, _mm_castps_si128(rate_mask)));
-            }
+        if SAVE_LEVELS {
+            unsafe { _mm_storeu_si128(levels.as_mut_ptr().add(offset).cast(), quantized) };
         }
+        x = if x + 4 == width { 0 } else { x + 4 };
     }
 
     let nonzero = _mm_hadd_epi32(nonzero_acc, nonzero_acc);

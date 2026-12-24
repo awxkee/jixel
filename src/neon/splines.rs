@@ -29,9 +29,11 @@
 
 //! Spline detection, transforms, rendering and geometry kernels.
 
+#[cfg(any(test, feature = "neon"))]
+use crate::splines::Sample;
 use crate::splines::{
-    ALONG_PENALTY, BlobWeightRow, FilterBounds, MAX_SUBPIXEL_OFFSET, Point, RidgeRow, Sample,
-    Segments, ridge_row_scalar, vertical_row_scalar_tail,
+    ALONG_PENALTY, BlobWeightRow, FilterBounds, MAX_SUBPIXEL_OFFSET, Point, RidgeRow, Segments,
+    ridge_row_scalar, vertical_row_scalar_tail,
 };
 use std::arch::aarch64::*;
 
@@ -360,6 +362,7 @@ fn blob_weights_from_squares<const FUSED: bool>(
     vmulq_f32(vmulq_n_f32(e, amp), e)
 }
 
+#[cfg(test)]
 #[inline]
 #[target_feature(enable = "neon")]
 fn intensity(sample: &Sample, dy: f32, x: usize, amp: f32) -> float32x4_t {
@@ -437,6 +440,7 @@ pub(crate) fn dot_contrast_neon(
     }
 }
 
+#[cfg(test)]
 #[target_feature(enable = "neon")]
 pub(crate) fn spline_render_row_neon(
     sample: &Sample,

@@ -187,6 +187,14 @@ pub(super) fn process_ac_group(
         (plane, Vec::new())
     });
 
+    // With custom orders, all passes before RDOQ feed fine-layout
+    // statistics or prices. Without them the first pass is already final.
+    // Adaptive planning also needs fine IDs until it has all groups.
+    let effort = ctx.speed.effort();
+    let final_pass = !effort.coeff_orders || rdoq_prices.is_some();
+    let fixed = (final_pass && !effort.ac_ctx_plan)
+        .then(|| crate::ac_context::AcCtxPlan::fixed(effort.square_merges));
+
     for ty in 0..group_ysize_tiles {
         let stripe_x0 = group_x0;
         let stripe_y0 = group_y0 + ty * K_TILE_DIM;
@@ -230,6 +238,7 @@ pub(super) fn process_ac_group(
                 .as_mut()
                 .map(|(plane, starts)| (plane, ty * K_TILE_DIM, capture_loop.then_some(starts))),
             memo.as_deref_mut(),
+            fixed.as_ref(),
             &mut tokens,
         );
     }

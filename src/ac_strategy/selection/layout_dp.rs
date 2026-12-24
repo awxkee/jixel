@@ -1234,6 +1234,18 @@ const _: () = {
     }
 };
 
+// The coefficient planner evaluates the same four shapes at almost
+// every origin, unlike the sparse reconstruction planner. Store just
+// their costs in column order, alongside the incumbent DCT32 if present.
+const COEFF_SHAPES: usize = STRATEGY_DCT32X32 as usize + 1;
+const _: () = assert!(COEFF_SHAPES == 5);
+
+#[derive(Default)]
+struct ScoreStrip {
+    reconstruction: OpenTable<CachedCost>,
+    coefficients: Vec<[f32; COEFF_SHAPES]>,
+}
+
 /// Scores by absolute block position and strategy, kept across the tile
 /// grids of one re-tiling so a shifted grid rescores only the pieces the
 /// aligned grid could not place.
@@ -1246,7 +1258,7 @@ const _: () = {
 /// the tables of its rows on any grid, so a table is only ever touched by
 /// the one band searching that tile row, and its lock is never contended.
 #[derive(Default)]
-pub(crate) struct ScoreStrips(Vec<std::sync::Mutex<OpenTable<CachedCost>>>);
+pub(crate) struct ScoreStrips(Vec<std::sync::Mutex<ScoreStrip>>);
 
 impl ScoreStrips {
     /// Forgets every score and covers `rows` block rows.
@@ -1257,11 +1269,20 @@ impl ScoreStrips {
             self.0.resize_with(tables, Default::default);
         }
         for table in &mut self.0 {
-            table.get_mut().expect("score strip").clear();
+            table.get_mut().expect("score strip").reconstruction.clear();
         }
     }
 
-    fn slots(&self, by: usize) -> &[std::sync::Mutex<OpenTable<CachedCost>>] {
+    fn restart_coefficients(&mut self, width: usize, rows: usize) {
+        self.restart(rows);
+        for table in &mut self.0[..rows.div_ceil(STRIP_ROWS)] {
+            let costs = &mut table.get_mut().expect("score strip").coefficients;
+            costs.clear();
+            costs.resize(STRIP_ROWS * width, [f32::NAN; COEFF_SHAPES]);
+        }
+    }
+
+    fn slots(&self, by: usize) -> &[std::sync::Mutex<ScoreStrip>] {
         &self.0[by / STRIP_ROWS..by / STRIP_ROWS + 2]
     }
 }
@@ -1271,7 +1292,7 @@ pub(crate) struct LayoutDpScratch {
     reconstruction: Vec<CachedCost>,
     /// The tile's rows of the re-tiling's kept scores (see `ScoreStrips`),
     /// checked out for the duration of its search.
-    strips: [OpenTable<CachedCost>; 2],
+    strips: [ScoreStrip; 2],
     /// Block row of `strips[0]`, or `None` while no scores are kept.
     strip_row: Option<usize>,
     candidates: Vec<Candidate>,
@@ -1309,7 +1330,15 @@ impl LayoutDpScratch {
     #[inline]
     fn kept(&mut self, y: usize) -> Option<&mut OpenTable<CachedCost>> {
         let first = self.strip_row?;
-        Some(&mut self.strips[(y - first) / STRIP_ROWS])
+        Some(&mut self.strips[(y - first) / STRIP_ROWS].reconstruction)
+    }
+
+    #[inline]
+    fn coefficient_slot(&mut self, x: usize, y: usize, strategy: u8) -> Option<&mut f32> {
+        let first = self.strip_row?;
+        let row = y - first;
+        let strip = &mut self.strips[row / STRIP_ROWS];
+        strip.coefficients[x * STRIP_ROWS + row % STRIP_ROWS].get_mut(strategy as usize)
     }
 
     fn reset(&mut self) {
@@ -1789,69 +1818,53 @@ struct CoefficientScores<'a, 'b> {
     selection: &'a SelectionContext<'b>,
     bx: usize,
     by: usize,
-    /// The band's first row and the merge search's DCT8 costs of its rows:
-    /// the same `strategy_cost` this pass would compute.
-    dct8: (usize, &'a [f32]),
+    squares: &'a SquareCosts,
 }
 
 impl CoefficientScores<'_, '_> {
     fn score(&self, coder: &mut CoderScratch, cache: &mut LayoutDpScratch, p: Piece) -> f32 {
-        let key = p.key();
-        if cache.reconstruction[key].cost.is_nan() {
-            let params = self.selection.params;
-            let (x, y) = (self.bx + p.x as usize, self.by + p.y as usize);
-            let global_key = ((y * 256 + x) << 5 | p.strategy as usize) as u32;
-            if let Some(hit) = cache.kept(y).and_then(|table| table.get(global_key)) {
-                cache.reconstruction[key] = hit;
-                return hit.cost;
-            }
-            let (px, py) = (params.dc_group_px + x * 8, params.dc_group_py + y * 8);
-            let stride = self.selection.quant_field.xsize();
-            let cached = (p.strategy == STRATEGY_DCT && y >= self.dct8.0)
-                .then(|| self.dct8.1.get((y - self.dct8.0) * stride + x).copied())
-                .flatten()
-                .filter(|cost| !cost.is_nan());
-            let cost = cached.unwrap_or_else(|| {
-                strategy_cost(
-                    params.ctx,
-                    coder,
-                    p.strategy,
-                    params.opsin,
-                    px,
-                    py,
-                    region_qac(
-                        self.selection.quant_field,
-                        x,
-                        y,
-                        p.width(),
-                        p.height(),
-                        params.scale,
-                        params.distance,
-                    ),
-                    params.qm_mult_x,
-                    self.selection.meta_r,
-                    params.distance,
-                    cmap_factors(
-                        params.ctx.cfl_frame(),
-                        params.ytox_map,
-                        params.ytob_map,
-                        x,
-                        y,
-                    ),
-                )
-            });
-            let score = CachedCost {
-                cost,
-                ..CachedCost::default()
-            };
-            if cost.is_finite()
-                && let Some(table) = cache.kept(y)
-            {
-                table.insert(global_key, score);
-            }
-            cache.reconstruction[key] = score;
+        let params = self.selection.params;
+        let (x, y) = (self.bx + p.x as usize, self.by + p.y as usize);
+        if let Some(cost) = self.squares.get(x, y, p.strategy) {
+            return cost;
         }
-        cache.reconstruction[key].cost
+        if let Some(&mut hit) = cache.coefficient_slot(x, y, p.strategy)
+            && hit.is_finite()
+        {
+            return hit;
+        }
+        let (px, py) = (params.dc_group_px + x * 8, params.dc_group_py + y * 8);
+        let cost = strategy_cost(
+            params.ctx,
+            coder,
+            p.strategy,
+            params.opsin,
+            px,
+            py,
+            region_qac(
+                self.selection.quant_field,
+                x,
+                y,
+                p.width(),
+                p.height(),
+                params.scale,
+                params.distance,
+            ),
+            params.qm_mult_x,
+            self.selection.meta_r,
+            params.distance,
+            cmap_factors(
+                params.ctx.cfl_frame(),
+                params.ytox_map,
+                params.ytob_map,
+                x,
+                y,
+            ),
+        );
+        if let Some(slot) = cache.coefficient_slot(x, y, p.strategy) {
+            *slot = cost;
+        }
+        cost
     }
 }
 
@@ -2074,6 +2087,35 @@ fn small_strategy(choice: u8) -> u8 {
     }
 }
 
+fn small_axes(
+    map: &AcStrategyImage,
+    bx: usize,
+    by: usize,
+    width: usize,
+    height: usize,
+    crossing: bool,
+    unaligned: bool,
+) -> ([bool; SIDE], [bool; SIDE]) {
+    let legal = |x, y, strategy| {
+        if crossing {
+            map.can_place_strategy_crossing(x, y, strategy)
+        } else {
+            map.can_place_strategy(x, y, strategy)
+        }
+    };
+    let wide = std::array::from_fn(|x| {
+        x + 1 < width
+            && (unaligned || (bx + x).is_multiple_of(2))
+            && legal(bx + x, by, STRATEGY_DCT8X16)
+    });
+    let tall = std::array::from_fn(|y| {
+        y + 1 < height
+            && (unaligned || (by + y).is_multiple_of(2))
+            && legal(bx, by + y, STRATEGY_DCT16X8)
+    });
+    (wide, tall)
+}
+
 /// Coefficient-model tile search: DCT8 leaves, pairs and 16x16 squares at
 /// every cell, either around the incumbent's larger blocks or over them.
 #[allow(clippy::too_many_arguments)]
@@ -2087,7 +2129,6 @@ fn search_tile_coefficient(
     crossing: bool,
     accepted: &mut Vec<MergeUpgrade>,
 ) {
-    cache.reset();
     let mut current = std::mem::take(&mut cache.current);
     current.clear();
     for y in 0..height {
@@ -2128,42 +2169,31 @@ fn search_tile_coefficient(
         tall: [f32::INFINITY; SIDE * SIDE],
         square: [f32::INFINITY; SIDE * SIDE],
     };
-    for y in 0..height {
-        for x in 0..width {
+    // Bounds and group legality factor by axis for these four shapes.
+    // An eligible square requires both pair directions, plus its corner.
+    let (wide_columns, tall_rows) = small_axes(
+        map, scores.bx, scores.by, width, height, crossing, unaligned,
+    );
+    let down = 1u64 << width;
+    for (y, &tall) in tall_rows[..height].iter().enumerate() {
+        for (x, &wide) in wide_columns[..width].iter().enumerate() {
             let i = y * width + x;
-            for (choice, slot) in [
-                (SMALL_LEAF, &mut costs.leaf),
-                (SMALL_WIDE, &mut costs.wide),
-                (SMALL_TALL, &mut costs.tall),
-                (SMALL_SQUARE, &mut costs.square),
-            ] {
-                let p = Piece::new(x, y, small_strategy(choice));
-                if x + p.width() > width
-                    || y + p.height() > height
-                    || (blocked != 0 && p.mask(width) & blocked != 0)
-                {
-                    continue;
-                }
-                // Without unaligned placements a piece stays inside its
-                // aligned 2x2 quad.
-                let (gx, gy) = (scores.bx + x, scores.by + y);
-                let off_grid = match choice {
-                    SMALL_WIDE => gx % 2 != 0,
-                    SMALL_TALL => gy % 2 != 0,
-                    SMALL_SQUARE => gx % 2 != 0 || gy % 2 != 0,
-                    _ => false,
-                };
-                if off_grid && !unaligned {
-                    continue;
-                }
-                let legal = if crossing {
-                    map.can_place_strategy_crossing(scores.bx + x, scores.by + y, p.strategy)
-                } else {
-                    map.can_place_strategy(scores.bx + x, scores.by + y, p.strategy)
-                };
-                if legal {
-                    slot[i] = scores.score(coder, cache, p);
-                }
+            let occupied = blocked >> i;
+            if occupied & 1 != 0 {
+                continue;
+            }
+            let mut price = |strategy| scores.score(coder, cache, Piece::new(x, y, strategy));
+            costs.leaf[i] = price(STRATEGY_DCT);
+            let right = wide && occupied & 2 == 0;
+            let below = tall && occupied & down == 0;
+            if right {
+                costs.wide[i] = price(STRATEGY_DCT8X16);
+            }
+            if below {
+                costs.tall[i] = price(STRATEGY_DCT16X8);
+            }
+            if right && below && occupied & (down << 1) == 0 {
+                costs.square[i] = price(STRATEGY_DCT16X16);
             }
         }
     }
@@ -2171,12 +2201,15 @@ fn search_tile_coefficient(
     // stay, fixed, or all give way.
     let mut fixed = 0u64;
     let mut fixed_cost = 0.0f32;
+    let mut fixed_scores = [0.0f32; SIDE * SIDE];
     for &p in &current {
         if COEFFICIENT_STRATEGIES.contains(&p.strategy) {
             continue;
         }
         fixed |= p.mask(width);
-        fixed_cost += scores.score(coder, cache, p);
+        let score = scores.score(coder, cache, p);
+        fixed_scores[p.y as usize * width + p.x as usize] = score;
+        fixed_cost += score;
     }
     let mut layout = std::mem::take(&mut cache.layout);
     let live = costs.live_masks(width, height);
@@ -2204,34 +2237,54 @@ fn search_tile_coefficient(
             small
                 .plan
                 .iter()
+                .rev()
                 .map(|&(i, choice)| Piece::new(i % width, i / width, small_strategy(choice))),
         );
-        if keep_fixed {
+        if keep_fixed && fixed != 0 {
             layout.extend(
                 current
                     .iter()
                     .filter(|p| !COEFFICIENT_STRATEGIES.contains(&p.strategy)),
             );
+            layout.sort_by_key(|p| (p.y, p.x, p.strategy));
         }
-        layout.sort_by_key(|p| (p.y, p.x, p.strategy));
         debug_assert_eq!(pieces_mask(&layout), pieces_mask(&current));
         let was = PieceSet::from_slice(&current);
         let now = PieceSet::from_slice(&layout);
+        // Each candidate was priced once. Use those prices directly
+        // instead of a second cache indexed by every possible strategy.
+        // An incumbent that was ineligible as a candidate still needs
+        // a fresh score for the final comparison.
+        let mut score = |p: Piece| {
+            let i = p.y as usize * width + p.x as usize;
+            let cost = match p.strategy {
+                STRATEGY_DCT => costs.leaf[i],
+                STRATEGY_DCT8X16 => costs.wide[i],
+                STRATEGY_DCT16X8 => costs.tall[i],
+                STRATEGY_DCT16X16 => costs.square[i],
+                _ => return fixed_scores[i],
+            };
+            if cost.is_finite() {
+                cost
+            } else {
+                scores.score(coder, cache, p)
+            }
+        };
         let old = current
             .iter()
             .copied()
             .filter(|&p| !now.contains(p))
-            .map(|p| scores.score(coder, cache, p))
+            .map(&mut score)
             .sum::<f32>();
         let new = layout
             .iter()
             .copied()
             .filter(|&p| !was.contains(p))
-            .map(|p| scores.score(coder, cache, p))
+            .map(&mut score)
             .sum::<f32>();
         if new < old {
             for p in layout.iter().copied().filter(|&p| !was.contains(p)) {
-                cache.best.push(MergeUpgrade {
+                accepted.push(MergeUpgrade {
                     bx: scores.bx + p.x as usize,
                     by: scores.by + p.y as usize,
                     strategy: p.strategy,
@@ -2240,7 +2293,6 @@ fn search_tile_coefficient(
             }
         }
     }
-    accepted.extend_from_slice(&cache.best);
     cache.current = current;
     cache.layout = layout;
 }
@@ -2429,7 +2481,7 @@ fn find_coefficient(
                     selection,
                     bx,
                     by,
-                    dct8: (band.0, &output.dct8_costs),
+                    squares: &output.square_costs,
                 },
                 coder,
                 &mut cache,
@@ -2460,7 +2512,7 @@ pub(super) fn retile_coefficient(
 ) {
     let offsets = crossing_grids(selection.params.ctx.speed.effort());
     let kept = (!offsets.is_empty()).then(|| {
-        kept.restart(map.ysize());
+        kept.restart_coefficients(map.xsize(), map.ysize());
         &*kept
     });
     let read: &AcStrategyImage = map;
@@ -2590,6 +2642,89 @@ mod tests {
         assert!(upper.kept(9).is_none());
         upper.check_in(None);
     }
+    #[test]
+    fn coefficient_scores_follow_shifted_tiles_and_reset() {
+        let mut kept = ScoreStrips::default();
+        kept.restart_coefficients(17, 16);
+        let (mut upper, mut lower) = (LayoutDpScratch::default(), LayoutDpScratch::default());
+        lower.check_out(Some(&kept), 8);
+        *lower.coefficient_slot(16, 9, STRATEGY_DCT16X8).unwrap() = 2.5;
+        lower.check_in(Some(&kept));
+        upper.check_out(Some(&kept), 4);
+        assert_eq!(
+            *upper.coefficient_slot(16, 9, STRATEGY_DCT16X8).unwrap(),
+            2.5
+        );
+        assert!(
+            upper
+                .coefficient_slot(16, 5, STRATEGY_DCT16X8)
+                .unwrap()
+                .is_nan()
+        );
+        assert!(
+            upper
+                .coefficient_slot(15, 9, STRATEGY_DCT16X8)
+                .unwrap()
+                .is_nan()
+        );
+        assert!(
+            upper
+                .coefficient_slot(16, 9, STRATEGY_DCT8X16)
+                .unwrap()
+                .is_nan()
+        );
+        upper.check_in(Some(&kept));
+        kept.restart_coefficients(20, 10);
+        lower.check_out(Some(&kept), 8);
+        assert!(
+            lower
+                .coefficient_slot(16, 9, STRATEGY_DCT16X8)
+                .unwrap()
+                .is_nan()
+        );
+        lower.check_in(Some(&kept));
+    }
+
+    #[test]
+    fn coefficient_axes_match_piece_legality_at_grid_and_group_edges() {
+        let map = AcStrategyImage::new(39, 37);
+        for (bx, by) in [(0, 0), (4, 4), (4, 0), (28, 28), (32, 32), (36, 36)] {
+            let width = (map.xsize() - bx).min(TILE);
+            let height = (map.ysize() - by).min(TILE);
+            for crossing in [false, true] {
+                for unaligned in [false, true] {
+                    let (wide, tall) = small_axes(&map, bx, by, width, height, crossing, unaligned);
+                    for (y, &down) in tall[..height].iter().enumerate() {
+                        for (x, &right) in wide[..width].iter().enumerate() {
+                            let (gx, gy) = (bx + x, by + y);
+                            for (strategy, actual) in [
+                                (STRATEGY_DCT8X16, right),
+                                (STRATEGY_DCT16X8, down),
+                                (STRATEGY_DCT16X16, right && down),
+                            ] {
+                                let p = Piece::new(x, y, strategy);
+                                let allowed = if crossing {
+                                    map.can_place_strategy_crossing(gx, gy, strategy)
+                                } else {
+                                    map.can_place_strategy(gx, gy, strategy)
+                                };
+                                let aligned =
+                                    gx.is_multiple_of(p.width()) && gy.is_multiple_of(p.height());
+                                assert_eq!(
+                                    actual,
+                                    allowed
+                                        && (unaligned || aligned)
+                                        && x + p.width() <= width
+                                        && y + p.height() <= height
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_family_uses_the_same_eight_pixel_grid() {
         let map = AcStrategyImage::new(24, 24);

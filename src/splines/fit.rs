@@ -112,8 +112,6 @@ pub(super) struct Candidate {
     pub(super) alts: Vec<QuantizedSpline>,
     /// Extra factor on the spline bits in the RD gate.
     pub(super) bits_factor: f32,
-    /// Star dot (see `dots`): priced by position and template, selected after lines.
-    pub(super) dot: bool,
 }
 
 /// Coefficient count the Full fit would use for this geometry.
@@ -839,10 +837,18 @@ fn fit_system(
     scratch: &mut FitScratch,
 ) -> Option<FitSystem> {
     let params = prepare_raster(points, sigma_n, precision, scratch)?;
-    // Expose the common three- and six-column fits to the compiler while
-    // preserving the raster and normal-equation accumulation order.
+    // On AArch64 both the splat and normal-equation kernels inline for
+    // small systems. Keep the same pixel order for every coefficient count.
     match params.coeffs {
+        #[cfg(target_arch = "aarch64")]
+        1 => raster_system::<1>(targets, w, h, params, scratch),
+        #[cfg(target_arch = "aarch64")]
+        2 => raster_system::<2>(targets, w, h, params, scratch),
         REFINE_COEFFS => raster_system::<REFINE_COEFFS>(targets, w, h, params, scratch),
+        #[cfg(target_arch = "aarch64")]
+        4 => raster_system::<4>(targets, w, h, params, scratch),
+        #[cfg(target_arch = "aarch64")]
+        5 => raster_system::<5>(targets, w, h, params, scratch),
         COMPACT_COEFFS => raster_system::<COMPACT_COEFFS>(targets, w, h, params, scratch),
         _ => raster_system::<0>(targets, w, h, params, scratch),
     }
@@ -960,6 +966,13 @@ fn splat_rows<const FIXED_COEFFS: usize, const TILED: bool>(
     let sigma = params.sigma;
     let reach = params.reach;
     let samples = &scratch.samples;
+    // Inline the same fused kernel for both fixed and variable row lengths.
+    #[cfg(target_arch = "aarch64")]
+    let add_scaled = |dst: &mut [f64], src: &[f64], scale: f64| {
+        // SAFETY: NEON is part of the supported AArch64 target baseline.
+        unsafe { super::fit_neon::add_scaled_neon(dst, src, scale) }
+    };
+    #[cfg(not(target_arch = "aarch64"))]
     let add_scaled = scratch.kernels.fit_add_scaled;
     for (sample, basis) in samples.iter().zip(scratch.basis.chunks_exact(coeffs)) {
         let Point { x: cx, y: cy } = sample.position;
@@ -1018,17 +1031,6 @@ fn splat_rows<const FIXED_COEFFS: usize, const TILED: bool>(
                     } else {
                         let row = &mut scratch.rows
                             [*slot as usize * coeffs..(*slot as usize + 1) * coeffs];
-                        #[cfg(target_arch = "aarch64")]
-                        if FIXED_COEFFS != 0 {
-                            // The AArch64 kernel uses a fused multiply-add
-                            // even in the tail. Keep small rows in this loop.
-                            let row = row.first_chunk_mut::<FIXED_COEFFS>().unwrap();
-                            let basis = basis.first_chunk::<FIXED_COEFFS>().unwrap();
-                            for (dst, &src) in row.iter_mut().zip(basis) {
-                                *dst = src.mul_add(weight as f64, *dst);
-                            }
-                            continue;
-                        }
                         add_scaled(row, basis, weight as f64);
                     }
                 }
@@ -1609,11 +1611,7 @@ fn expand(
     // A fit explaining less than half its footprint is admitted on the gate's
     // say-so alone; weight its bits by how far below that it sits.
     let bits_factor = (0.5 / fit.explained() as f32).max(1.0).powi(2);
-    Some(Candidate {
-        alts,
-        bits_factor,
-        dot: false,
-    })
+    Some(Candidate { alts, bits_factor })
 }
 
 /// Economical representations for a long continuation: six color coefficients
@@ -1710,7 +1708,6 @@ fn fit_extension(
     (!alts.is_empty()).then_some(Candidate {
         alts,
         bits_factor: 1.0,
-        dot: false,
     })
 }
 
@@ -1790,7 +1787,6 @@ fn fit_long_line(
     let candidate = (!alts.is_empty()).then_some(Candidate {
         alts,
         bits_factor: LONG_LINE_BITS_FACTOR,
-        dot: false,
     });
     (candidate, uniform)
 }
@@ -1837,7 +1833,6 @@ fn fit_joined_line(
     (!alts.is_empty()).then_some(Candidate {
         alts,
         bits_factor: LONG_LINE_BITS_FACTOR,
-        dot: false,
     })
 }
 
@@ -2198,19 +2193,26 @@ mod tests {
                 .map(|i| ((i * 19 + c * 31) % 101) as f32 * 0.003 - 0.15)
                 .collect::<Vec<_>>()
         });
-        let points = [Point::new(2, 4), Point::new(33, 53), Point::new(88, 58)];
+        let curve = [Point::new(2, 4), Point::new(33, 53), Point::new(88, 58)];
         let mut scratch = FitScratch::default();
-        for precision in [Precision::Lean, Precision::Compact] {
+        for (precision, coeffs) in [
+            (Precision::Lean, LONG_LINE_MAX_COEFFS),
+            (Precision::Compact, COMPACT_COEFFS),
+        ]
+        .into_iter()
+        .chain((1..=COMPACT_COEFFS).map(|k| (Precision::Full, k)))
+        {
+            let short = [Point::new(2, 4), Point::new(2 + 10 * coeffs as i32, 6)];
+            let points: &[_] = if precision == Precision::Full {
+                &short
+            } else {
+                &curve
+            };
             for sigma_n in SIGMA_LATTICE {
                 let fixed =
-                    fit_system(&targets, w, h, &points, sigma_n, precision, &mut scratch).unwrap();
-                let coeffs = if precision == Precision::Lean {
-                    LONG_LINE_MAX_COEFFS
-                } else {
-                    COMPACT_COEFFS
-                };
+                    fit_system(&targets, w, h, points, sigma_n, precision, &mut scratch).unwrap();
                 assert_eq!(fixed.coeffs, coeffs);
-                let params = prepare_raster(&points, sigma_n, precision, &mut scratch).unwrap();
+                let params = prepare_raster(points, sigma_n, precision, &mut scratch).unwrap();
                 let dynamic = raster_system::<0>(&targets, w, h, params, &mut scratch).unwrap();
                 assert_eq!(fixed.ata, dynamic.ata);
                 assert_eq!(fixed.atb, dynamic.atb);
@@ -2480,6 +2482,13 @@ mod tests {
             let mut btb = [0.13, 0.57, 0.81];
             let (mut expected_ata, mut expected_atb, mut expected_btb) = (ata, atb, btb);
             (kernels.fit_accumulate)(&mut ata, &mut atb, &mut btb, basis, target);
+            #[cfg(target_arch = "aarch64")]
+            for (i, &scale) in basis.iter().enumerate() {
+                for (j, &value) in basis[..=i].iter().enumerate() {
+                    let expected = value.mul_add(scale, expected_ata[i][j]);
+                    assert_eq!(ata[i][j].to_bits(), expected.to_bits(), "k={k}, ({i}, {j})");
+                }
+            }
             accumulate_fit_scalar(
                 &mut expected_ata,
                 &mut expected_atb,
