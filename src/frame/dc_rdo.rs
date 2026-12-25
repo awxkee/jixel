@@ -922,6 +922,17 @@ impl LearnedCost {
         }
     }
 
+    /// Price the existing stream in the same raster order as the predictor walk.
+    fn token_bits(&self, code: &crate::entropy::OwnedEntropyCode, tokens: &[Token]) -> f64 {
+        tokens
+            .iter()
+            .map(|t| {
+                let residual = (t.value >> 1) as i32 ^ -((t.value & 1) as i32);
+                f64::from(self.residual_bits(code, t.context, i64::from(residual)))
+            })
+            .sum()
+    }
+
     /// Bits of `residual` in the cluster of context `ctx`.
     #[inline]
     fn bits(&self, code: &crate::entropy::OwnedEntropyCode, ctx: u32, residual: i64) -> f32 {
@@ -1050,7 +1061,9 @@ fn learned_props(
 }
 
 /// `refine_dc_rounding` priced by the written DC tree instead of the
-/// frozen static contexts, luma included. Returns whether any plane changed.
+/// frozen static contexts, luma included. Keep the accepted channels' tokens
+/// in Modular order alongside the final levels. Returns whether any plane changed.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn refine_dc_rounding_learned(
     groups: &mut [DcGroupData],
     distp: &DistanceParams,
@@ -1058,6 +1071,7 @@ pub(super) fn refine_dc_rounding_learned(
     cfl: CflFrame,
     compensate_b: bool,
     rates: &LearnedDcRates<'_>,
+    streams: &mut [Vec<Token>],
     pool: &crate::thread_pool::ThreadPool,
 ) -> Result<bool, EncodeError> {
     if groups
@@ -1087,6 +1101,10 @@ pub(super) fn refine_dc_rounding_learned(
     let total: usize = group_sizes.iter().sum();
     let mut previous = try_vec![0i16; total]?;
     let mut targets = try_vec![0.0f32; total]?;
+    assert_eq!(streams.len(), groups.len());
+    let mut candidates = try_vec![Token::new(0, 0); total]?;
+    // Expand each reference once, after its final levels are known.
+    let mut planes = vec![[Vec::new(), Vec::new()]; groups.len()];
     let mut changed = false;
     // Modular channel order Y, X, B: X references Y, B references X and Y.
     // Luma first, so the chroma targets below see the moved Y. Within a
@@ -1099,9 +1117,8 @@ pub(super) fn refine_dc_rounding_learned(
         (2, 2, lambda),
     ] {
         let mut base_error = 0.0f64;
-        let mut planes: Vec<[Vec<i32>; 2]> = Vec::with_capacity(groups.len());
         let mut offset = 0;
-        for (dc, &len) in groups.iter().zip(&group_sizes) {
+        for ((dc, &len), refs) in groups.iter().zip(&group_sizes).zip(&mut planes) {
             let previous = &mut previous[offset..offset + len];
             let targets = &mut targets[offset..offset + len];
             offset += len;
@@ -1127,11 +1144,17 @@ pub(super) fn refine_dc_rounding_learned(
                 .zip(previous.iter())
                 .map(|(&t, &q)| f64::from(t - f32::from(q)).powi(2))
                 .sum::<f64>();
-            let to_i32 = |p: &[i16]| -> Vec<i32> { p.iter().map(|&v| i32::from(v)).collect() };
-            planes.push([
-                to_i32(dc.quant_dc.plane(0).as_slice()),
-                to_i32(dc.quant_dc.plane(1).as_slice()),
-            ]);
+            // X reads Y, then B reads X and the same Y.
+            if mchan != 0 {
+                let reference = 2 - mchan;
+                refs[reference].extend(
+                    dc.quant_dc
+                        .plane(reference)
+                        .as_slice()
+                        .iter()
+                        .map(|&v| i32::from(v)),
+                );
+            }
         }
         let ref_planes: Vec<Vec<RefPlane<'_>>> = groups
             .iter()
@@ -1163,15 +1186,18 @@ pub(super) fn refine_dc_rounding_learned(
             h: usize,
             stream: i32,
             refs: &'a [RefPlane<'a>],
+            tokens: &'a mut [Token],
             bits: f64,
         }
         let mut jobs = Vec::with_capacity(2 * groups.len());
+        let mut remaining = candidates.as_mut_slice();
         let mut rest: &mut [i16] = &mut previous;
         let mut offset = 0;
-        for (group, ((dc, &len), refs)) in groups
+        for (group, (((dc, &len), refs), stream_tokens)) in groups
             .iter_mut()
             .zip(&group_sizes)
             .zip(&ref_planes)
+            .zip(streams.iter_mut())
             .enumerate()
         {
             let (w, h) = (dc.quant_dc.xsize(), dc.quant_dc.ysize());
@@ -1180,12 +1206,17 @@ pub(super) fn refine_dc_rounding_learned(
             let targets = &targets[offset..offset + len];
             offset += len;
             let stream = 1 + group as i32;
-            for (base, levels) in [
-                (true, previous),
-                (false, dc.quant_dc.plane_mut(c).as_mut_slice()),
+            // Source-backed XYB has one token per DC cell in each channel.
+            let existing = &mut stream_tokens[mchan * len..][..len];
+            let (candidate, tail) = remaining.split_at_mut(len);
+            remaining = tail;
+            for (base, levels, tokens) in [
+                (true, previous, existing),
+                (false, dc.quant_dc.plane_mut(c).as_mut_slice(), candidate),
             ] {
                 jobs.push(Job {
                     base,
+                    tokens,
                     levels,
                     targets,
                     w,
@@ -1198,9 +1229,13 @@ pub(super) fn refine_dc_rounding_learned(
         }
         pool.for_each_mut(&mut jobs, |_, job| {
             let chan = mchan as i32;
-            job.bits = if job.base {
+            // Until a preceding channel changes, the existing tokens use
+            // exactly these levels, reference properties and predictors.
+            job.bits = if job.base && !changed {
+                cost.token_bits(rates.code, job.tokens)
+            } else if job.base {
                 learned_plane_bits(
-                    job.levels, job.w, job.h, chan, job.stream, job.refs, rates, &cost,
+                    job.levels, job.w, job.h, chan, job.stream, job.refs, rates, &cost, job.tokens,
                 )
             } else {
                 refine_channel_learned(
@@ -1215,6 +1250,7 @@ pub(super) fn refine_dc_rounding_learned(
                     &cost,
                     lambda,
                     &mut RoundingScratch::new(),
+                    job.tokens,
                 )
             };
         });
@@ -1233,10 +1269,15 @@ pub(super) fn refine_dc_rounding_learned(
         if candidate_bits + DC_RDO_MIN_GAIN_BITS >= base_bits
             || candidate_error + lambda * candidate_bits >= base_error + lambda * base_bits
         {
+            // Keep the freshly priced base tokens. An earlier channel may
+            // have changed the reference properties even for a rejected plane.
             for [base, refined] in jobs.as_chunks_mut::<2>().0 {
                 refined.levels.copy_from_slice(base.levels);
             }
         } else {
+            for [base, refined] in jobs.as_chunks_mut::<2>().0 {
+                base.tokens.copy_from_slice(refined.tokens);
+            }
             changed = true;
         }
     }
@@ -1316,6 +1357,7 @@ fn learned_plane_bits(
     refs: &[RefPlane<'_>],
     rates: &LearnedDcRates<'_>,
     cost: &LearnedCost,
+    tokens: &mut [Token],
 ) -> f64 {
     let mut wp = WpState::new(w);
     wp.reset(w, rates.wp_params);
@@ -1357,11 +1399,10 @@ fn learned_plane_bits(
             let prediction = crate::lossless::predictor_value(pred, n, wp_pred)
                 + i64::from(rates.offsets[node as usize]);
             let level = i64::from(levels[y * w + x]);
-            bits += f64::from(cost.residual_bits(
-                rates.code,
-                rates.leaf_ctx[node as usize],
-                level - prediction,
-            ));
+            let context = rates.leaf_ctx[node as usize];
+            let residual = level - prediction;
+            bits += f64::from(cost.residual_bits(rates.code, context, residual));
+            tokens[y * w + x] = Token::new(context, pack_signed(residual as i32));
             wp.update(level, x, y);
         }
     }
@@ -1383,6 +1424,7 @@ fn refine_channel_learned(
     cost: &LearnedCost,
     lambda: f32,
     scratch: &mut RoundingScratch,
+    tokens: &mut [Token],
 ) -> f64 {
     const NATIVE_ROUND: bool =
         !cfg!(any(target_arch = "x86", target_arch = "x86_64")) || cfg!(target_feature = "sse4.1");
@@ -1539,6 +1581,10 @@ fn refine_channel_learned(
         for (x, &step) in path.iter().enumerate() {
             let step = history[step];
             total_bits += f64::from(step.bits);
+            // The trace already records the winning leaf and prediction,
+            // including its offset. No second predictor walk is needed.
+            let residual = i64::from(step.level) - step.prediction;
+            tokens[y * w + x] = Token::new(step.context, pack_signed(residual as i32));
             wp.install_update(step.update, x, y);
         }
     }

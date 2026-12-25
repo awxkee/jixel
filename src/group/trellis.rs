@@ -466,7 +466,7 @@ pub(super) fn rdoq_block(
     search: RdoqSearch,
     scratch: &mut RdoqScratch,
     tail: Option<&mut TrellisTail>,
-) {
+) -> Option<i32> {
     let mut tail = tail;
     if let Some(t) = tail.as_deref_mut() {
         *t = TrellisTail::default();
@@ -497,10 +497,10 @@ pub(super) fn rdoq_block(
             restore_penalty,
             choices,
         );
-        return;
+        return None;
     }
     if search == RdoqSearch::Greedy {
-        rdoq_block_greedy(
+        return Some(rdoq_block_greedy(
             channel_weight,
             window_cap,
             restore_len,
@@ -520,8 +520,7 @@ pub(super) fn rdoq_block(
             qf_hi,
             lambda,
             restore_penalty,
-        );
-        return;
+        ));
     }
     // The 128 family always takes the banded trellis: the full DP grows with
     // a block's nonzero count, thousands of states over 16384 coefficients.
@@ -564,6 +563,7 @@ pub(super) fn rdoq_block(
     } else {
         refine!(true, false);
     }
+    None
 }
 
 /// One backward pass of per-coefficient choices: each window coefficient,
@@ -592,7 +592,7 @@ fn rdoq_block_greedy(
     qf_hi: bool,
     lambda: f32,
     restore_penalty: f32,
-) {
+) -> i32 {
     let covered_blocks = cx * cy;
     let size = block.len();
     let available = size
@@ -619,7 +619,7 @@ fn rdoq_block_greedy(
     let mut total = super::num_nonzero_except_llf(block, cx, cy) as usize;
     // A trailing zero is never restored in the greedy pass.
     if total == 0 {
-        return;
+        return 0;
     }
     // The scan starts with LLF, so subtracting nonzeros in the window
     // from the AC count gives the count in the fixed suffix. Once the
@@ -695,6 +695,40 @@ fn rdoq_block_greedy(
             previous_nonzero
         };
         let nz_ctx = context(remaining_after + 1, k, nz_prev);
+        // This zero is inside the restore prefix and has a nonzero
+        // suffix, so there is no preceding zero run to price. For
+        // candidates [0, -1, 1], selecting zero leaves both counts
+        // and the carried price unchanged. Only commit a restoration.
+        if current == 0 && rounded == 0 {
+            let prev = if k == covered_blocks {
+                initial_prev(others)
+            } else {
+                previous_nonzero
+            };
+            let zero_ctx = context(remaining_after, k, prev);
+            let zero = distortion_weight * ideal.powi(2)
+                + lambda * prices.token_bits(Token::new(zero_ctx, 0))
+                + count_costs[0];
+            let rate = lambda * restore_penalty;
+            let minus = distortion_weight * (ideal + bias.one).powi(2)
+                + rate * prices.token_bits(Token::new(nz_ctx, pack_signed(-1)))
+                + count_costs[1];
+            let plus = distortion_weight * (ideal - bias.one).powi(2)
+                + rate * prices.token_bits(Token::new(nz_ctx, pack_signed(1)))
+                + count_costs[1];
+            // Strict comparisons after adding count prices keep the
+            // first candidate on ties. A NaN never lowers the minimum.
+            let best = zero.min(f32::INFINITY);
+            let first = if minus < best { -1 } else { 0 };
+            let pick = if plus < minus.min(best) { 1 } else { first };
+            if pick != 0 {
+                block[idx] = pick;
+                total += 1;
+                remaining_after += 1;
+                current_count_cost = count_costs[1];
+            }
+            continue;
+        }
         let nz_rate = if current == 0 {
             lambda * restore_penalty
         } else {
@@ -723,14 +757,8 @@ fn rdoq_block_greedy(
             let bits = prices.token_bits(Token::new(nz_ctx, pack_signed(level))) + run_bits;
             distortion_weight * (ideal - recon).powi(2) + nz_rate * bits + count_costs[1]
         };
-        // Spell out the two common rows of rdoq_candidates in their
-        // original order. Compare only after adding the count cost so
-        // an f32 tie keeps the first candidate.
-        if current == 0 && rounded == 0 {
-            consider(0, zero_cost());
-            consider(-1, nz_cost(-1, -bias.one));
-            consider(1, nz_cost(1, bias.one));
-        } else if current.unsigned_abs() == 1 && (!restore || rounded == current) {
+        // Keep the original candidate order for unit levels.
+        if current.unsigned_abs() == 1 && (!restore || rounded == current) {
             consider(current, nz_cost(current, bias.one.copysign(current as f32)));
             consider(0, zero_cost());
             if restore {
@@ -754,6 +782,7 @@ fn rdoq_block_greedy(
         total = others + nonzero;
         remaining_after += nonzero;
     }
+    total as i32
 }
 
 /// The first K slots of a stable sort by the cheaper predecessor. Keep
@@ -2011,7 +2040,7 @@ mod tests {
             source[trailing] = 0.49;
             for weight in [0., 1.] {
                 let mut block = incoming;
-                super::rdoq_block_greedy(
+                let count = super::rdoq_block_greedy(
                     weight, 63, 20, &prices, scan, &source, &[1.; 64], 1., &mut block, 0, 1, bias,
                     32, 1, 1, 2., false, 0., 1.,
                 );
@@ -2024,6 +2053,7 @@ mod tests {
                     expected[second] = -sign;
                 }
                 assert_eq!(block, expected);
+                assert_eq!(count, super::super::num_nonzero_except_llf(&expected, 1, 1));
             }
         }
     }

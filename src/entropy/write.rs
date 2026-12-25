@@ -2333,7 +2333,7 @@ where
         return false;
     }
     let streams: Vec<TokenSlice<'_>> = streams.into_iter().map(Into::into).collect();
-    refine_ans_bundle(code, &streams, refinement, thread_pool, scratch, None).0
+    refine_ans_bundle(code, &streams, refinement, thread_pool, scratch, None, None).0
 }
 
 /// `refine_ans_clusters`, then race the refined bundle against prefix codes
@@ -2354,37 +2354,57 @@ where
         return false;
     }
     let streams: Vec<TokenSlice<'_>> = streams.into_iter().map(Into::into).collect();
+    refine_bundle_with_counts(code, &streams, refinement, thread_pool, scratch, None)
+}
+
+/// A freshly recounted code already has the prefix tables, cluster
+/// populations and per-context counts for exactly these streams.
+fn refine_bundle_with_counts(
+    code: &mut OwnedEntropyCode,
+    streams: &[TokenSlice<'_>],
+    refinement: AnsRefinement,
+    thread_pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+    recounted: Option<(Vec<Histogram>, &[Histogram])>,
+) -> bool {
+    let (counts, contexts) = recounted.unzip();
     if matches!(refinement, AnsRefinement::FastNoRace) {
         return refine_ans_bundle(
             code,
-            &streams,
+            streams,
             AnsRefinement::Fast { recluster: false },
             thread_pool,
             scratch,
-            None,
+            counts,
+            contexts,
         )
         .0;
     }
-    let (prefix, prefix_counts) = prefix_alternative(code, &streams, Some(thread_pool), scratch);
+    let (prefix, prefix_counts) = if let Some(counts) = counts {
+        (prefix_from_tables(code, code.prefix_codes.clone()), counts)
+    } else {
+        prefix_alternative(code, streams, Some(thread_pool), scratch)
+    };
     let prefix_bits = coded_bits(
         &prefix,
-        &streams,
+        streams,
         &mut scratch.huffman_pool,
         Some(thread_pool),
         &prefix_counts,
     );
     let (changed, counts) = refine_ans_bundle(
         code,
-        &streams,
+        streams,
         refinement,
         thread_pool,
         scratch,
         Some(prefix_counts),
+        contexts,
     );
     if prefix_bits
         < coded_bits(
             code,
-            &streams,
+            streams,
             &mut scratch.huffman_pool,
             Some(thread_pool),
             &counts,
@@ -2397,12 +2417,13 @@ where
 }
 
 /// `code` for other tokens: the same context map, hybrid-uint configs and
-/// coding mode, with the histograms recounted and the tables rebuilt.
+/// coding mode, followed by the requested final refinement.
 /// `None` when a token no longer fits its cluster's config (the configs
 /// were chosen on the old tokens' value range).
 pub(crate) fn recount_entropy_code<'a, I>(
     code: &OwnedEntropyCode,
     streams: I,
+    refinement: AnsRefinement,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> Option<OwnedEntropyCode>
@@ -2411,37 +2432,24 @@ where
     I::Item: Into<TokenSlice<'a>>,
 {
     let streams: Vec<TokenSlice<'_>> = streams.into_iter().map(Into::into).collect();
-    let num_clusters = code.hybrid_uint_configs.len();
-    let maxima: Vec<u32> = pool
-        .steal_map(scratch, streams.len(), |i, _| {
-            let mut maxima = vec![0u32; num_clusters];
-            streams[i].iter().for_each(|token| {
-                let cluster = code.context_map[token.context as usize] as usize;
-                maxima[cluster] = maxima[cluster].max(token.value);
-            });
-            maxima
-        })
-        .into_iter()
-        .fold(vec![0u32; num_clusters], |mut acc, local| {
-            for (a, l) in acc.iter_mut().zip(local) {
-                *a = (*a).max(l);
+    // Replaced DC tokens can exceed the old hybrid alphabet. A symbol
+    // without its low token bits is monotone in the input value. Checking
+    // its entire low-bit range here is therefore equivalent to checking
+    // the maximum value per cluster, and also yields the counts for all
+    // same-configuration moves without another token walk.
+    let mut contexts = vec![Histogram::new(); code.context_map.len()];
+    for stream in &streams {
+        for token in stream.iter() {
+            let context = token.context as usize;
+            let config = code.hybrid_uint_configs[code.context_map[context] as usize];
+            let symbol = uint_encode_with_config(token.value, config).0;
+            if (symbol | ((1u32 << config.lsb_in_token) - 1)) as usize >= ALPHABET_SIZE {
+                return None;
             }
-            acc
-        });
-    for (&max_value, &config) in maxima.iter().zip(&code.hybrid_uint_configs) {
-        let max_symbol =
-            uint_encode_with_config(max_value, config).0 | ((1u32 << config.lsb_in_token) - 1);
-        if max_symbol as usize >= ALPHABET_SIZE {
-            return None;
+            contexts[context].add(symbol);
         }
     }
-    let histograms = clustered_histograms(
-        &streams,
-        &code.context_map,
-        &code.hybrid_uint_configs,
-        Some(pool),
-        scratch,
-    );
+    let histograms = sum_context_counts(code, &contexts);
     let mut recounted = entropy_code_from_histograms(
         &histograms,
         code.context_map.clone(),
@@ -2452,6 +2460,16 @@ where
         scratch,
     );
     recounted.orig_context_map = code.orig_context_map.clone();
+    if !recounted.use_prefix_code {
+        refine_bundle_with_counts(
+            &mut recounted,
+            &streams,
+            refinement,
+            pool,
+            scratch,
+            Some((histograms, &contexts)),
+        );
+    }
     Some(recounted)
 }
 
@@ -2532,9 +2550,14 @@ fn prefix_alternative(
         pool,
         scratch,
     );
-    let prefix = OwnedEntropyCode {
+    let tables = build_huffman_codes(&histograms, &mut scratch.huffman_pool);
+    (prefix_from_tables(code, tables), histograms)
+}
+
+fn prefix_from_tables(code: &OwnedEntropyCode, prefix_codes: Vec<PrefixCode>) -> OwnedEntropyCode {
+    OwnedEntropyCode {
         context_map: code.context_map.clone(),
-        prefix_codes: build_huffman_codes(&histograms, &mut scratch.huffman_pool),
+        prefix_codes,
         hybrid_uint_configs: code.hybrid_uint_configs.clone(),
         orig_context_map: code.orig_context_map.clone(),
         orig_num_contexts: code.orig_num_contexts,
@@ -2543,8 +2566,7 @@ fn prefix_alternative(
         ans_pricing_freqs: Vec::new(),
         ans_symbols: Vec::new(),
         ans_reverse_maps: Vec::new(),
-    };
-    (prefix, histograms)
+    }
 }
 
 /// The bundle's entropy-code header as written, plus its streams' payload:
@@ -2596,6 +2618,7 @@ fn refine_ans_bundle(
     thread_pool: &ThreadPool,
     scratch: &mut CoderScratch,
     initial_counts: Option<Vec<Histogram>>,
+    initial_contexts: Option<&[Histogram]>,
 ) -> (bool, Vec<Histogram>) {
     let exhaustive =
         cfg!(any(feature = "extraslow", test)) && matches!(refinement, AnsRefinement::ExtraSlow);
@@ -2634,8 +2657,12 @@ fn refine_ans_bundle(
     } else if code.hybrid_uint_configs.len() <= 1 {
         None
     } else {
-        counted = batch_context_counts(code, streams);
-        let contexts = counted.as_slice();
+        let contexts = if let Some(contexts) = initial_contexts {
+            contexts
+        } else {
+            counted = batch_context_counts(code, streams);
+            counted.as_slice()
+        };
         let counts = sum_context_counts(code, contexts);
         let proposal = propose_ans_cluster_batch(code, contexts, counts);
         // Only infer presence from a u32 total when no context can wrap.
@@ -3855,6 +3882,7 @@ pub(crate) fn finalize_default_ac(
             AnsRefinement::Fast { recluster: false },
             pool,
             scratch,
+            None,
             None,
         );
     }
@@ -5378,6 +5406,77 @@ mod ans_refinement_tests {
     }
 
     #[test]
+    fn replacement_dc_counts_match_separate_recount_and_refinement() {
+        let mut scratch = CoderScratch::lossless();
+        let pool = ThreadPool::new_lossless(if cfg!(target_family = "wasm") { 1 } else { 2 });
+        let configs = vec![
+            HybridUintConfig::DEFAULT,
+            HybridUintConfig {
+                split_exponent: 3,
+                msb_in_token: 1,
+                lsb_in_token: 2,
+            },
+        ];
+        let tokens: Vec<_> = (0..8192)
+            .map(|i| Token::new(i % 4, (i * 17) % 123))
+            .collect();
+        let streams: Vec<_> = tokens.chunks(999).map(TokenSlice::from).collect();
+        let map = vec![0, 1, 1, 0, 0];
+        let counted = clustered_histograms(&streams, &map, &configs, None, &mut scratch);
+        let mut code = code_for(&tokens, map, configs);
+        for prefix in [false, true] {
+            code.use_prefix_code = prefix;
+            for mode in [
+                AnsRefinement::Fast { recluster: false },
+                AnsRefinement::FastNoRace,
+                AnsRefinement::Slow,
+            ] {
+                let mut reference = entropy_code_from_histograms(
+                    &counted,
+                    code.context_map.clone(),
+                    code.hybrid_uint_configs.clone(),
+                    code.orig_num_contexts,
+                    prefix,
+                    &pool,
+                    &mut scratch,
+                );
+                refine_entropy_bundle(
+                    &mut reference,
+                    streams.iter().copied(),
+                    mode,
+                    &pool,
+                    &mut scratch,
+                );
+                let actual =
+                    recount_entropy_code(&code, streams.iter().copied(), mode, &pool, &mut scratch)
+                        .unwrap();
+                let header = |c: &OwnedEntropyCode| {
+                    let mut w = BitWriter::new();
+                    write_entropy_code(&c.as_ref(), &mut Vec::new(), &mut w);
+                    let len = w.bits_written();
+                    w.zero_pad_to_byte();
+                    (len, w.into_bytes())
+                };
+                assert_eq!(header(&actual), header(&reference));
+                assert_eq!(actual.ans_reverse_maps, reference.ans_reverse_maps);
+                assert_eq!(actual.ans_pricing_freqs, reference.ans_pricing_freqs);
+            }
+        }
+        // The old hybrid configuration cannot encode this residual.
+        let oversized = [Token::new(1, 1 << 24)];
+        assert!(
+            recount_entropy_code(
+                &code,
+                [&oversized[..]],
+                AnsRefinement::Slow,
+                &pool,
+                &mut scratch
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn refinement_counts_follow_the_winning_map() {
         let mut scratch = CoderScratch::lossless();
         let pool = ThreadPool::new_lossless(1);
@@ -5402,6 +5501,7 @@ mod ans_refinement_tests {
                     &pool,
                     &mut scratch,
                     Some(initial),
+                    None,
                 );
                 assert_eq!(changed, round == 0);
                 assert!(code.hybrid_uint_configs.len() > 1);
