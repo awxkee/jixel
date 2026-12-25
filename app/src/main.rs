@@ -16,9 +16,9 @@ fn main() {
     let width = image.width() as usize;
     let height = image.height() as usize;
     let cfg = EncodeConfig::default()
-        .with_lossless(true)
+        .with_lossless(false)
         .with_distance(distance)
-        .with_speed(Speed::ExtraSlow)
+        .with_speed(Speed::UltraFast)
         .with_progressive(false)
         .with_decoding_speed(DecodingSpeed::Slow)
         .with_upsampling(false)

@@ -312,6 +312,12 @@ pub(crate) static K_COEFF_ORDER_32X16: [u16; 512] = [
     414, 415, 445, 475, 505, 506, 476, 446, 447, 477, 507, 508, 478, 479, 509, 510, 511,
 ];
 
+/// AC groups from which an all-DCT8 frame codes luma and chroma apart. A
+/// smaller frame gains nothing for the second context's table cost.
+const DCT8_LUMA_CHROMA_MIN_GROUPS: usize = 16;
+/// The first chroma entry of `K_COMPACT_BLOCK_CONTEXT_MAP`.
+const FIRST_CHROMA_BLOCK_CTX: usize = 7;
+
 /// The signaled block-context layout. Fixed maps are known before writing
 /// the final tokens. Adaptive maps are chosen from fine token statistics,
 /// retaining splits and merging chroma contexts within the 16-id budget.
@@ -326,9 +332,12 @@ pub(crate) struct AcCtxPlan {
 impl AcCtxPlan {
     /// The map used directly by fixed-layout encodes and as the baseline
     /// for the adaptive plan comparison.
-    pub(crate) fn fixed(square_merges: bool) -> Self {
+    /// `num_groups` counts the frame's AC groups.
+    pub(crate) fn fixed(square_merges: bool, num_groups: usize) -> Self {
         if square_merges {
             Self::baseline()
+        } else if num_groups >= DCT8_LUMA_CHROMA_MIN_GROUPS {
+            Self::dct8_luma_chroma()
         } else {
             Self::dct8_only()
         }
@@ -366,6 +375,19 @@ impl AcCtxPlan {
         fine_to_final.fill(0);
         AcCtxPlan {
             nbc: 1,
+            fine_to_final,
+            qf_threshold: None,
+        }
+    }
+
+    /// UltraFast's all-DCT8 stream with luma apart from chroma.
+    pub(crate) fn dct8_luma_chroma() -> Self {
+        let mut fine_to_final = [0u8; K_NUM_FINE_BLOCK_CTXS];
+        for (fine, out) in fine_to_final.iter_mut().enumerate() {
+            *out = u8::from(fine / K_NUM_QF_CLASSES >= FIRST_CHROMA_BLOCK_CTX);
+        }
+        AcCtxPlan {
+            nbc: 2,
             fine_to_final,
             qf_threshold: None,
         }
@@ -666,7 +688,24 @@ mod tests {
             fine_zero_density_contexts_offset,
         };
 
-        for plan in [AcCtxPlan::fixed(false), AcCtxPlan::fixed(true)] {
+        let small = super::DCT8_LUMA_CHROMA_MIN_GROUPS - 1;
+        assert!(AcCtxPlan::fixed(false, small) == AcCtxPlan::dct8_only());
+        assert!(AcCtxPlan::fixed(false, small + 1) == AcCtxPlan::dct8_luma_chroma());
+        assert!(AcCtxPlan::fixed(true, small + 1) == AcCtxPlan::baseline());
+        // Luma strategies map to the first context and chroma to the second.
+        for (i, &base) in K_COMPACT_BLOCK_CONTEXT_MAP.iter().enumerate() {
+            let fine = usize::from(base) * super::K_NUM_QF_CLASSES;
+            let chroma = i >= K_NUM_ORDERS;
+            assert_eq!(
+                AcCtxPlan::dct8_luma_chroma().fine_to_final[fine],
+                u8::from(chroma)
+            );
+        }
+        for plan in [
+            AcCtxPlan::fixed(false, small),
+            AcCtxPlan::fixed(false, small + 1),
+            AcCtxPlan::fixed(true, small),
+        ] {
             for fine in 0..K_NUM_FINE_BLOCK_CTXS as u32 {
                 for predicted in 0..=64 {
                     let (count, _) = plan.token_contexts(predicted, fine);

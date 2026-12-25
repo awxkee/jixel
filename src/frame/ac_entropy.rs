@@ -40,6 +40,7 @@ pub(super) fn finalize_ac_entropy(
     ctx: &EncodingContext,
     scratch: &mut CoderScratch,
     pending: &mut [PendingAcGroup],
+    num_groups: usize,
     num_passes: usize,
     qf_threshold: u32,
     ans_refinement: Option<crate::entropy::AnsRefinement>,
@@ -54,7 +55,7 @@ pub(super) fn finalize_ac_entropy(
     // entropy-code headers plus payload estimates because the Shannon proxy
     // reliably overestimates what clustering-aware coding realizes.
     // When the plan is fixed, write_ac_group already emitted final context IDs.
-    let baseline = crate::ac_context::AcCtxPlan::fixed(effort.square_merges);
+    let baseline = crate::ac_context::AcCtxPlan::fixed(effort.square_merges, num_groups);
 
     let build_codes = |pending: &[PendingAcGroup],
                        num_contexts: usize,
