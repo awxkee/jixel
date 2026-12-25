@@ -108,6 +108,8 @@ pub(super) struct PendingAcGroup {
 #[derive(Clone, Copy)]
 pub(super) enum AcGroupCapture {
     None,
+    /// Retain unrounded DC without reconstructing pixels or tallying scan orders.
+    SourceDc,
     Pixels,
     #[cfg(feature = "extraslow")]
     Loop,
@@ -173,13 +175,15 @@ pub(super) fn process_ac_group(
     let qorigin_x = gx * K_GROUP_DIM_IN_BLOCKS;
     let qorigin_y = gy * K_GROUP_DIM_IN_BLOCKS;
 
-    let capture_recon = !matches!(capture, AcGroupCapture::None);
+    let capture_recon = !matches!(capture, AcGroupCapture::None | AcGroupCapture::SourceDc);
     #[cfg(feature = "extraslow")]
     let capture_loop = matches!(capture, AcGroupCapture::Loop);
     #[cfg(not(feature = "extraslow"))]
     let capture_loop = false;
     let mut local_quant_dc = Image3S::new(gwb, ghb);
-    let mut source_dc = (collect_order_stats || capture_loop).then(|| crate::group::SourceDc {
+    let save_dc =
+        collect_order_stats || capture_loop || matches!(capture, AcGroupCapture::SourceDc);
+    let mut source_dc = save_dc.then(|| crate::group::SourceDc {
         y: crate::image::Plane::new(gwb, ghb),
         b: crate::image::Plane::new(gwb, ghb),
         x: crate::image::Plane::new(gwb, ghb),

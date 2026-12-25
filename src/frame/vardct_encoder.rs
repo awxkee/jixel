@@ -1036,6 +1036,10 @@ fn encode_frame_core_inner(
     // mere presence perturbs codegen enough to shift a few borderline
     // quantizer roundings on paths that should be untouched.
     let want_order_stats = ctx.speed.effort().coeff_orders;
+    // The DC target can be corrected after quantization without another AC
+    // pass. Fast already captures the source for order selection. Fastest
+    // needs a capture even though its first AC pass is final.
+    let correct_b = ctx.coding.is_xyb() && ctx.speed.effort().dc_b_compensation && !use_dc_frame;
     // Passes before the refined one only feed statistics and token prices,
     // which describe whole coefficients: they tokenize as one pass, and only
     // the refined pass splits the coefficients across the frame's passes.
@@ -1076,6 +1080,8 @@ fn encode_frame_core_inner(
                     // Without custom orders this pass is the final quantization.
                     if want_recon && !want_order_stats {
                         AcGroupCapture::Pixels
+                    } else if correct_b && !want_order_stats {
+                        AcGroupCapture::SourceDc
                     } else {
                         AcGroupCapture::None
                     },
@@ -1127,7 +1133,7 @@ fn encode_frame_core_inner(
     // Other DC tools key on the source planes, so only a copy outlives the
     // first pass when nothing else asked for them.
     let mut epf_source_dc = None;
-    if want_recon && !want_order_stats && !use_dc_frame {
+    if want_recon && !want_order_stats && !use_dc_frame && !correct_b {
         epf_source_dc = Some(assemble_source_dc(&dc_datas, &group_coords, &dim));
         for dc in &mut dc_datas {
             dc.source_dc_b = None;
@@ -1209,7 +1215,7 @@ fn encode_frame_core_inner(
                 ctx.cfl_frame(),
             );
         }
-        if !ctx.speed.effort().chroma_dc_squeeze && !use_dc_frame {
+        if !ctx.speed.effort().chroma_dc_squeeze && !use_dc_frame && !correct_b {
             if want_recon && epf_source_dc.is_none() {
                 epf_source_dc = Some(assemble_source_dc(&dc_datas, &group_coords, &dim));
             }
@@ -1463,9 +1469,7 @@ fn encode_frame_core_inner(
     };
     // Couple B rounding to the final luma error after AC decisions are fixed.
     // Flattening and Haar selection must use that same target as well.
-    let compensate_b = ctx.coding.is_xyb()
-        && ctx.speed.effort().chroma_dc_squeeze
-        && !use_dc_frame
+    let compensate_b = correct_b
         && compensate_b_dc(
             &mut dc_datas,
             &distp,
@@ -1746,10 +1750,9 @@ fn encode_frame_core_inner(
             }
         }
     }
-    // Refit: the chroma DC rounding priced by the written tree instead of
-    // the frozen static contexts, then re-tokenized under the same tree.
+    // Price rounding under the written tree. Fast skips the earlier
+    // static-context pass and only pays for rounding when a tree won.
     if ctx.coding.is_xyb()
-        && ctx.speed.effort().dc_rdoq
         && ctx.speed.effort().dc_rdoq_refit
         && !use_dc_frame
         && !dc_entropy.ma_leaf_ctx.is_empty()
@@ -1769,11 +1772,12 @@ fn encode_frame_core_inner(
             dc_cfl,
             compensate_b,
             &rates,
+            &mut dc_entropy.dc,
             &ctx.thread_pool,
         )?;
         // Recount with the current tree after rounding. Rebuild only when
         // a new token no longer fits the incumbent's cluster configuration.
-        if changed && !dc_entropy.retokenize_and_warm(ctx, scratch, &dc_datas) {
+        if changed && !dc_entropy.warm_current_dc(ctx, scratch) {
             dc_entropy = super::dc_entropy::prepare_dc_entropy(
                 ctx,
                 scratch,

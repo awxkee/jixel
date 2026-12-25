@@ -1651,6 +1651,9 @@ pub(crate) fn write_ac_group(
                 memo.as_deref()
                     .is_some_and(|m| m.keys[c][bi] == memo_keys[c])
             });
+            // The greedy pass already maintains the final AC count as
+            // it changes levels. Reuse it when coding the full block.
+            let mut greedy_counts = [None; 3];
             let memo_hit = hit.iter().all(|&h| h);
             // A trial needs only the price of an unchanged transform. Add
             // each channel separately in token order, just as for partial hits.
@@ -2034,7 +2037,7 @@ pub(crate) fn write_ac_group(
                             y_levels_kept = true;
                             reused[1] = true;
                         } else {
-                            rdoq_block(
+                            greedy_counts[1] = rdoq_block(
                                 rdoq_channel_weights(ctx.coding)[1],
                                 prices,
                                 coeff_orders.scan_for(strategy_code, 1),
@@ -2246,7 +2249,7 @@ pub(crate) fn write_ac_group(
                             new_tails[0] = tail;
                             reused[0] = true;
                         } else {
-                            rdoq_block(
+                            greedy_counts[0] = rdoq_block(
                                 rdoq_channel_weights(ctx.coding)[0],
                                 prices,
                                 coeff_orders.scan_for(strategy_code, 0),
@@ -2348,7 +2351,7 @@ pub(crate) fn write_ac_group(
                             new_tails[2] = tail;
                             reused[2] = true;
                         } else {
-                            rdoq_block(
+                            greedy_counts[2] = rdoq_block(
                                 rdoq_channel_weights(ctx.coding)[2],
                                 prices,
                                 coeff_orders.scan_for(strategy_code, 2),
@@ -2546,6 +2549,7 @@ pub(crate) fn write_ac_group(
                         cfl: [x_factor, 1.0, b_factor],
                     };
                     let [q0, q1, q2] = &mut **quantized;
+                    greedy_counts = [None; 3];
                     p.polish(
                         ctx,
                         prices,
@@ -2660,6 +2664,12 @@ pub(crate) fn write_ac_group(
                         }
                         let total = stats.tally_nonzeros(slot, c, block);
                         subtract_llf(total, block, cx, cy)
+                    } else if pass == 0
+                        && coeff_shifts[0] == 0
+                        && let Some(count) = greedy_counts[c]
+                    {
+                        debug_assert_eq!(count, num_nonzero_except_llf(block, cx, cy));
+                        count
                     } else {
                         num_nonzero_except_llf(block, cx, cy)
                     };

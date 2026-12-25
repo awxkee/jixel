@@ -183,23 +183,40 @@ impl DcEntropy {
         scratch: &mut CoderScratch,
         dc: &[Vec<Token>],
     ) -> Option<OwnedEntropyCode> {
-        let streams = || {
-            dc.iter()
-                .map(Vec::as_slice)
-                .chain(self.meta.iter().map(Vec::as_slice))
-        };
-        let mut code =
-            crate::entropy::recount_entropy_code(&self.code, streams(), &ctx.thread_pool, scratch)?;
-        crate::entropy::refine_entropy_bundle(
-            &mut code,
-            streams(),
-            crate::entropy::AnsRefinement::Slow,
+        let streams = dc
+            .iter()
+            .map(Vec::as_slice)
+            .chain(self.meta.iter().map(Vec::as_slice));
+        crate::entropy::recount_entropy_code(
+            &self.code,
+            streams,
+            // Fast reuses this code for both the weighted-predictor race
+            // and tree-priced rounding. The incumbent is already refined
+            // for nearly the same tokens, so a same-configuration batch
+            // is within 0.02% of the full refinement at a third of its time.
+            if ctx.speed.effort().dc_rdoq {
+                crate::entropy::AnsRefinement::Slow
+            } else {
+                crate::entropy::AnsRefinement::Fast { recluster: false }
+            },
             &ctx.thread_pool,
             scratch,
-        );
-        Some(code)
+        )
     }
 
+    pub(super) fn warm_current_dc(
+        &mut self,
+        ctx: &EncodingContext,
+        scratch: &mut CoderScratch,
+    ) -> bool {
+        let Some(code) = self.warmed_code(ctx, scratch, &self.dc) else {
+            return false;
+        };
+        self.code = code;
+        true
+    }
+
+    #[cfg(feature = "extraslow")]
     pub(super) fn retokenize_and_warm(
         &mut self,
         ctx: &EncodingContext,
@@ -317,6 +334,104 @@ fn dc_wp_histogram_bits(hist: &DcPredictorScratch) -> f64 {
             .sum::<f64>();
     }
     bits
+}
+
+#[cfg(test)]
+#[test]
+fn learned_trace_tokens_include_changed_reference_planes() {
+    use super::dc_rdo::{LearnedDcRates, refine_dc_rounding_learned};
+    use crate::color_correlation::CflFrame;
+    use crate::entropy::{Histogram, build_ans_code_parts, build_entropy_code_no_cluster};
+    use crate::image::Plane;
+    use crate::ma_tree::{LearnedTree, MaNode};
+
+    // Luma changes from alternating ±1 to zero. The unchanged X levels
+    // must now use the other branch of the reference-plane split.
+    let tree = LearnedTree {
+        nodes: vec![
+            MaNode::Split {
+                prop: 16,
+                val: 0,
+                gt: 1,
+                le: 2,
+            },
+            MaNode::Leaf { pred: 0, offset: 0 },
+            MaNode::Leaf { pred: 6, offset: 0 },
+        ],
+        est_bits: 0.0,
+        flat_bits: 0.0,
+    };
+    let mut code = build_entropy_code_no_cluster(&[Token::new(0, 0)], 1, &mut Vec::new());
+    let mut hist = Histogram::new();
+    for _ in 0..128 {
+        hist.add(0);
+    }
+    for symbol in 1..16 {
+        hist.add(symbol);
+    }
+    code.ans_histograms = build_ans_code_parts(&[hist], false).0;
+    code.use_prefix_code = false;
+    code.context_map = vec![0, 0];
+    let rates = LearnedDcRates {
+        tree: &tree,
+        leaf_ctx: &[u32::MAX, 1, 0],
+        offsets: &[0, 1, 0],
+        code: &code,
+        wp_params: WpParams::DEFAULT,
+    };
+    let mut groups = [(1, 3), (17, 5), (65, 64)].map(|(w, h)| {
+        let mut dc = DcGroupData::new(w, h).unwrap();
+        dc.source_dc_x = Some(Plane::new(w, h));
+        dc.source_dc_y = Some(Plane::new(w, h));
+        dc.source_dc_b = Some(Plane::new(w, h));
+        for (i, q) in dc
+            .quant_dc
+            .plane_mut(1)
+            .as_mut_slice()
+            .iter_mut()
+            .enumerate()
+        {
+            *q = if i % 2 == 0 { 1 } else { -1 };
+        }
+        dc
+    });
+    let pool = ThreadPool::new(if cfg!(target_family = "wasm") { 1 } else { 2 });
+    let mut scratch = CoderScratch::default();
+    let mut tokenize = |groups: &[DcGroupData]| {
+        tokenize_streams_with_offsets(
+            &pool,
+            &mut scratch,
+            &dc_planes(groups),
+            &tree,
+            rates.leaf_ctx,
+            &[0, 1],
+            rates.wp_params,
+        )
+    };
+    let mut tokens = tokenize(&groups);
+    assert_eq!(tokens[0][3].context, 1);
+    let params = super::quantization::compute_distance_params(2.0);
+    for expected in [true, false] {
+        let changed = refine_dc_rounding_learned(
+            &mut groups,
+            &params,
+            0,
+            CflFrame::XYB,
+            false,
+            &rates,
+            &mut tokens,
+            &pool,
+        )
+        .unwrap();
+        assert_eq!(expected, changed);
+        assert_eq!(tokens[0][3].context, 0);
+        for (got, want) in tokens.iter().zip(tokenize(&groups)) {
+            assert_eq!(got.len(), want.len());
+            for (a, b) in got.iter().zip(want) {
+                assert_eq!((a.context, a.value), (b.context, b.value));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -582,7 +697,9 @@ pub(crate) fn prepare_dc_entropy(
         Some(crate::entropy::AnsRefinement::FastNoRace)
     } else if effort.ans_fast_refine {
         Some(crate::entropy::AnsRefinement::Fast {
-            recluster: (distance >= 3.0 && effort.ans_recluster_coarse) || effort.ans_recluster,
+            recluster: (distance >= 3.0 && effort.ans_recluster_coarse)
+                || (distance >= 2.0 && effort.ans_recluster_mid)
+                || effort.ans_recluster,
         })
     } else {
         None

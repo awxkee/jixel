@@ -79,16 +79,22 @@ effort_gates! {
     merge_busy_quads,
     /// Per-block quantizer refinement after the transform search.
     quant_refine,
+    /// The refinement's second, coarser XYB step competes on its bare cost.
+    /// Faster tiers charge it `QF_SECOND_STEP_PENALTY`: block SSIM alone
+    /// under-prices the wider interval on strong contours.
+    quant_refine_free_second_step,
     /// Pixel-chromacity X steps outside the chroma policy.
     pixel_chromacity_x,
     /// CfL slope search for YCbCr frames.
     cfl_ycbcr_rdo,
     /// Weighted DC predictor with per-context gradient fallback.
     dc_predictor_search,
+    /// Requantize B DC using the actual luma reconstruction error.
+    dc_b_compensation,
     /// Chroma DC rounding with frozen residual prices and a pooled rate check.
     dc_rdoq,
-    /// ... refined once more under the written DC tree's contexts, leaf
-    /// predictors and clustered histograms, then re-tokenized under it.
+    /// Round DC under the written tree and re-tokenize. The static-price
+    /// pass is optional since this pass reads the original source DC.
     dc_rdoq_refit,
     /// Per-image learned DC context tree raced against the static tree.
     dc_learned_tree,
@@ -119,6 +125,10 @@ effort_gates! {
     ans_prefix_race,
     /// Below `ans_recluster`: recluster at distance >= 3 during the fast refinement.
     ans_recluster_coarse,
+    /// ... and already from distance 2: on Kodak the DC streams lose
+    /// 0.3-1.0% of the file there for 4-5% of Medium's time, and nothing
+    /// measurable below it.
+    ans_recluster_mid,
     /// Rectangular, sub-8x8 (DCT4/AFV/IDENTITY) and leaf-first transform search.
     rectangles,
     /// SSIM reconstruction rerank at every distance (otherwise high quality only).
@@ -331,6 +341,7 @@ static FASTEST: Effort = Effort {
     merge_busy_quads: true,
     layout_dp_coefficient: true,
     dc_predictor_search: true,
+    dc_b_compensation: true,
     ma_dc_tree_xlite: true,
     ac_prefix_clustering: true,
     ..ULTRAFAST
@@ -342,12 +353,14 @@ static FAST: Effort = Effort {
     merge_32: true,
     merge_busy_quads: true,
     quant_refine: true,
+    dc_rdoq_refit: true,
     layout_dp_coefficient: true,
     layout_dp_unaligned: true,
     layout_crossing: true,
     pixel_chromacity_x: true,
     cfl_ycbcr_rdo: true,
     dc_predictor_search: true,
+    dc_b_compensation: true,
     dc_learned_tree: true,
     dc_wp_race: true,
     ma_dc_tree_xlite: true,
@@ -368,6 +381,8 @@ static FAST: Effort = Effort {
 };
 
 static MEDIUM: Effort = Effort {
+    quant_refine_free_second_step: true,
+    ans_recluster_mid: true,
     layout_crossing: true,
     layout_crossing_axes: true,
     cfl_rdo: true,
@@ -376,7 +391,6 @@ static MEDIUM: Effort = Effort {
     chroma_policy: true,
     fine_mosaic: true,
     dc_rdoq: true,
-    dc_rdoq_refit: true,
     dc_wp_race: true,
     ma_dc_tree_deep: true,
     chroma_dc_squeeze: true,

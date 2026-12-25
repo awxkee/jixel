@@ -679,6 +679,7 @@ pub(crate) fn adjust_quant_field(
 /// Smoothing weight of the geometric prior in the QF residual prices.
 const QF_PRICE_PRIOR_WEIGHT: f32 = 2.0;
 const QF_TRELLIS_ROUNDS: usize = 2;
+const QF_SECOND_STEP_PENALTY: f32 = 1.03;
 
 #[inline]
 fn quant_refinement_steps(distance: f32) -> usize {
@@ -721,6 +722,8 @@ fn find_quant_refinements(
     if steps == 0 {
         return;
     }
+    let penalize_second_step =
+        ctx.coding.is_xyb() && !ctx.speed.effort().quant_refine_free_second_step;
     for (bx, by, strategy) in ac_strategy.iter_first_blocks() {
         if by < y0 || by >= y1 {
             continue;
@@ -854,7 +857,11 @@ fn find_quant_refinements(
             {
                 continue;
             }
-            refinement.states[refinement.len] = (candidate, cost(candidate));
+            let mut candidate_cost = cost(candidate);
+            if penalize_second_step && candidate + 2 == current_q {
+                candidate_cost *= QF_SECOND_STEP_PENALTY;
+            }
+            refinement.states[refinement.len] = (candidate, candidate_cost);
             refinement.len += 1;
         }
         if refinement.len > 1 {
@@ -874,9 +881,14 @@ fn independent_choice(refinement: &QuantRefinement) -> u8 {
     best.0
 }
 
-/// Symbol prices (bits) of the QF residual stream: 4 contexts selected by the
+/// Lambda-weighted prices of the QF residual stream: 4 contexts selected by the
 /// previous coded value, each a smoothed empirical histogram of `chain`.
-fn qf_residual_prices(first_left: i32, chain: &[u8], prices: &mut [[f32; 512]; 4]) {
+fn qf_residual_prices(
+    first_left: i32,
+    chain: &[u8],
+    lambda_bits: f32,
+    prices: &mut [[f32; 512]; 4],
+) {
     let mut counts = [[0u32; 512]; 4];
     let mut totals = [0u32; 4];
     let mut left = first_left;
@@ -887,11 +899,16 @@ fn qf_residual_prices(first_left: i32, chain: &[u8], prices: &mut [[f32; 512]; 4
         totals[c] += 1;
         left = qf;
     }
+    // The prior is independent of the histogram. Fold the rate
+    // multiplier into each price once, before any additions.
+    static PRIOR: std::sync::LazyLock<[f32; 512]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|v| QF_PRICE_PRIOR_WEIGHT * fast_exp2(-(v as f32 + 1.0).min(100.0)))
+    });
+    let prior = &*PRIOR;
     for c in 0..4 {
         let denom = totals[c] as f32 + QF_PRICE_PRIOR_WEIGHT;
         for v in 0..512 {
-            let prior = QF_PRICE_PRIOR_WEIGHT * fast_exp2(-(v as f32 + 1.0).min(100.0));
-            prices[c][v] = -dirty_log2f((counts[c][v] as f32 + prior) / denom);
+            prices[c][v] = lambda_bits * -dirty_log2f((counts[c][v] as f32 + prior[v]) / denom);
         }
     }
 }
@@ -913,7 +930,24 @@ fn qf_trellis(
     first_left: i32,
     fixed: &[u8],
     states: &[Option<&QuantRefinement>],
-    lambda_bits: f32,
+    prices: &[[f32; 512]; 4],
+    chain: &mut [u8],
+) {
+    // Most fields have two or three choices at every block. Keep the
+    // same recurrence with constant loop bounds for those two cases.
+    let width = states.first().copied().flatten().map_or(0, |r| r.len);
+    let all = matches!(width, 2 | 3) && states.iter().all(|r| r.is_some_and(|v| v.len == width));
+    match (width, all) {
+        (3, true) => qf_trellis_width::<3>(first_left, fixed, states, prices, chain),
+        (2, true) => qf_trellis_width::<2>(first_left, fixed, states, prices, chain),
+        _ => qf_trellis_width::<0>(first_left, fixed, states, prices, chain),
+    }
+}
+
+fn qf_trellis_width<const WIDTH: usize>(
+    first_left: i32,
+    fixed: &[u8],
+    states: &[Option<&QuantRefinement>],
     prices: &[[f32; 512]; 4],
     chain: &mut [u8],
 ) {
@@ -927,20 +961,26 @@ fn qf_trellis(
             Some(r) => (r.states, r.len),
             None => ([(fixed[i], 0.0); 4], 1),
         };
+        let len = if WIDTH == 0 { len } else { WIDTH };
         let mut cost = [f32::INFINITY; 4];
-        for s in 0..len {
-            let qf = cur[s].0 as i32 - 1;
-            if i == 0 {
-                let (c, v) = qf_symbol(first_left, qf);
-                cost[s] = cur[s].1 + lambda_bits * prices[c][v];
-                continue;
+        if i == 0 {
+            for s in 0..len {
+                let (c, v) = qf_symbol(first_left, cur[s].0 as i32 - 1);
+                cost[s] = cur[s].1 + prices[c][v];
             }
-            for p in 0..prev_len {
-                let (c, v) = qf_symbol(prev_q[p] as i32 - 1, qf);
-                let total = prev_cost[p] + cur[s].1 + lambda_bits * prices[c][v];
-                if total < cost[s] {
-                    cost[s] = total;
-                    back[i][s] = p as u8;
+        } else {
+            let previous = if WIDTH == 0 { prev_len } else { WIDTH };
+            // Group by predecessor so transitions can share its context.
+            // Each destination still sees predecessors in ascending order.
+            for p in 0..previous {
+                let left = prev_q[p] as i32 - 1;
+                for s in 0..len {
+                    let (c, v) = qf_symbol(left, cur[s].0 as i32 - 1);
+                    let total = prev_cost[p] + cur[s].1 + prices[c][v];
+                    if total < cost[s] {
+                        cost[s] = total;
+                        back[i][s] = p as u8;
+                    }
                 }
             }
         }
@@ -1008,24 +1048,21 @@ fn refine_quant_field(
             );
     }
     let ac_strategy = context.ac_strategy;
-    let xsize = ac_strategy.xsize();
-    let mut slot = vec![usize::MAX; xsize * ac_strategy.ysize()];
-    let refinements: Vec<&QuantRefinement> = band_scratch[..context.bands.len()]
+    // Each band emits a raster-ordered subsequence of the first blocks.
+    // The bands cover consecutive rows, so merging those subsequences only
+    // needs a forward cursor. Skipped blocks have one fixed quantizer.
+    let mut refinements = band_scratch[..context.bands.len()]
         .iter()
         .flat_map(|band| band.quant_refinements.iter())
-        .collect();
-    for (i, r) in refinements.iter().enumerate() {
-        slot[r.by * xsize + r.bx] = i;
+        .peekable();
+    let first_blocks: Vec<_> = ac_strategy.iter_first_blocks().collect();
+    let mut fixed = Vec::with_capacity(first_blocks.len());
+    let mut states = Vec::with_capacity(first_blocks.len());
+    for &(bx, by, _) in &first_blocks {
+        fixed.push(quant_field.row(by)[bx]);
+        states.push(refinements.next_if(|r| (r.bx, r.by) == (bx, by)));
     }
-    let first_blocks: Vec<(usize, usize, u8)> = ac_strategy.iter_first_blocks().collect();
-    let fixed: Vec<u8> = first_blocks
-        .iter()
-        .map(|&(bx, by, _)| quant_field.row(by)[bx])
-        .collect();
-    let states: Vec<Option<&QuantRefinement>> = first_blocks
-        .iter()
-        .map(|&(bx, by, _)| refinements.get(slot[by * xsize + bx]).copied())
-        .collect();
+    debug_assert!(refinements.next().is_none());
     let mut chain: Vec<u8> = states
         .iter()
         .zip(&fixed)
@@ -1042,15 +1079,8 @@ fn refine_quant_field(
         );
         let mut prices = [[0.0f32; 512]; 4];
         for _ in 0..QF_TRELLIS_ROUNDS {
-            qf_residual_prices(first_left, &chain, &mut prices);
-            qf_trellis(
-                first_left,
-                &fixed,
-                &states,
-                lambda_bits,
-                &prices,
-                &mut chain,
-            );
+            qf_residual_prices(first_left, &chain, lambda_bits, &mut prices);
+            qf_trellis(first_left, &fixed, &states, &prices, &mut chain);
         }
     }
     for ((&(bx, by, strategy), &q), &old) in first_blocks.iter().zip(&chain).zip(&fixed) {
@@ -4035,6 +4065,36 @@ fn rerank_large_transforms(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn uniform_quant_field_trellis_matches_general_search_on_ties() {
+        use crate::coder_scratch::QuantRefinement;
+        for len in [2, 3] {
+            let entries: Vec<_> = (0..256)
+                .map(|i| {
+                    let q = [3u8, 6, 7, 13, 255, 14, 5][i % 7];
+                    let cost = [1.0, 1.0, 1.5, 0.5][i % 4];
+                    QuantRefinement {
+                        bx: i,
+                        by: 0,
+                        states: [(q, 1.0), (q - 1, cost), (q - 2, cost), (0, 0.0)],
+                        len,
+                    }
+                })
+                .collect();
+            let fixed: Vec<_> = entries.iter().map(|r| r.states[0].0).collect();
+            let states: Vec<_> = entries.iter().map(Some).collect();
+            for lambda in [0.0, 0.01, 0.5] {
+                let mut prices = [[0.0; 512]; 4];
+                super::qf_residual_prices(3, &fixed, lambda, &mut prices);
+                let mut expected = fixed.clone();
+                let mut actual = fixed.clone();
+                super::qf_trellis_width::<0>(3, &fixed, &states, &prices, &mut expected);
+                super::qf_trellis(3, &fixed, &states, &prices, &mut actual);
+                assert_eq!(expected, actual);
+            }
+        }
+    }
+
+    #[test]
     fn qf_trellis_resolves_small_local_gains_on_long_chains() {
         let n = 65_536;
         let refinement = crate::coder_scratch::QuantRefinement {
@@ -4047,7 +4107,7 @@ mod tests {
         let states = vec![Some(&refinement); n];
         let prices = [[0.1f32; 512]; 4];
         let mut chain = fixed.clone();
-        super::qf_trellis(13, &fixed, &states, 1.0, &prices, &mut chain);
+        super::qf_trellis(13, &fixed, &states, &prices, &mut chain);
         assert!(chain.iter().all(|&q| q == 13));
     }
 
