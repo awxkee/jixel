@@ -171,6 +171,8 @@ pub enum EncodeError {
     Jpeg(String),
     /// A caller-provided Brotli backend could not compress metadata.
     Brotli(String),
+    /// Writing encoded output to a caller-provided sink failed.
+    Io(String),
     /// The gain map sample buffer length does not match
     /// `width * height * channels`.
     GainMapSizeMismatch {
@@ -230,6 +232,7 @@ impl fmt::Display for EncodeError {
             }
             Self::Jpeg(msg) => write!(f, "JPEG transcoding failed: {msg}"),
             Self::Brotli(msg) => write!(f, "Brotli compression failed: {msg}"),
+            Self::Io(msg) => write!(f, "writing encoded output failed: {msg}"),
             Self::GainMapSizeMismatch { expected, actual } => write!(
                 f,
                 "gain map buffer size mismatch: expected {expected} samples, got {actual}"
