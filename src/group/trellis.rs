@@ -108,6 +108,9 @@ fn rdoq_candidates(ideal: f32, current: i32, restore: bool) -> ([i32; 5], usize)
 
 #[inline]
 fn rdoq_distortion_weight(window_index: usize, window_len: usize, distance: f32) -> f32 {
+    if distance <= 2.0 {
+        return 1.0;
+    }
     let scan_position = window_index as f32 / window_len.max(1) as f32;
     let strength = (distance - 2.0).clamp(0.0, 1.0);
     1.0 + strength * (1.0 - scan_position).powi(2)
@@ -133,6 +136,31 @@ fn fold_trailing_zeros(
     let mut len = scan.len();
     let mut tail = 0.0;
     let flat = weight * rdoq_distortion_weight(base_window_len, base_window_len, distance);
+    // Beyond the base window the weight is constant. At distance <= 2
+    // it is constant throughout the window. Test four levels together,
+    // then accumulate in the original order to preserve every f32 tie.
+    let flat_start = if distance <= 2.0 {
+        restore_len
+    } else {
+        restore_len.max(base_window_len)
+    };
+    while len.saturating_sub(flat_start) >= 4 {
+        let mut indices = [0; 4];
+        let mut nonzero = 0;
+        for (j, idx) in indices.iter_mut().enumerate() {
+            *idx = scan[len - 1 - j] as usize;
+            nonzero |= block[*idx];
+        }
+        if nonzero != 0 {
+            break;
+        }
+        for idx in indices {
+            let ideal = source[idx] * inv_qm[idx] * q_scaled;
+            tail += flat * ideal.powi(2);
+        }
+        len -= 4;
+    }
+    // Finish a partial group and any position-dependent weights.
     while len > restore_len {
         let i = len - 1;
         let idx = scan[i] as usize;
@@ -1873,6 +1901,46 @@ mod tests {
                     slots[..n].sort_by(|&a, &b| key(a).total_cmp(&key(b)));
                 }
                 assert_eq!(beam_order(&costs[..n]), slots[..K]);
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_zero_tail_preserves_scan_order_and_weight_transition() {
+        let scan: Vec<u32> = (0..64).map(|i| i * 13 % 64).collect();
+        let source: Vec<_> = (0..64)
+            .map(|i| ((i * 37 % 103) as f32 - 51.0) * 0.009)
+            .collect();
+        let inv_qm = [1.11; 64];
+        for distance in [0.5f32, 2.0, 2.0001, 2.75, 4.0] {
+            for len in 20..=64 {
+                for stop in 20..=len {
+                    let mut block = [0; 64];
+                    if stop > 20 {
+                        block[scan[stop - 1] as usize] = -1;
+                    }
+                    let mut expected = 0.0f32;
+                    for i in (stop..len).rev() {
+                        let idx = scan[i] as usize;
+                        let ideal = source[idx] * inv_qm[idx] * 1.09;
+                        let pos = i.min(24) as f32 / 24.0;
+                        let weight =
+                            0.83 * (1.0 + (distance - 2.0).clamp(0.0, 1.0) * (1.0 - pos).powi(2));
+                        expected += weight * ideal.powi(2);
+                    }
+                    let (n, cost) = super::fold_trailing_zeros(
+                        &scan[..len],
+                        &block,
+                        &source,
+                        &inv_qm,
+                        1.09,
+                        0.83,
+                        distance,
+                        24,
+                        20,
+                    );
+                    assert_eq!((n, cost.to_bits()), (stop, expected.to_bits()));
+                }
             }
         }
     }

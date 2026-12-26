@@ -29,45 +29,46 @@
 
 use std::arch::x86_64::*;
 
-#[target_feature(enable = "avx2")]
-unsafe fn iload(p: *const i32) -> __m256i {
-    unsafe { _mm256_loadu_si256(p.cast()) }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn istore(p: *mut i32, v: __m256i) {
-    unsafe { _mm256_storeu_si256(p.cast(), v) }
-}
-
-#[target_feature(enable = "avx2")]
-fn any(v: __m256i) -> bool {
-    _mm256_movemask_epi8(v) != 0
-}
+#[cfg(feature = "sse")]
+use crate::sse::ridge_row_sse41;
+// The AVX backend also builds with the SSE backend disabled.
+#[cfg(not(feature = "sse"))]
+#[path = "../sse/ink_layer.rs"]
+mod sse_ink_layer;
+#[cfg(not(feature = "sse"))]
+use sse_ink_layer::ridge_row_sse41;
 
 #[target_feature(enable = "avx2")]
 pub(crate) fn luma_row_avx2(rgb: &[[u8; 3]], out: &mut [u8]) {
     assert!(rgb.len() >= out.len());
     let end = out.len() / 16 * 16;
-    for (x, pixels) in rgb[..end].as_chunks::<16>().0.iter().enumerate() {
-        let x = x * 16;
-        let channels = crate::simd::sse::deinterleave_rgb8(pixels);
-        let [r, g, b] = channels.map(|v| _mm256_cvtepu8_epi16(v));
-        let y = _mm256_add_epi16(
-            _mm256_add_epi16(
-                _mm256_mullo_epi16(r, _mm256_set1_epi16(77)),
-                _mm256_mullo_epi16(g, _mm256_set1_epi16(150)),
-            ),
-            _mm256_add_epi16(
-                _mm256_mullo_epi16(b, _mm256_set1_epi16(29)),
-                _mm256_set1_epi16(128),
-            ),
-        );
-        let y = _mm256_srli_epi16::<8>(y);
+    // Shuffle RGB to RGGB. Splitting 150 into 51 + 99 makes both
+    // unsigned-byte × signed-byte dot products fit in a signed word:
+    // (77 + 51) * 255 = (99 + 29) * 255 = 32640, so maddubs never clips.
+    let weights = _mm256_set1_epi32(i32::from_le_bytes([77, 51, 99, 29]));
+    let first = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11,
+    ));
+    let last = _mm256_add_epi8(first, _mm256_set1_epi8(4));
+    let pairs = |v, mask| _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, mask), weights);
+    for (pixels, dst) in rgb[..end]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(out[..end].as_chunks_mut::<16>().0)
+    {
+        // Each 128-bit lane handles eight pixels. Overlapping loads at
+        // offsets 0 and 8 cover exactly the 24 bytes of that lane.
+        let src = pixels.as_flattened();
+        let load = |i: usize| unsafe { _mm_loadu_si128(src[i..i + 16].as_ptr().cast()) };
+        let a = _mm256_set_m128i(load(24), load(0));
+        let b = _mm256_set_m128i(load(32), load(8));
+        // The non-saturating add produces unsigned sums up to 65280.
+        let sum = _mm256_hadd_epi16(pairs(a, first), pairs(b, last));
+        let y = _mm256_srli_epi16::<8>(_mm256_add_epi16(sum, _mm256_set1_epi16(128)));
         let y = _mm_packus_epi16(_mm256_castsi256_si128(y), _mm256_extracti128_si256::<1>(y));
-
-        unsafe {
-            _mm_storeu_si128(out.as_mut_ptr().add(x).cast(), y);
-        }
+        // SAFETY: dst is a complete 16-byte chunk.
+        unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), y) };
     }
     crate::ink_layer::luma_row_scalar(&rgb[end..], &mut out[end..]);
 }
@@ -81,98 +82,6 @@ pub(crate) fn ridge_row_avx2(
     y: usize,
     out: &mut [u8],
 ) -> usize {
-    assert!(rgb.len() >= w * h && luma.len() >= w * h && out.len() >= w && y < h);
-    let mut x = y & 1;
-    let mut count = 0;
-    while x + 2 * (8 - 1) < w {
-        let positions: [[usize; 5]; 8] =
-            std::array::from_fn(|i| crate::ink_layer::ridge_positions(x + 2 * i, y, w, h));
-        let gather = |p: usize, c: Option<usize>| {
-            let v: [i32; 8] = std::array::from_fn(|i| {
-                let j = positions[i][p];
-                i32::from(c.map_or(luma[j], |c| rgb[j][c]))
-            });
-            unsafe { iload(v.as_ptr()) }
-        };
-        let mut yes = _mm256_set1_epi32(0);
-        let p = gather(0, None);
-        for (a, b) in [(1, 2), (3, 4)] {
-            let da = _mm256_sub_epi32(p, gather(a, None));
-            let db = _mm256_sub_epi32(p, gather(b, None));
-            yes = _mm256_or_si256(
-                yes,
-                _mm256_or_si256(
-                    _mm256_and_si256(
-                        _mm256_cmpgt_epi32(da, _mm256_set1_epi32(crate::ink_layer::THIN_DEV)),
-                        _mm256_cmpgt_epi32(db, _mm256_set1_epi32(crate::ink_layer::THIN_DEV)),
-                    ),
-                    _mm256_and_si256(
-                        _mm256_cmpgt_epi32(_mm256_set1_epi32(-crate::ink_layer::THIN_DEV), da),
-                        _mm256_cmpgt_epi32(_mm256_set1_epi32(-crate::ink_layer::THIN_DEV), db),
-                    ),
-                ),
-            );
-        }
-        // Preserve the scalar short circuit at vector granularity:
-        // luma ridges and flat backgrounds need no further color work.
-        if any(_mm256_sub_epi32(_mm256_set1_epi32(-1), yes)) {
-            let center: [_; 3] = std::array::from_fn(|c| gather(0, Some(c)));
-            let chroma = |d: [_; 3]| {
-                _mm256_max_epi32(
-                    _mm256_abs_epi32(_mm256_sub_epi32(d[0], d[1])),
-                    _mm256_abs_epi32(_mm256_sub_epi32(d[2], d[1])),
-                )
-            };
-            for (a, b) in [(1, 2), (3, 4)] {
-                let ac: [_; 3] =
-                    std::array::from_fn(|c| _mm256_sub_epi32(center[c], gather(a, Some(c))));
-                let possible = _mm256_and_si256(
-                    _mm256_cmpgt_epi32(chroma(ac), _mm256_set1_epi32(crate::ink_layer::THIN_DEV)),
-                    _mm256_sub_epi32(_mm256_set1_epi32(-1), yes),
-                );
-                if any(possible) {
-                    let bc: [_; 3] =
-                        std::array::from_fn(|c| _mm256_sub_epi32(center[c], gather(b, Some(c))));
-                    let mut background = _mm256_set1_epi32(-1);
-                    for c in 0..3 {
-                        background = _mm256_and_si256(
-                            background,
-                            _mm256_cmpgt_epi32(
-                                _mm256_set1_epi32(16),
-                                _mm256_abs_epi32(_mm256_sub_epi32(bc[c], ac[c])),
-                            ),
-                        );
-                    }
-                    yes = _mm256_or_si256(
-                        yes,
-                        _mm256_and_si256(
-                            possible,
-                            _mm256_and_si256(
-                                background,
-                                _mm256_cmpgt_epi32(
-                                    chroma(bc),
-                                    _mm256_set1_epi32(crate::ink_layer::THIN_DEV),
-                                ),
-                            ),
-                        ),
-                    );
-                }
-            }
-        }
-        let mut values = [0; 8];
-        unsafe {
-            istore(values.as_mut_ptr(), yes);
-        }
-        for i in 0..8 {
-            out[x + 2 * i] = u8::from(values[i] != 0);
-            count += usize::from(out[x + 2 * i]);
-        }
-        x += 2 * 8;
-    }
-    for x in (x..w).step_by(2) {
-        out[x] =
-            crate::ink_layer::ridge_pixel(rgb, luma, crate::ink_layer::ridge_positions(x, y, w, h));
-        count += usize::from(out[x]);
-    }
-    count
+    // Eight 16-bit lanes cover the same 16 pixels on both x86 backends.
+    ridge_row_sse41(rgb, luma, w, h, y, out)
 }

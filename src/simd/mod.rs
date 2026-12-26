@@ -29,6 +29,7 @@
 
 #[cfg(all(target_arch = "x86_64", feature = "avx"))]
 pub(crate) mod avx;
+pub(crate) mod dc_blur;
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
 pub(crate) mod neon;
 #[cfg(target_arch = "aarch64")]

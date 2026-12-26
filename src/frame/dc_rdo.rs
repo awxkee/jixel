@@ -43,7 +43,6 @@ use crate::dct::fmla;
 use crate::encoding_context::EncodingContext;
 use crate::entropy::{ALPHABET_SIZE, Token, f_log2, pack_signed, uint_encode};
 use crate::quant_weights::INV_DC_QUANT;
-use crate::simd::scaled_add::AddScaledFn;
 use crate::static_entropy_codes::{K_GRADIENT_CONTEXT_LUT, K_NUM_DC_CONTEXTS};
 use crate::util::{EncodeError, try_vec};
 use crate::weighted_predictor::{WpParams, WpPrediction, WpState, WpUpdate};
@@ -660,7 +659,8 @@ fn refine_channel_with_scratch(
 const X_DC_STEP_LAMBDA: f64 = 0.02;
 /// Spread, in DC blocks, of the low-pass the X DC step choice measures error
 /// through.
-const X_DC_STEP_SIGMA: f32 = 3.0;
+const X_DC_STEP_SIGMA: usize = 3;
+const X_DC_STEP_TAPS: usize = 6 * X_DC_STEP_SIGMA + 1;
 /// Finest X DC step multiplier the choice considers.
 const X_DC_STEP_FINEST: f32 = 0.5;
 /// X DC step multipliers are searched this far apart.
@@ -688,17 +688,18 @@ pub(super) fn choose_x_dc_step(
     }
     let dc_error = crate::dc_ops::selected_dc_error_row_fn();
     let quantize = ctx.quantize_dc_cfl;
-    let add_scaled = ctx.add_scaled;
     let base = dc_step[0];
-    let kernel = gaussian_kernel(X_DC_STEP_SIGMA);
-    // Cost of the X DC levels under `base * m`; `keep` receives each group's.
-    let cost = |m: f32, groups: &[DcGroupData], mut keep: Option<&mut Vec<Vec<i16>>>| -> f64 {
-        let mut price = DcPlanePrice::default();
-        let (mut levels, mut errors, mut blurred) = (Vec::new(), Vec::new(), Vec::new());
+    let kernel = x_dc_kernel();
+    let parameters = |m: f32| {
         let mut step = dc_step;
         step[0] = base * m;
         let scale = INV_DC_QUANT[0] / step[0] * distp.scale_dc;
-        let factor = dc_cfl_factor_x(step, cfl.base_x);
+        (scale, dc_cfl_factor_x(step, cfl.base_x))
+    };
+    let cost = |m: f32, groups: &[DcGroupData]| -> f64 {
+        let mut price = DcPlanePrice::default();
+        let (mut levels, mut errors, mut blurred) = (Vec::new(), Vec::new(), Vec::new());
+        let (scale, factor) = parameters(m);
         let mut distortion = 0.0f64;
         for dc in groups {
             let source = dc.source_dc_x.as_ref().unwrap();
@@ -719,11 +720,8 @@ pub(super) fn choose_x_dc_step(
                     &mut errors[y * w..][..w],
                 );
             }
-            distortion += lowpass_energy(add_scaled, &errors, w, h, &kernel, &mut blurred);
+            distortion += lowpass_energy(&errors, w, h, &kernel, &mut blurred);
             price.add(&levels, w, h, w);
-            if let Some(keep) = keep.as_deref_mut() {
-                keep.push(levels[..w * h].to_vec());
-            }
         }
         distortion + X_DC_STEP_LAMBDA * price.bits()
     };
@@ -739,7 +737,7 @@ pub(super) fn choose_x_dc_step(
     let costs = ctx
         .thread_pool
         .steal_map(scratch, multipliers.len(), |i, _| {
-            cost(multipliers[i], shared, None)
+            cost(multipliers[i], shared)
         });
     let mut best = (costs[0], 1.0f32);
     for (&m, &candidate) in multipliers.iter().zip(&costs).skip(1) {
@@ -748,12 +746,14 @@ pub(super) fn choose_x_dc_step(
         }
     }
     if best.1 != 1.0 {
-        let mut levels = Vec::with_capacity(groups.len());
-        cost(best.1, groups, Some(&mut levels));
-        for (dc, levels) in groups.iter_mut().zip(&levels) {
-            let w = dc.source_dc_x.as_ref().unwrap().xsize();
-            for (y, row) in levels.chunks_exact(w).enumerate() {
-                dc.quant_dc.plane_row_mut(0, y).copy_from_slice(row);
+        // The search already priced the winner. Only its quantized
+        // levels are needed, so write them directly into the X plane.
+        let (scale, factor) = parameters(best.1);
+        for dc in groups {
+            let source = dc.source_dc_x.as_ref().unwrap();
+            for row in 0..source.ysize() {
+                let [x, y, _] = dc.quant_dc.all_plane_rows_mut(row);
+                quantize(source.row(row), y, scale, factor, x);
             }
         }
         dc_step[0] = base * best.1;
@@ -761,14 +761,18 @@ pub(super) fn choose_x_dc_step(
     dc_step
 }
 
-/// Normalized Gaussian taps out to three spreads.
-fn gaussian_kernel(sigma: f32) -> Vec<f32> {
-    let radius = (3.0 * sigma).ceil() as i32;
-    let taps: Vec<f32> = (-radius..=radius)
-        .map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp())
-        .collect();
+/// Normalized Gaussian taps out to three standard deviations on each side.
+fn x_dc_kernel() -> [f32; X_DC_STEP_TAPS] {
+    let sigma = X_DC_STEP_SIGMA as f32;
+    let mut taps = std::array::from_fn(|j| {
+        let i = j as i32 - (X_DC_STEP_TAPS / 2) as i32;
+        (-(i * i) as f32 / (2.0 * sigma * sigma)).exp()
+    });
     let sum: f32 = taps.iter().sum();
-    taps.into_iter().map(|v| v / sum).collect()
+    for tap in &mut taps {
+        *tap /= sum;
+    }
+    taps
 }
 
 /// Index `i` reflected into `0..n`, edge samples repeated.
@@ -791,58 +795,46 @@ fn mirror(mut i: isize, n: usize) -> usize {
 
 /// Energy of a `w`×`h` plane after a separable blur by `kernel`.
 fn lowpass_energy(
-    add_scaled: AddScaledFn,
     plane: &[f32],
     w: usize,
     h: usize,
-    kernel: &[f32],
+    kernel: &[f32; X_DC_STEP_TAPS],
     tmp: &mut Vec<f32>,
 ) -> f64 {
     let n = w * h;
-    if n == 0 || kernel.is_empty() {
-        tmp.resize(n, 0.0);
-        tmp.fill(0.0);
+    if n == 0 {
+        tmp.clear();
         return 0.0;
     }
+    let filter = crate::simd::dc_blur::select(w);
     let r = kernel.len() / 2;
-    let padded_len = w + kernel.len() - 1;
-    // Reuse the plane's scratch allocation for the padded source row and
-    // vertical accumulator too. Restore its original length before returning.
-    tmp.resize(n + padded_len + w, 0.0);
-    let (horizontal, scratch) = tmp.split_at_mut(n);
-    let (padded, accum) = scratch.split_at_mut(padded_len);
+    // Mirror whole rows once. Each vertical tap can then read a contiguous
+    // span across row boundaries, even when the width is not a SIMD multiple.
+    let border = r * w;
+    tmp.resize(n + 2 * border + w + 2 * r, 0.0);
+    let (full, padded) = tmp.split_at_mut(n + 2 * border);
+    let (top, rest) = full.split_at_mut(border);
+    let (horizontal, bottom) = rest.split_at_mut(n);
     for (src, dst) in plane[..n]
         .chunks_exact(w)
         .zip(horizontal.chunks_exact_mut(w))
     {
-        let (left, rest) = padded.split_at_mut(r);
-        let (middle, right) = rest.split_at_mut(w);
-        middle.copy_from_slice(src);
-        for (i, value) in left.iter_mut().enumerate() {
-            *value = src[mirror(i as isize - r as isize, w)];
+        padded[r..r + w].copy_from_slice(src);
+        for i in 0..r {
+            let edge = mirror(i as isize, w);
+            padded[r - 1 - i] = src[edge];
+            padded[r + w + i] = src[w - 1 - edge];
         }
-        for (i, value) in right.iter_mut().enumerate() {
-            *value = src[mirror(w as isize + i as isize, w)];
-        }
-        dst.fill(0.0);
-        for (j, &tap) in kernel.iter().enumerate() {
-            add_scaled(dst, &padded[j..j + w], tap);
-        }
+        (filter.horizontal)(padded, kernel, dst);
     }
-    let mut energy = 0.0f64;
-    for y in 0..h {
-        accum.fill(0.0);
-        for (j, &tap) in kernel.iter().enumerate() {
-            let row = mirror(y as isize + j as isize - r as isize, h);
-            add_scaled(accum, &horizontal[row * w..][..w], tap);
-        }
-        energy = accum.iter().fold(energy, |sum, &value| {
-            let value = f64::from(value);
-            sum + value * value
-        });
+    for i in 0..r {
+        let edge = mirror(i as isize, h);
+        let first = edge * w;
+        let last = (h - 1 - edge) * w;
+        top[(r - 1 - i) * w..][..w].copy_from_slice(&horizontal[first..][..w]);
+        bottom[i * w..][..w].copy_from_slice(&horizontal[last..][..w]);
     }
-    tmp.truncate(n);
-    energy
+    (filter.vertical_energy)(full, kernel, w)
 }
 
 /// The rate model of a chroma DC plane under the frame's written DC tree:
@@ -1849,25 +1841,66 @@ mod tests {
     }
 
     #[test]
+    fn dc_blur_preserves_tap_and_energy_order() {
+        let kernel = x_dc_kernel();
+        let radius = (kernel.len() / 2) as isize;
+        let mut tmp = Vec::new();
+        for (w, h) in [
+            (1, 7),
+            (7, 1),
+            (8, 3),
+            (9, 4),
+            (11, 5),
+            (12, 1),
+            (13, 19),
+            (23, 11),
+            (24, 5),
+            (25, 13),
+            (64, 27),
+            (97, 33),
+            (255, 19),
+            (256, 23),
+        ] {
+            let src: Vec<f32> = (0..w * h)
+                .map(|i| ((i * 7853 % 173) as f32 - 86.0) / 173.0)
+                .collect();
+            let mut horizontal = vec![0.0f32; w * h];
+            let mut vertical = vec![0.0f32; w * h];
+            for (j, &tap) in kernel.iter().enumerate() {
+                let offset = j as isize - radius;
+                for (i, v) in horizontal.iter_mut().enumerate() {
+                    *v += tap * src[i / w * w + mirror((i % w) as isize + offset, w)];
+                }
+            }
+            for (j, &tap) in kernel.iter().enumerate() {
+                let offset = j as isize - radius;
+                for (i, v) in vertical.iter_mut().enumerate() {
+                    *v += tap * horizontal[mirror((i / w) as isize + offset, h) * w + i % w];
+                }
+            }
+            let expected = vertical.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+            let actual = lowpass_energy(&src, w, h, &kernel, &mut tmp);
+            let start = radius as usize * w;
+            assert_eq!(tmp[start..start + w * h], horizontal);
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{w}x{h}");
+        }
+    }
+
+    #[test]
     fn lowpass_keeps_offsets_and_averages_out_alternation() {
-        let add_scaled = EncodingContext::default().add_scaled;
-        let kernel = gaussian_kernel(X_DC_STEP_SIGMA);
+        let kernel = x_dc_kernel();
         assert!((kernel.iter().sum::<f32>() - 1.0).abs() < 1e-5);
         let (w, h) = (24, 20);
         let mut tmp = Vec::new();
         let flat = vec![0.5f32; w * h];
-        let energy = lowpass_energy(add_scaled, &flat, w, h, &kernel, &mut tmp);
+        let energy = lowpass_energy(&flat, w, h, &kernel, &mut tmp);
         assert!((energy - 0.25 * (w * h) as f64).abs() < 1e-3);
         let checker: Vec<f32> = (0..w * h)
             .map(|i| if (i % w + i / w) % 2 == 0 { 0.5 } else { -0.5 })
             .collect();
-        assert!(lowpass_energy(add_scaled, &checker, w, h, &kernel, &mut tmp) < 1e-3 * energy);
+        assert!(lowpass_energy(&checker, w, h, &kernel, &mut tmp) < 1e-3 * energy);
         // A single row or column mirrors onto itself.
-        assert!(
-            (lowpass_energy(add_scaled, &[0.5; 7], 7, 1, &kernel, &mut tmp) - 1.75).abs() < 1e-4
-        );
-        assert!(
-            (lowpass_energy(add_scaled, &[0.5; 7], 1, 7, &kernel, &mut tmp) - 1.75).abs() < 1e-4
-        );
+        assert!((lowpass_energy(&[0.5; 7], 7, 1, &kernel, &mut tmp) - 1.75).abs() < 1e-4);
+        assert!((lowpass_energy(&[0.5; 7], 1, 7, &kernel, &mut tmp) - 1.75).abs() < 1e-4);
     }
 }

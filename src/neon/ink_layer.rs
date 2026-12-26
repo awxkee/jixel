@@ -30,36 +30,34 @@
 use std::arch::aarch64::*;
 
 #[target_feature(enable = "neon")]
-fn any(v: int32x4_t) -> bool {
-    vmaxvq_u32(vreinterpretq_u32_s32(v)) != 0
-}
-
-#[target_feature(enable = "neon")]
-fn gt(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-    vreinterpretq_s32_u32(vcgtq_s32(a, b))
-}
-
-#[target_feature(enable = "neon")]
 pub(crate) fn luma_row_neon(rgb: &[[u8; 3]], out: &mut [u8]) {
-    assert!(rgb.len() >= out.len());
-    let end = out.len() / 16 * 16;
-    for x in (0..end).step_by(16) {
-        let uint8x16x3_t(r, g, b) = unsafe { vld3q_u8(rgb.as_ptr().add(x).cast()) };
+    let rgb = &rgb[..out.len()];
+    let block = |pixels: &[[u8; 3]; 16], dst: &mut [u8; 16]| {
+        // SAFETY: The input and output arrays hold exactly 16 pixels.
+        let uint8x16x3_t(r, g, b) = unsafe { vld3q_u8(pixels.as_ptr().cast()) };
         let part = |r, g, b| {
-            let y = vmlal_u8(
-                vmlal_u8(vmull_u8(r, vdup_n_u8(77)), g, vdup_n_u8(150)),
-                b,
-                vdup_n_u8(29),
-            );
-            vshrn_n_u16::<8>(vaddq_u16(y, vdupq_n_u16(128)))
+            let rg = vmlal_u8(vmull_u8(r, vdup_n_u8(77)), g, vdup_n_u8(150));
+            // Compute blue independently and round as we add and narrow.
+            vraddhn_u16(rg, vmull_u8(b, vdup_n_u8(29)))
         };
         let lo = part(vget_low_u8(r), vget_low_u8(g), vget_low_u8(b));
         let hi = part(vget_high_u8(r), vget_high_u8(g), vget_high_u8(b));
-        unsafe {
-            vst1q_u8(out.as_mut_ptr().add(x), vcombine_u8(lo, hi));
-        }
+        unsafe { vst1q_u8(dst.as_mut_ptr(), vcombine_u8(lo, hi)) };
+    };
+    let (blocks, tail) = rgb.as_chunks::<16>();
+    let (full, rem) = out.as_chunks_mut::<16>();
+    for (pixels, dst) in blocks.iter().zip(full) {
+        block(pixels, dst);
     }
-    crate::ink_layer::luma_row_scalar(&rgb[end..], &mut out[end..]);
+    if tail.len() <= 2 {
+        crate::ink_layer::luma_row_scalar(tail, rem);
+    } else if let (Some(pixels), Some(dst)) = (rgb.last_chunk(), out.last_chunk_mut()) {
+        // Recompute the last 16 pixels to finish a longer tail in one
+        // vector. The input and output slices end at the same pixel.
+        block(pixels, dst);
+    } else {
+        crate::ink_layer::luma_row_scalar(rgb, out);
+    }
 }
 
 #[target_feature(enable = "neon")]
@@ -71,90 +69,95 @@ pub(crate) fn ridge_row_neon(
     y: usize,
     out: &mut [u8],
 ) -> usize {
+    use crate::ink_layer::{
+        FEATURE_RADIUS as R, THIN_DEV, ridge_pixel, ridge_positions, ridge_row_scalar,
+    };
     assert!(rgb.len() >= w * h && luma.len() >= w * h && out.len() >= w && y < h);
-    let mut x = y & 1;
-    let mut count = 0;
-    while x + 2 * (4 - 1) < w {
-        let positions: [[usize; 5]; 4] =
-            std::array::from_fn(|i| crate::ink_layer::ridge_positions(x + 2 * i, y, w, h));
-        let gather = |p: usize, c: Option<usize>| {
-            let v: [i32; 4] = std::array::from_fn(|i| {
-                let j = positions[i][p];
-                i32::from(c.map_or(luma[j], |c| rgb[j][c]))
-            });
-            unsafe { vld1q_s32(v.as_ptr()) }
-        };
-        let mut yes = vdupq_n_s32(0);
-        let p = gather(0, None);
-        for (a, b) in [(1, 2), (3, 4)] {
-            let da = vsubq_s32(p, gather(a, None));
-            let db = vsubq_s32(p, gather(b, None));
-            yes = vorrq_s32(
-                yes,
-                vorrq_s32(
-                    vandq_s32(
-                        gt(da, vdupq_n_s32(crate::ink_layer::THIN_DEV)),
-                        gt(db, vdupq_n_s32(crate::ink_layer::THIN_DEV)),
-                    ),
-                    vandq_s32(
-                        gt(vdupq_n_s32(-crate::ink_layer::THIN_DEV), da),
-                        gt(vdupq_n_s32(-crate::ink_layer::THIN_DEV), db),
-                    ),
-                ),
-            );
-        }
-        // Preserve the scalar short circuit at vector granularity:
-        // luma ridges and flat backgrounds need no further color work.
-        if any(vsubq_s32(vdupq_n_s32(-1), yes)) {
-            let center: [_; 3] = std::array::from_fn(|c| gather(0, Some(c)));
-            let chroma = |d: [_; 3]| {
-                vmaxq_s32(
-                    vabsq_s32(vsubq_s32(d[0], d[1])),
-                    vabsq_s32(vsubq_s32(d[2], d[1])),
-                )
-            };
-            for (a, b) in [(1, 2), (3, 4)] {
-                let ac: [_; 3] = std::array::from_fn(|c| vsubq_s32(center[c], gather(a, Some(c))));
-                let possible = vandq_s32(
-                    gt(chroma(ac), vdupq_n_s32(crate::ink_layer::THIN_DEV)),
-                    vsubq_s32(vdupq_n_s32(-1), yes),
-                );
-                if any(possible) {
-                    let bc: [_; 3] =
-                        std::array::from_fn(|c| vsubq_s32(center[c], gather(b, Some(c))));
-                    let mut background = vdupq_n_s32(-1);
-                    for c in 0..3 {
-                        background = vandq_s32(
-                            background,
-                            gt(vdupq_n_s32(16), vabsq_s32(vsubq_s32(bc[c], ac[c]))),
-                        );
-                    }
-                    yes = vorrq_s32(
-                        yes,
-                        vandq_s32(
-                            possible,
-                            vandq_s32(
-                                background,
-                                gt(chroma(bc), vdupq_n_s32(crate::ink_layer::THIN_DEV)),
-                            ),
-                        ),
-                    );
-                }
-            }
-        }
-        let mut values = [0; 4];
-        unsafe {
-            vst1q_s32(values.as_mut_ptr(), yes);
-        }
-        for i in 0..4 {
-            out[x + 2 * i] = u8::from(values[i] != 0);
-            count += usize::from(out[x + 2 * i]);
-        }
-        x += 2 * 4;
+    // The first interior sample must have the checkerboard parity of this row.
+    let start = if y % 2 == R % 2 { R } else { R + 1 };
+    let len = w.saturating_sub(start + R) / 16 * 16;
+    if len == 0 {
+        return ridge_row_scalar(rgb, luma, w, h, y, out);
     }
-    for x in (x..w).step_by(2) {
-        out[x] =
-            crate::ink_layer::ridge_pixel(rgb, luma, crate::ink_layer::ridge_positions(x, y, w, h));
+    // All five taps advance together. Check their spans once, including
+    // the reflected vertical rows, then work on complete blocks.
+    let tap = |at: usize| {
+        (
+            rgb[at..at + len].as_chunks::<16>().0,
+            luma[at..at + len].as_chunks::<16>().0,
+        )
+    };
+    let [p, left, right, above, below] = ridge_positions(start, y, w, h);
+    let p = tap(p);
+    let (left, right) = (tap(left), tap(right));
+    let (above, below) = (tap(above), tap(below));
+    // Widen the even bytes of a 16-pixel load to eight signed lanes.
+    let even = |v| {
+        let pairs = vreinterpretq_u16_u8(v);
+        vreinterpretq_s16_u16(if cfg!(target_endian = "little") {
+            vandq_u16(pairs, vdupq_n_u16(255))
+        } else {
+            vshrq_n_u16::<8>(pairs)
+        })
+    };
+    // SAFETY: Each array covers a complete unaligned load.
+    let lum = |block: &[u8; 16]| unsafe { vld1q_u8(block.as_ptr()) };
+    let color = |block: &[[u8; 3]; 16]| {
+        let uint8x16x3_t(r, g, b) = unsafe { vld3q_u8(block.as_ptr().cast()) };
+        [even(r), even(g), even(b)]
+    };
+    // Reuse the center's R-G and B-G across all four neighbors.
+    // Each difference is in [-255, 255], so deviations fit in 16 bits.
+    let chroma = |[r, g, b]: [int16x8_t; 3]| [vsubq_s16(r, g), vsubq_s16(b, g)];
+    let dev = |[r, b]: [int16x8_t; 2], neighbor| {
+        let [nr, nb] = chroma(neighbor);
+        vmaxq_s16(vabdq_s16(r, nr), vabdq_s16(b, nb))
+    };
+    let limit = vdupq_n_u8(THIN_DEV as u8);
+    let sampled = vzip1q_u8(vdupq_n_u8(255), vdupq_n_u8(0));
+    let ones = vzip1q_u8(vdupq_n_u8(1), vdupq_n_u8(0));
+    let mut counts = vdupq_n_u64(0);
+    for (i, dst) in out[start..start + len]
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let center = chroma(color(&p.0[i]));
+        let light = lum(&p.1[i]);
+        // Saturating the bounds is exact for strict comparisons with bytes.
+        let lower = vqsubq_u8(light, limit);
+        let upper = vqaddq_u8(light, limit);
+        let mut mask = vdupq_n_u8(0);
+        for (a, b) in [(left, right), (above, below)] {
+            let (la, lb) = (lum(&a.1[i]), lum(&b.1[i]));
+            let high = vcltq_u8(vmaxq_u8(la, lb), lower);
+            let low = vcgtq_u8(vminq_u8(la, lb), upper);
+            mask = vorrq_u8(mask, vorrq_u8(high, low));
+
+            let (first, second) = (color(&a.0[i]), color(&b.0[i]));
+            let diff = |i: usize| vabdq_s16(first[i], second[i]);
+            let near = vcltq_s16(
+                vmaxq_s16(diff(0), vmaxq_s16(diff(1), diff(2))),
+                vdupq_n_s16(16),
+            );
+            let both = vminq_s16(dev(center, first), dev(center, second));
+            let far = vcgtq_s16(both, vdupq_n_s16(THIN_DEV as i16));
+            mask = vorrq_u8(mask, vreinterpretq_u8_u16(vandq_u16(near, far)));
+        }
+        // The chroma mask covers both bytes in each lane. Only the
+        // even bytes correspond to samples in the luma mask.
+        let flags = vandq_u8(mask, ones);
+        counts = vpadalq_u32(counts, vpaddlq_u16(vpaddlq_u8(flags)));
+        // SAFETY: dst is a full 16-byte chunk. Preserve unsampled bytes.
+        unsafe {
+            let old = vld1q_u8(dst.as_ptr());
+            vst1q_u8(dst.as_mut_ptr(), vbslq_u8(sampled, flags, old));
+        }
+    }
+    let mut count = vaddvq_u64(counts) as usize;
+    for x in (y & 1..start).step_by(2).chain((start + len..w).step_by(2)) {
+        out[x] = ridge_pixel(rgb, luma, ridge_positions(x, y, w, h));
         count += usize::from(out[x]);
     }
     count

@@ -32,21 +32,7 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-#[target_feature(enable = "sse4.1")]
-unsafe fn iload(p: *const i32) -> __m128i {
-    unsafe { _mm_loadu_si128(p.cast()) }
-}
-
-#[target_feature(enable = "sse4.1")]
-unsafe fn istore(p: *mut i32, v: __m128i) {
-    unsafe { _mm_storeu_si128(p.cast(), v) }
-}
-
-#[target_feature(enable = "sse4.1")]
-fn any(v: __m128i) -> bool {
-    _mm_movemask_epi8(v) != 0
-}
-
+#[cfg(feature = "sse")]
 #[target_feature(enable = "sse4.1")]
 pub(crate) fn luma_row_sse41(rgb: &[[u8; 3]], out: &mut [u8]) {
     assert!(rgb.len() >= out.len());
@@ -81,6 +67,7 @@ pub(crate) fn luma_row_sse41(rgb: &[[u8; 3]], out: &mut [u8]) {
     crate::ink_layer::luma_row_scalar(&rgb[end..], &mut out[end..]);
 }
 
+#[inline]
 #[target_feature(enable = "sse4.1")]
 pub(crate) fn ridge_row_sse41(
     rgb: &[[u8; 3]],
@@ -90,97 +77,76 @@ pub(crate) fn ridge_row_sse41(
     y: usize,
     out: &mut [u8],
 ) -> usize {
+    use crate::ink_layer::{FEATURE_RADIUS as R, THIN_DEV, ridge_pixel, ridge_positions};
     assert!(rgb.len() >= w * h && luma.len() >= w * h && out.len() >= w && y < h);
     let mut x = y & 1;
     let mut count = 0;
-    while x + 2 * (4 - 1) < w {
-        let positions: [[usize; 5]; 4] =
-            std::array::from_fn(|i| crate::ink_layer::ridge_positions(x + 2 * i, y, w, h));
-        let gather = |p: usize, c: Option<usize>| {
-            let v: [i32; 4] = std::array::from_fn(|i| {
-                let j = positions[i][p];
-                i32::from(c.map_or(luma[j], |c| rgb[j][c]))
-            });
-            unsafe { iload(v.as_ptr()) }
-        };
-        let mut yes = _mm_set1_epi32(0);
-        let p = gather(0, None);
-        for (a, b) in [(1, 2), (3, 4)] {
-            let da = _mm_sub_epi32(p, gather(a, None));
-            let db = _mm_sub_epi32(p, gather(b, None));
-            yes = _mm_or_si128(
-                yes,
+    while x < R.min(w) {
+        out[x] = ridge_pixel(rgb, luma, ridge_positions(x, y, w, h));
+        count += usize::from(out[x]);
+        x += 2;
+    }
+    let limit = _mm_set1_epi16(THIN_DEV as i16);
+    // Each low byte is one of the eight samples, already at a 16-bit stride.
+    let even = |v| _mm_and_si128(v, _mm_set1_epi16(255));
+    // Each unaligned load covers exactly 16 pixels of the checked slice.
+    let lum = |at: usize| even(unsafe { _mm_loadu_si128(luma[at..at + 16].as_ptr().cast()) });
+    let color = |at: usize| {
+        let pixels = rgb[at..].first_chunk::<16>().unwrap();
+        crate::simd::sse::deinterleave_rgb8(pixels).map(even)
+    };
+    // Channel differences are at most 255 in magnitude, chroma differences 510.
+    let chroma = |a: [__m128i; 3], b: [__m128i; 3]| {
+        let dg = _mm_sub_epi16(a[1], b[1]);
+        let dr = _mm_sub_epi16(a[0], b[0]);
+        let db = _mm_sub_epi16(a[2], b[2]);
+        let diff = |x| _mm_abs_epi16(_mm_sub_epi16(x, dg));
+        _mm_cmpgt_epi16(_mm_max_epi16(diff(dr), diff(db)), limit)
+    };
+    // The outermost horizontal tap must fit a full load. Vertical taps
+    // use the same reflected rows as the scalar path for all eight lanes.
+    while x + 16 + R <= w {
+        let [p, left, right, above, below] = ridge_positions(x, y, w, h);
+        let center = color(p);
+        let light = lum(p);
+        let mut mask = _mm_setzero_si128();
+        for (a, b) in [(left, right), (above, below)] {
+            let (la, lb) = (lum(a), lum(b));
+            let high = _mm_cmpgt_epi16(_mm_sub_epi16(light, _mm_max_epi16(la, lb)), limit);
+            let low = _mm_cmpgt_epi16(_mm_sub_epi16(_mm_min_epi16(la, lb), light), limit);
+            mask = _mm_or_si128(mask, _mm_or_si128(high, low));
+
+            let first = color(a);
+            let first_chroma = chroma(center, first);
+            if _mm_testz_si128(first_chroma, first_chroma) != 0 {
+                continue;
+            }
+            let second = color(b);
+            let diff = |i: usize| _mm_abs_epi16(_mm_sub_epi16(first[i], second[i]));
+            let near = _mm_cmpgt_epi16(
+                _mm_set1_epi16(16),
+                _mm_max_epi16(diff(0), _mm_max_epi16(diff(1), diff(2))),
+            );
+            let both = _mm_and_si128(first_chroma, chroma(center, second));
+            mask = _mm_or_si128(mask, _mm_and_si128(near, both));
+        }
+        count += (_mm_movemask_epi8(mask).count_ones() / 2) as usize;
+        let dst = out[x..x + 16].as_mut_ptr().cast();
+        // Keep the eight unsampled bytes untouched.
+        unsafe {
+            let old = _mm_loadu_si128(dst);
+            _mm_storeu_si128(
+                dst,
                 _mm_or_si128(
-                    _mm_and_si128(
-                        _mm_cmpgt_epi32(da, _mm_set1_epi32(crate::ink_layer::THIN_DEV)),
-                        _mm_cmpgt_epi32(db, _mm_set1_epi32(crate::ink_layer::THIN_DEV)),
-                    ),
-                    _mm_and_si128(
-                        _mm_cmpgt_epi32(_mm_set1_epi32(-crate::ink_layer::THIN_DEV), da),
-                        _mm_cmpgt_epi32(_mm_set1_epi32(-crate::ink_layer::THIN_DEV), db),
-                    ),
+                    _mm_andnot_si128(_mm_set1_epi16(255), old),
+                    _mm_srli_epi16::<15>(mask),
                 ),
             );
         }
-        // Preserve the scalar short circuit at vector granularity:
-        // luma ridges and flat backgrounds need no further color work.
-        if any(_mm_sub_epi32(_mm_set1_epi32(-1), yes)) {
-            let center: [_; 3] = std::array::from_fn(|c| gather(0, Some(c)));
-            let chroma = |d: [_; 3]| {
-                _mm_max_epi32(
-                    _mm_abs_epi32(_mm_sub_epi32(d[0], d[1])),
-                    _mm_abs_epi32(_mm_sub_epi32(d[2], d[1])),
-                )
-            };
-            for (a, b) in [(1, 2), (3, 4)] {
-                let ac: [_; 3] =
-                    std::array::from_fn(|c| _mm_sub_epi32(center[c], gather(a, Some(c))));
-                let possible = _mm_and_si128(
-                    _mm_cmpgt_epi32(chroma(ac), _mm_set1_epi32(crate::ink_layer::THIN_DEV)),
-                    _mm_sub_epi32(_mm_set1_epi32(-1), yes),
-                );
-                if any(possible) {
-                    let bc: [_; 3] =
-                        std::array::from_fn(|c| _mm_sub_epi32(center[c], gather(b, Some(c))));
-                    let mut background = _mm_set1_epi32(-1);
-                    for c in 0..3 {
-                        background = _mm_and_si128(
-                            background,
-                            _mm_cmpgt_epi32(
-                                _mm_set1_epi32(16),
-                                _mm_abs_epi32(_mm_sub_epi32(bc[c], ac[c])),
-                            ),
-                        );
-                    }
-                    yes = _mm_or_si128(
-                        yes,
-                        _mm_and_si128(
-                            possible,
-                            _mm_and_si128(
-                                background,
-                                _mm_cmpgt_epi32(
-                                    chroma(bc),
-                                    _mm_set1_epi32(crate::ink_layer::THIN_DEV),
-                                ),
-                            ),
-                        ),
-                    );
-                }
-            }
-        }
-        let mut values = [0; 4];
-        unsafe {
-            istore(values.as_mut_ptr(), yes);
-        }
-        for i in 0..4 {
-            out[x + 2 * i] = u8::from(values[i] != 0);
-            count += usize::from(out[x + 2 * i]);
-        }
-        x += 2 * 4;
+        x += 16;
     }
     for x in (x..w).step_by(2) {
-        out[x] =
-            crate::ink_layer::ridge_pixel(rgb, luma, crate::ink_layer::ridge_positions(x, y, w, h));
+        out[x] = ridge_pixel(rgb, luma, ridge_positions(x, y, w, h));
         count += usize::from(out[x]);
     }
     count

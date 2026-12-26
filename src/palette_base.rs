@@ -97,38 +97,66 @@ fn tiles(
     const { assert!(SLOTS.is_power_of_two() && SLOTS >= RICH_COLORS) };
     let mut keys = [0u32; SLOTS];
     let mut tag = 0u32;
+    let mut next_tag = |keys: &mut [u32; SLOTS]| {
+        tag = tag.wrapping_add(1 << 24);
+        if tag == 0 {
+            keys.fill(0);
+            tag = 1 << 24;
+        }
+        tag
+    };
+    let slot_of = |color: u32| (color.wrapping_mul(0x9e37_79b9) >> (32 - SLOTS.ilog2())) as usize;
     for (ty, row) in kinds.chunks_exact_mut(tw).enumerate() {
         let rows = ty * TILE..((ty + 1) * TILE).min(height);
         'tiles: for (tx, tile) in row.iter_mut().enumerate() {
             let columns = tx * TILE..((tx + 1) * TILE).min(width);
-            tag = tag.wrapping_add(1 << 24);
-            if tag == 0 {
-                keys.fill(0);
-                tag = 1 << 24;
-            }
-            let mut distinct = 0;
-            for y in rows.clone() {
-                let row = &pixels[y * width..][columns.clone()];
-                // A repeated row adds no colors. Count fill coverage
-                // separately below, including every repeated pixel.
-                if y > rows.start && row == &pixels[(y - 1) * width..][columns.clone()] {
-                    continue;
-                }
+            // An adjacent repeated row contributes no new colors. Fill
+            // coverage below still includes every repeated pixel.
+            let tile_rows = || {
+                rows.clone().filter_map(|y| {
+                    let row = &pixels[y * width..][columns.clone()];
+                    (y == rows.start || row != &pixels[(y - 1) * width..][columns.clone()])
+                        .then_some(row)
+                })
+            };
+
+            // Occupied slots are a lower bound on distinct colors. Each
+            // first occurrence changes its slot, so changes give an upper
+            // bound even when colliding colors evict one another.
+            let tag = next_tag(&mut keys);
+            let (mut lower, mut upper) = (0, 0);
+            for row in tile_rows() {
                 for &pixel in row {
                     let color = key(pixel) | tag;
-                    let mut slot =
-                        (color.wrapping_mul(0x9e37_79b9) >> (32 - SLOTS.ilog2())) as usize;
-                    while keys[slot] != color {
-                        if keys[slot] >> 24 != tag >> 24 {
-                            keys[slot] = color;
-                            distinct += 1;
-                            if distinct == RICH_COLORS {
-                                *tile = Tile::Rich;
-                                continue 'tiles;
+                    let old = std::mem::replace(&mut keys[slot_of(color)], color);
+                    lower += usize::from(old >> 24 != tag >> 24);
+                    upper += usize::from(old != color);
+                }
+                if lower >= RICH_COLORS {
+                    *tile = Tile::Rich;
+                    continue 'tiles;
+                }
+            }
+            // Only ambiguous tiles need an exact count with linear probing.
+            if upper >= RICH_COLORS {
+                let tag = next_tag(&mut keys);
+                let mut distinct = 0;
+                for row in tile_rows() {
+                    for &pixel in row {
+                        let color = key(pixel) | tag;
+                        let mut slot = slot_of(color);
+                        while keys[slot] != color {
+                            if keys[slot] >> 24 != tag >> 24 {
+                                keys[slot] = color;
+                                distinct += 1;
+                                if distinct == RICH_COLORS {
+                                    *tile = Tile::Rich;
+                                    continue 'tiles;
+                                }
+                                break;
                             }
-                            break;
+                            slot = (slot + 1) & (SLOTS - 1);
                         }
-                        slot = (slot + 1) & (SLOTS - 1);
                     }
                 }
             }
@@ -451,8 +479,8 @@ mod tests {
 
     #[test]
     fn tile_tags_restart_before_reusing_the_first_tag() {
-        // The 256th tile reuses the first tag. Stale entries would
-        // leave the repeated pattern below the rich-color threshold.
+        // Each tile consumes one or two tags. Reusing a tag without
+        // clearing stale keys could hide colors in a repeated pattern.
         let width = TILE * 256;
         let pixels: Vec<_> = (0..width * TILE)
             .map(|i| noise((i % TILE + i / width * TILE) % RICH_COLORS))
@@ -475,6 +503,13 @@ mod tests {
                 }
             }
         }
+        // Alternate two colliding colors. Every pixel changes its slot,
+        // but even after a full tile the distinct count is just two.
+        let repeated: Vec<_> = (0..TILE * TILE)
+            .map(|i| colors[1 + (i + i / TILE) % 2])
+            .collect();
+        assert!(tiles(&repeated, None, TILE, TILE).0 == [Tile::Page]);
+
         let width = TILE + 5;
         for n in [1, RICH_COLORS - 1, RICH_COLORS] {
             let pixels: Vec<_> = (0..TILE)
