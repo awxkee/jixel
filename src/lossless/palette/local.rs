@@ -48,8 +48,8 @@ use super::super::predictor::{
 };
 use super::super::{GROUP_DIM, GroupLayout};
 use super::global::{
-    ColorMap, cooccurrence_chain_path, improve_chain_tour, index_cooccurrence, index_cost_rows,
-    order_of_path,
+    ColorMap, FAST_TOUR_OR_OPT_SEGMENT, TOUR_OR_OPT_SEGMENT, cooccurrence_chain_path,
+    improve_chain_tour, index_cooccurrence, index_cost_rows, order_of_path,
 };
 use super::{visit_group_colors, write_palette_transform};
 use crate::bit_writer::BitWriter;
@@ -84,6 +84,47 @@ pub(in crate::lossless) fn local_palette_coverage_is_sufficient(
 ) -> bool {
     palette_pixels.saturating_mul(LOCAL_PALETTE_MIN_COVERAGE_DEN)
         >= total_pixels.saturating_mul(LOCAL_PALETTE_MIN_COVERAGE_NUM)
+}
+
+/// Rows between the ones `local_palette_candidate_pixels` reads.
+const CANDIDATE_ROW_STEP: usize = 8;
+
+/// An upper bound on the pixels in groups that could take a local palette:
+/// a group counts unless a sample of its rows already holds more colors
+/// than a palette may.
+pub(in crate::lossless) fn local_palette_candidate_pixels(
+    linear: &Image3Si,
+    num_color: usize,
+    xsize: usize,
+    ysize: usize,
+    xsize_groups: usize,
+    ysize_groups: usize,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> usize {
+    pool.steal_map(scratch, xsize_groups * ysize_groups, |group_index, _| {
+        let x0 = group_index % xsize_groups * GROUP_DIM;
+        let y0 = group_index / xsize_groups * GROUP_DIM;
+        let w = GROUP_DIM.min(xsize - x0);
+        let h = GROUP_DIM.min(ysize - y0);
+        let mut seen = ColorMap::<()>::with_capacity_and_hasher(
+            FLAT_LOCAL_PALETTE_MAX_COLORS + 1,
+            Default::default(),
+        );
+        let mut previous = None;
+        let few = (0..h).step_by(CANDIDATE_ROW_STEP).all(|y| {
+            visit_group_colors(linear, None, num_color, xsize, x0, y0 + y, w, 1, |color| {
+                if previous != Some(color) {
+                    seen.entry(color).or_insert(());
+                    previous = Some(color);
+                }
+                seen.len() <= FLAT_LOCAL_PALETTE_MAX_COLORS
+            })
+        });
+        if few { w * h } else { 0 }
+    })
+    .into_iter()
+    .sum()
 }
 
 #[derive(Clone)]
@@ -328,7 +369,15 @@ fn local_palette_is_better(
     scratch: &mut CoderScratch,
 ) -> Option<(LocalPaletteGroup, SqueezePredictorCost)> {
     let nb_chans = num_color + usize::from(alpha.is_some());
-    let orders = local_palette_order_candidates(&palette);
+    let fast = matches!(speed, crate::Speed::UltraFast | crate::Speed::Fastest);
+    let orders = local_palette_order_candidates(
+        &palette,
+        if fast {
+            FAST_TOUR_OR_OPT_SEGMENT
+        } else {
+            TOUR_OR_OPT_SEGMENT
+        },
+    );
     let (palette, price) = race_local_palette_orders(
         palette,
         orders,
@@ -341,6 +390,13 @@ fn local_palette_is_better(
         scratch,
     );
 
+    // UltraFast takes the palette of every group that has one: pricing the
+    // plain channels as well is a tenth of its palette frames and changes
+    // 0.01 % of their bytes. Fastest keeps the comparison (a line-art page
+    // grew 5 % without it).
+    if speed == crate::Speed::UltraFast {
+        return Some((palette, price.index_cost));
+    }
     let plain_predictors: Vec<u32> = if speed.effort().predictor_search {
         (0..nb_chans)
             .map(|chan| {
@@ -553,6 +609,7 @@ pub(in crate::lossless) fn build_local_palette_group_limited(
 /// image, which a color sort cannot know.
 pub(in crate::lossless) fn local_palette_order_candidates(
     group: &LocalPaletteGroup,
+    or_opt_segment: usize,
 ) -> Vec<Vec<i32>> {
     let n = group.nb_colors;
     if n < 3 {
@@ -566,7 +623,7 @@ pub(in crate::lossless) fn local_palette_order_candidates(
     }
     let cooc = index_cooccurrence(&group.indices, group.w, group.h, n);
     let chain = cooccurrence_chain_path(&cooc);
-    let tour = improve_chain_tour(&cooc, chain.clone());
+    let tour = improve_chain_tour(&cooc, chain.clone(), or_opt_segment);
     let mut orders = vec![order_of_path(&chain)];
     if tour != chain {
         orders.push(order_of_path(&tour));
@@ -598,7 +655,7 @@ pub(in crate::lossless) fn ordered_local_palette(
     group: &LocalPaletteGroup,
 ) -> Option<LocalPaletteGroup> {
     let n = group.nb_colors;
-    let orders = local_palette_order_candidates(group);
+    let orders = local_palette_order_candidates(group, TOUR_OR_OPT_SEGMENT);
     if orders.is_empty() {
         return None;
     }
@@ -1024,4 +1081,50 @@ pub(in crate::lossless) fn try_encode_local_palette_multi_group(
     writer.append_byte_aligned(&mut sections);
     writer.zero_pad_to_byte();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_pixels_bound_the_groups_a_palette_could_take() {
+        // Left group: two colors. Right group: a new color at every pixel.
+        // Bottom-left group: many colors, but only on rows the probe skips.
+        let (w, h) = (2 * GROUP_DIM, GROUP_DIM + 16);
+        let mut image = Image3Si::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x >= GROUP_DIM {
+                    (x + y * w) as i32
+                } else if y >= GROUP_DIM && y % CANDIDATE_ROW_STEP != 0 {
+                    (x * 7 + y) as i32
+                } else {
+                    (x / 64 % 2) as i32
+                };
+                for c in 0..3 {
+                    image.plane_row_mut(c, y)[x] = v >> (8 * c);
+                }
+            }
+        }
+        let pool = ThreadPool::new_lossless(1);
+        let candidates = local_palette_candidate_pixels(
+            &image,
+            3,
+            w,
+            h,
+            2,
+            2,
+            &pool,
+            &mut CoderScratch::lossless(),
+        );
+        assert_eq!(candidates, GROUP_DIM * GROUP_DIM + GROUP_DIM * 16);
+        // The exact builder takes the first group and rejects the third.
+        let exact = |x0, y0, gh| {
+            build_local_palette_group(&image, None, 3, w, x0, y0, GROUP_DIM, gh).is_some()
+        };
+        assert!(exact(0, 0, GROUP_DIM));
+        assert!(!exact(GROUP_DIM, 0, GROUP_DIM));
+        assert!(!exact(0, GROUP_DIM, 16));
+    }
 }

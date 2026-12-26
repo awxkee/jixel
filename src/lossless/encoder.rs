@@ -564,6 +564,9 @@ impl<'a> CoreFrame<'a> {
         {
             return None;
         }
+        if !self.grid.single_group() && self.photo_bypasses_palettes(pool, scratch) {
+            return None;
+        }
         let mut palette_writer = BitWriter::new();
         let applies = if self.grid.single_group() {
             try_encode_palette_single_group(
@@ -630,6 +633,43 @@ impl<'a> CoreFrame<'a> {
         }
         writer.append(&palette_writer);
         Some(false)
+    }
+
+    /// Whether a multi-group frame skips step 1 for the photo coder. One
+    /// accepted group palette codes the whole frame through the palette
+    /// frame's general coder
+    fn photo_bypasses_palettes(&self, pool: &ThreadPool, scratch: &mut CoderScratch) -> bool {
+        if !matches!(
+            self.settings.speed,
+            crate::Speed::UltraFast | crate::Speed::Fastest
+        ) || !self.regular_rgb8()
+        {
+            return false;
+        }
+        // The planes before any transform search (YCoCg, type 6) classify
+        // the frame as well as the ones it will be coded under.
+        let probe = FlatCoder::new(
+            self,
+            self.ycocg,
+            6,
+            self.default_layout(),
+            &[fixed_predictor(self.use_wp); 4],
+            WpParams::DEFAULT,
+        );
+        if !probe.photo(pool) {
+            return false;
+        }
+        let candidates = super::palette::local_palette_candidate_pixels(
+            self.ycocg,
+            self.num_color,
+            self.xsize,
+            self.ysize,
+            self.grid.x_groups,
+            self.grid.y_groups,
+            pool,
+            scratch,
+        );
+        candidates * 2 < self.xsize * self.ysize
     }
 
     /// Whether a gray frame tries step 1's palettes. Not beside the learned

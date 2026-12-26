@@ -553,6 +553,9 @@ pub(crate) fn prepare_dc_entropy(
         })
         .sum();
     let ma_budget = ma_dc_budget(effort).filter(|budget| dc_samples >= budget.min_samples);
+    // UltraFast codes the DC through a fixed gradient grid: no weighted
+    // predictor, no tree search and no legacy token streams.
+    let grid_dc = ctx.speed == crate::Speed::UltraFast && !use_dc_frame;
     let ma_refinement = if ctx.speed == crate::Speed::Fastest {
         crate::entropy::AnsRefinement::Fast { recluster: true }
     } else {
@@ -561,7 +564,7 @@ pub(crate) fn prepare_dc_entropy(
     // A successful large MA arm needs the metadata, but never the legacy DC
     // streams. Build those on demand if the MA arm fails.
     let defer_legacy_dc =
-        !use_dc_frame && dc_samples >= MA_ARM_ALONE_SAMPLES && ma_budget.is_some();
+        grid_dc || (!use_dc_frame && dc_samples >= MA_ARM_ALONE_SAMPLES && ma_budget.is_some());
     let legacy_predictor = if dc_predictor_search {
         &DC_PREDICTOR_WEIGHTED
     } else {
@@ -604,7 +607,7 @@ pub(crate) fn prepare_dc_entropy(
             group,
             &mut props,
             epf_sharpness,
-            effort.dc_learned_tree && !use_dc_frame,
+            grid_dc || (effort.dc_learned_tree && !use_dc_frame),
         );
         (meta, props)
     };
@@ -704,6 +707,20 @@ pub(crate) fn prepare_dc_entropy(
     } else {
         None
     };
+
+    if grid_dc {
+        return grid_dc_entropy(
+            ctx,
+            scratch,
+            dc_datas,
+            num_dc_groups,
+            dc_samples,
+            meta_tokens_per_group,
+            &meta_props_per_group,
+            ans_refinement,
+            wp_params,
+        );
+    }
 
     // Arm C: the DC side learned over the full modular property set and
     // every predictor, as the lossless path does. Above a few DC samples it
@@ -1050,6 +1067,77 @@ pub(crate) fn prepare_dc_entropy(
         ma_tree: learned_ma_tree,
         ma_leaf_ctx: ma_leaf_map.0,
         ma_offsets: ma_leaf_map.1,
+    }
+}
+
+/// The DC entropy of a fixed gradient grid (`dc_grid`): the grid's tree
+/// grafted onto the static metadata side, tokens counted while they are
+/// made, and a code clustered from those counts.
+#[allow(clippy::too_many_arguments)]
+fn grid_dc_entropy(
+    ctx: &EncodingContext,
+    scratch: &mut CoderScratch,
+    dc_datas: &[DcGroupData],
+    num_dc_groups: usize,
+    dc_samples: usize,
+    meta_tokens: Vec<Vec<Token>>,
+    meta_props: &[Vec<crate::dc_tree::DcProp>],
+    refinement: Option<crate::entropy::AnsRefinement>,
+    wp_params: WpParams,
+) -> DcEntropy {
+    use super::dc_grid::{DcGrid, GroupPlanes};
+    // Coded channel order: Y, X, B.
+    const CHANNELS: [usize; 3] = [1, 0, 2];
+    let groups: Vec<GroupPlanes<'_>> = dc_datas
+        .iter()
+        .map(|d| GroupPlanes {
+            planes: CHANNELS.map(|c| d.quant_dc.plane(c).as_slice()),
+            dims: CHANNELS.map(|c| (d.quant_dc.plane(c).xsize(), d.quant_dc.plane(c).ysize())),
+        })
+        .collect();
+    let grid = DcGrid::fit(&groups, dc_samples);
+    let offsets = vec![0i32; grid.tree.nodes.len()];
+    let grafted = crate::dc_tree::graft_ma_dc_tree(
+        num_dc_groups,
+        &grid.tree,
+        &offsets,
+        &meta_tokens,
+        meta_props,
+    );
+    let (dc, counts) = grid.tokenize(
+        &groups,
+        &grafted.leaf_ctx,
+        grafted.num_contexts,
+        &ctx.thread_pool,
+    );
+    // The graft renumbers the static metadata contexts by their West bin.
+    let mut meta = meta_tokens;
+    ctx.thread_pool
+        .steal_for_each_mut(scratch, &mut meta, |g, tokens, _| {
+            for (t, &p) in tokens.iter_mut().zip(&meta_props[g]) {
+                let slot = ((t.context as usize) << 10) | (p & 1023) as usize;
+                t.context = u32::from(grafted.meta_context[slot]);
+            }
+        });
+    let code = crate::entropy::counted_dc_code(
+        counts,
+        meta.iter().map(Vec::as_slice),
+        &ctx.thread_pool,
+        scratch,
+    );
+    DcEntropy {
+        tree: DcTreeChoice::Learned(grafted.tokens),
+        dc,
+        meta,
+        code,
+        refinement,
+        wp_params,
+        ma_tree: Some(MaDcTrees {
+            dc: grid.tree,
+            meta: None,
+        }),
+        ma_leaf_ctx: grafted.leaf_ctx,
+        ma_offsets: offsets,
     }
 }
 

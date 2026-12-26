@@ -62,11 +62,11 @@ pub(crate) use write::optimize_entropy_code_ac;
 pub(crate) use write::{
     ANS_LOG_ALPHA_SIZE, AnsRefinement, HybridUintSamples, LzSamples, WIDE_LOG_ALPHA_SIZE,
     build_ans_code_parts, build_entropy_code_no_cluster, build_huffman_codes,
-    build_huffman_codes_into, build_wide_ans_code_parts, finalize_default_ac, finalize_hybrid_ac,
-    fitted_ans_cost, optimize_dc_streams, optimize_entropy_code, optimize_entropy_code_ac_streams,
-    optimize_entropy_code_ac_streams_fast, optimize_entropy_code_jpeg_ac_streams,
-    optimize_entropy_code_small_streams, raced_token_stream, recount_entropy_code,
-    refine_ans_entropy_exhaustive, refine_entropy_bundle, select_free_config_counted,
-    smooth_context_map, write_brotli_prefix_code, write_context_map, write_entropy_code,
-    write_prefix_codes, write_raced_token_stream, write_token, xlog2x_table,
+    build_huffman_codes_into, build_wide_ans_code_parts, counted_dc_code, finalize_default_ac,
+    finalize_hybrid_ac, fitted_ans_cost, optimize_dc_streams, optimize_entropy_code,
+    optimize_entropy_code_ac_streams, optimize_entropy_code_ac_streams_fast,
+    optimize_entropy_code_jpeg_ac_streams, optimize_entropy_code_small_streams, raced_token_stream,
+    recount_entropy_code, refine_ans_entropy_exhaustive, refine_entropy_bundle,
+    select_free_config_counted, smooth_context_map, write_brotli_prefix_code, write_context_map,
+    write_entropy_code, write_prefix_codes, write_raced_token_stream, write_token, xlog2x_table,
 };

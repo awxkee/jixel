@@ -1418,12 +1418,21 @@ pub(crate) fn optimize_dc_streams<'a>(
     } else {
         default_context_histograms(&streams, num_contexts, Some(pool))
     };
+    // The contexts of a small bundle are the leaves the DC tree chose.
+    // Prefix-cost clustering merges most of them (11 leaves into one
+    // histogram on a Kodak photo, 21 % more symbol bits), and these tiers
+    // refine the code without clustering it again.
+    let clustering = if num_contexts <= SEPARATE_CONTEXTS_LIMIT {
+        AcClustering::Separate
+    } else {
+        AcClustering::prefix(speed)
+    };
     let (code, counts) = ac_code_from_counts(
         &streams,
         std::borrow::Cow::Owned(contexts),
         huffman_pool,
         false,
-        AcClustering::prefix(speed),
+        clustering,
         0.995,
         Some(pool),
         false,
@@ -1436,6 +1445,71 @@ pub(crate) fn optimize_dc_streams<'a>(
     let terms = streams.iter().map(|s| s.len() as u64 + 1).sum::<u64>();
     let bits = (terms <= 1 << 26).then(|| counted_payload_bits(&code, &counts, streams.len()));
     (code, bits)
+}
+
+/// Most histograms of a DC code built from counts alone.
+const COUNTED_DC_CLUSTERS: usize = 64;
+
+/// A DC code from the symbol counts of each context under the default
+/// integer config, plus the metadata tokens: merges under the ANS cost
+/// model, with no relocation passes and no token replays. Contexts without tokens share the
+/// first histogram.
+pub(crate) fn counted_dc_code<'a>(
+    mut counts: Vec<Histogram>,
+    metadata: impl Iterator<Item = &'a [Token]>,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> OwnedEntropyCode {
+    let num_contexts = counts.len();
+    for tokens in metadata {
+        build_histograms(tokens, None, &mut counts);
+    }
+    let mut dense = vec![usize::MAX; num_contexts];
+    let mut histograms = Vec::new();
+    for (context, histogram) in counts.into_iter().enumerate() {
+        if histogram.total_count != 0 {
+            dense[context] = histograms.len();
+            histograms.push(histogram);
+        }
+    }
+    if histograms.is_empty() {
+        histograms.push(Histogram::new());
+    }
+    let mut assignment = vec![0u8; histograms.len()];
+    let clusters = if histograms.len() > 1 {
+        super::cluster::cluster_histograms_ans(
+            &mut histograms,
+            &mut assignment,
+            Some(pool),
+            true,
+            COUNTED_DC_CLUSTERS,
+            // Relocation passes after the merges save 0.03 % of a file for
+            // 2-4 % of an UltraFast encode.
+            0,
+        )
+    } else {
+        1
+    };
+    histograms.truncate(clusters);
+    let context_map = dense
+        .iter()
+        .map(|&index| {
+            if index == usize::MAX {
+                0
+            } else {
+                assignment[index]
+            }
+        })
+        .collect();
+    entropy_code_from_histograms(
+        &histograms,
+        context_map,
+        vec![HybridUintConfig::DEFAULT; clusters],
+        num_contexts,
+        false,
+        pool,
+        scratch,
+    )
 }
 
 /// JPEG-recompression bundles: as `optimize_entropy_code_ac_streams` at Fast,
@@ -3628,13 +3702,21 @@ fn propose_ans_cluster_batch(
     Some((histograms, map, configs))
 }
 
+/// Most contexts a bundle may have for `AcClustering::Separate`.
+const SEPARATE_CONTEXTS_LIMIT: usize = 64;
+
 #[derive(Clone, Copy)]
 enum AcClustering {
     /// Fixed coarse buckets, no distance search.
     Coarse,
+    /// Every populated context keeps its own histogram. For bundles of at
+    /// most `SEPARATE_CONTEXTS_LIMIT` contexts.
+    Separate,
     /// UltraFast has a single DCT8 block context. The population chooses
     /// the granularity of the initial grouping.
     Dct8(u64),
+    /// UltraFast's luma and chroma DCT8 block contexts, likewise.
+    Dct8LumaChroma(u64),
     Prefix {
         isolate_single_symbol: bool,
         max_clusters: usize,
@@ -3830,6 +3912,76 @@ fn dct8_seed(tokens: u64) -> [u8; DCT8_CONTEXTS] {
     FINE.map(|cluster| remap[cluster as usize])
 }
 
+/// Initial grouping for UltraFast's luma and chroma DCT8 block contexts
+/// (`AcCtxPlan::dct8_luma_chroma`), trained like `dct8_seed` on that layout.
+/// Building the code costs time in proportion to its histograms, so shorter
+/// streams start from the nested 48 and 24 groupings.
+fn dct8_luma_chroma_seed(tokens: u64) -> [u8; 2 * DCT8_CONTEXTS] {
+    #[rustfmt::skip]
+    static FINE: [u8; 2 * DCT8_CONTEXTS] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 6, 9, 8, 10, 9, 10, 9, 11, 10, 12, 12, 13, 12, 14, 12,
+        15, 15, 15, 15, 16, 15, 16, 15, 17, 15, 17, 15, 17, 15, 17, 18, 19, 46, 20, 20, 20, 20, 20, 20,
+        21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21,
+        22, 22, 22, 22, 23, 40, 24, 25, 26, 25, 27, 22, 28, 29, 26, 30, 26, 29, 30, 31, 32, 33, 28, 31,
+        26, 29, 26, 30, 30, 31, 32, 31, 28, 30, 26, 30, 34, 33, 24, 35, 26, 30, 28, 35, 32, 31, 28, 30,
+        28, 35, 24, 30, 28, 35, 26, 30, 28, 35, 26, 30, 36, 25, 37, 23, 23, 38, 38, 39, 33, 40, 29, 41,
+        42, 43, 33, 40, 29, 22, 29, 22, 44, 44, 34, 45, 35, 22, 29, 22, 29, 22, 44, 44, 34, 44, 35, 22,
+        30, 25, 46, 45, 28, 25, 29, 22, 33, 31, 34, 31, 35, 22, 33, 31, 28, 25, 35, 25, 30, 22, 35, 25,
+        29, 22, 27, 41, 47, 47, 47, 48, 48, 48, 25, 39, 41, 38, 49, 49, 31, 43, 22, 42, 41, 42, 50, 43,
+        24, 45, 25, 43, 22, 42, 22, 41, 45, 50, 24, 45, 25, 41, 22, 40, 46, 45, 33, 40, 22, 41, 31, 44,
+        24, 44, 25, 41, 31, 44, 33, 40, 31, 22, 22, 41, 25, 40, 41, 43, 47, 47, 7, 7, 51, 51, 51, 51,
+        43, 48, 52, 53, 48, 54, 44, 49, 38, 55, 38, 55, 39, 49, 33, 50, 40, 49, 42, 52, 42, 52, 50, 39,
+        33, 50, 40, 38, 43, 38, 33, 45, 44, 43, 42, 38, 44, 43, 33, 45, 41, 38, 44, 43, 44, 43, 40, 43,
+        42, 52, 43, 38, 47, 52, 7, 7, 56, 56, 57, 56, 49, 51, 53, 58, 51, 58, 43, 48, 53, 59, 53, 59,
+        49, 48, 44, 39, 38, 53, 55, 53, 52, 53, 39, 48, 44, 39, 38, 55, 52, 55, 45, 43, 43, 49, 52, 55,
+        43, 49, 44, 43, 38, 55, 43, 49, 43, 49, 38, 49, 55, 53, 52, 55, 8, 8, 60, 60, 56, 60, 53, 57,
+        58, 56, 58, 56, 49, 51, 59, 58, 59, 58, 53, 51, 43, 48, 53, 59, 59, 58, 53, 59, 48, 54, 43, 48,
+        55, 59, 53, 59, 50, 49, 49, 53, 53, 59, 49, 55, 43, 49, 53, 59, 55, 53, 49, 53, 53, 59, 8, 8,
+        7, 7, 61, 61, 60, 61, 56, 60, 56, 60, 56, 60, 59, 56, 56, 56, 18, 56, 58, 56, 53, 58, 58, 18,
+        18, 18, 18, 18, 58, 58, 55, 59, 58, 18, 18, 18, 48, 59, 59, 18, 18, 18, 59, 58, 52, 54, 18, 18,
+        18, 18, 53, 59, 18, 18, 62, 62, 61, 62, 60, 61, 61, 61, 61, 61, 56, 60, 60, 61, 61, 61, 60, 61,
+        56, 60, 56, 60, 60, 61, 56, 60, 56, 60, 18, 18, 56, 60, 60, 61, 56, 18, 60, 60, 61, 61, 60, 60,
+        18, 18, 18, 18, 18, 63, 37, 27, 28, 36, 36, 29, 63, 63, 28, 26, 26, 36, 36, 63, 36, 36, 32, 28,
+        28, 26, 36, 36, 36, 36, 24, 28, 32, 26, 28, 26, 36, 26, 24, 33, 24, 24, 36, 28, 32, 24, 32, 28,
+        32, 28, 28, 28, 28, 35, 32, 24, 28, 28, 28, 28, 28, 24, 26, 35, 63, 63, 63, 23, 47, 47, 26, 29,
+        63, 27, 27, 27, 28, 29, 36, 27, 63, 27, 29, 29, 34, 31, 36, 30, 63, 63, 36, 29, 24, 33, 32, 35,
+        28, 29, 36, 30, 33, 44, 28, 26, 26, 26, 32, 28, 32, 28, 24, 26, 35, 31, 28, 30, 24, 24, 28, 33,
+        35, 31, 26, 35, 63, 29, 37, 37, 37, 47, 47, 52, 29, 41, 23, 47, 41, 47, 28, 29, 29, 47, 27, 47,
+        41, 41, 33, 44, 29, 22, 27, 27, 30, 29, 34, 33, 32, 31, 28, 22, 29, 22, 44, 40, 30, 31, 30, 30,
+        34, 33, 32, 24, 24, 26, 31, 25, 35, 25, 24, 28, 35, 31, 25, 25, 30, 30, 37, 63, 47, 32, 53, 53,
+        49, 59, 47, 38, 47, 52, 50, 49, 33, 41, 22, 47, 47, 47, 52, 52, 44, 43, 41, 47, 23, 23, 25, 25,
+        34, 33, 32, 31, 35, 40, 41, 41, 50, 49, 40, 40, 29, 25, 32, 24, 32, 34, 33, 35, 40, 40, 25, 40,
+        28, 26, 22, 22, 29, 29, 63, 63, 47, 47, 51, 51, 49, 58, 55, 55, 52, 49, 44, 39, 33, 40, 22, 38,
+        47, 47, 59, 53, 52, 55, 52, 47, 47, 41, 25, 31, 34, 24, 32, 35, 35, 29, 47, 42, 49, 49, 42, 42,
+        41, 22, 24, 28, 32, 34, 31, 29, 42, 42, 41, 41, 35, 63, 27, 23, 63, 2, 2, 48, 48, 48, 55, 51,
+        53, 59, 52, 38, 29, 44, 35, 44, 22, 41, 7, 47, 18, 59, 53, 53, 7, 52, 47, 47, 29, 29, 24, 24,
+        32, 24, 29, 22, 47, 47, 52, 52, 42, 42, 47, 47, 28, 28, 24, 24, 22, 22, 47, 42, 2, 22, 32, 47,
+        7, 7, 7, 41, 41, 41, 55, 55, 8, 8, 47, 47, 63, 29, 36, 36, 47, 47, 47, 7, 18, 18, 8, 8,
+        7, 7, 47, 47, 47, 41, 36, 24, 34, 32, 23, 47, 47, 7, 18, 7, 33, 33, 18, 18, 18, 18, 18, 18,
+        18, 18, 47, 47, 47, 47, 47, 47, 47, 47, 18, 18, 18, 7, 7, 32, 32, 32, 47, 47, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7,
+    ];
+    #[rustfmt::skip]
+    static TO_24: [u8; 64] = [
+        0, 1, 2, 3, 4, 5, 4, 4, 6, 6, 6, 7, 7, 8, 8, 9, 9, 10, 11, 10, 10, 10, 12, 13,
+        14, 15, 16, 13, 17, 15, 15, 15, 0, 16, 14, 16, 15, 13, 5, 18, 12, 12, 5, 18, 19, 19, 14, 5,
+        20, 20, 18, 21, 20, 22, 22, 20, 11, 21, 21, 22, 23, 23, 23, 15,
+    ];
+    #[rustfmt::skip]
+    static TO_48: [u8; 64] = [
+        0, 1, 2, 3, 4, 5, 6, 4, 7, 8, 9, 10, 11, 12, 12, 13, 14, 15, 16, 17, 18, 18, 19, 20,
+        21, 22, 23, 20, 24, 25, 26, 26, 27, 28, 21, 23, 29, 30, 31, 32, 33, 34, 35, 32, 36, 36, 21, 5,
+        37, 38, 39, 40, 41, 42, 42, 41, 43, 44, 44, 45, 46, 47, 47, 25,
+    ];
+    let remap = match tokens {
+        0..=262_144 => &TO_24,
+        262_145..=700_000 => &TO_48,
+        _ => return FINE,
+    };
+    FINE.map(|cluster| remap[cluster as usize])
+}
+
 /// Without hybrid selection or a context-plan race the initial symbol
 /// counts are also the counts for every refinement and smoothing step.
 pub(crate) fn finalize_default_ac(
@@ -3848,6 +4000,11 @@ pub(crate) fn finalize_default_ac(
         && tokens <= u64::from(u32::MAX)
     {
         AcClustering::Dct8(tokens)
+    } else if speed == crate::Speed::UltraFast
+        && num_contexts == 2 * DCT8_CONTEXTS
+        && tokens <= u64::from(u32::MAX)
+    {
+        AcClustering::Dct8LumaChroma(tokens)
     } else {
         AcClustering::Coarse
     };
@@ -3940,15 +4097,21 @@ fn ac_code_from_counts(
         );
     } else {
         const COARSE_CLUSTERS: usize = 64;
+        const { assert!(SEPARATE_CONTEXTS_LIMIT <= COARSE_CLUSTERS) };
         const NZ_CONTEXTS: usize = crate::ac_context::K_NON_ZERO_BUCKETS;
+        let separate = matches!(clustering, AcClustering::Separate);
+        debug_assert!(!separate || num_contexts <= SEPARATE_CONTEXTS_LIMIT);
         let mut coarse = vec![Histogram::new(); COARSE_CLUSTERS];
         let mut coarse_map = vec![0usize; num_contexts];
         let seed = match clustering {
-            AcClustering::Dct8(tokens) => Some(dct8_seed(tokens)),
+            AcClustering::Dct8(tokens) => Some(dct8_seed(tokens).to_vec()),
+            AcClustering::Dct8LumaChroma(tokens) => Some(dct8_luma_chroma_seed(tokens).to_vec()),
             _ => None,
         };
         for (context, histogram) in contexts.iter().enumerate() {
-            let bucket = if let Some(seed) = &seed {
+            let bucket = if separate {
+                context
+            } else if let Some(seed) = &seed {
                 seed[context] as usize
             } else if context < NZ_CONTEXTS {
                 context * (COARSE_CLUSTERS / 2) / NZ_CONTEXTS
@@ -5047,6 +5210,30 @@ mod ans_refinement_tests {
             assert_eq!(
                 seed.len(),
                 crate::ac_context::AcCtxPlan::dct8_only().num_ac_contexts()
+            );
+            let mut parent = vec![None; clusters];
+            for (cluster, coarse) in seed.into_iter().zip(previous) {
+                let slot = &mut parent[usize::from(cluster)];
+                assert_eq!(*slot.get_or_insert(coarse), coarse);
+            }
+            assert!(parent.iter().all(Option::is_some));
+            previous = seed;
+        }
+    }
+
+    #[test]
+    fn dct8_luma_chroma_seed_counts_and_nesting_at_boundaries() {
+        let mut previous = dct8_luma_chroma_seed(0);
+        for (start, end, clusters) in [
+            (0, 262_144, 24),
+            (262_145, 700_000, 48),
+            (700_001, u64::from(u32::MAX), 64),
+        ] {
+            let seed = dct8_luma_chroma_seed(start);
+            assert_eq!(seed, dct8_luma_chroma_seed(end));
+            assert_eq!(
+                seed.len(),
+                crate::ac_context::AcCtxPlan::dct8_luma_chroma().num_ac_contexts()
             );
             let mut parent = vec![None; clusters];
             for (cluster, coarse) in seed.into_iter().zip(previous) {

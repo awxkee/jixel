@@ -228,7 +228,7 @@ pub(super) fn process_ac_group(
     let effort = ctx.speed.effort();
     let final_pass = !effort.coeff_orders || rdoq_prices.is_some();
     let fixed = (final_pass && !effort.ac_ctx_plan)
-        .then(|| crate::ac_context::AcCtxPlan::fixed(effort.square_merges));
+        .then(|| crate::ac_context::AcCtxPlan::fixed(effort.square_merges, dim.num_groups));
 
     let mut cmap = crate::color_correlation::defer_cmap(ctx).then(GroupCmap::default);
     for ty in 0..group_ysize_tiles {

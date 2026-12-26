@@ -1440,7 +1440,7 @@ pub(crate) fn write_ac_group(
     // UltraFast keeps complete 8×8 transforms from slope fitting. Use
     // the general walk below for progressive passes and reconstruction.
     if let (Some(plan), Some(slopes)) = (simple, stripe_slopes.as_deref())
-        && plan.nbc == 1
+        && plan.qf_threshold.is_none()
         && rdoq_prices.is_none()
         && recon_y.is_none()
         && !measure_chroma_distortion
@@ -1479,6 +1479,8 @@ pub(crate) fn write_ac_group(
             multipliers: qm_mul,
         };
         let cfl = ctx.cfl_frame();
+        // Every block is a DCT8 and the plan has no quantizer split.
+        let dct8_fine = [0, 1, 2].map(|c| fine_block_context(c, STRATEGY_DCT, false));
         let nz = &mut num_nzeros[0];
         let out = &mut out[0];
         for by in 0..ysize_blocks {
@@ -1549,11 +1551,11 @@ pub(crate) fn write_ac_group(
                 for c in [1, 0, 2] {
                     let top = (ny != 0).then(|| nz.plane_row(c, ny - 1));
                     let predicted = predict_from_top_and_left(top, nz.plane_row(c, ny), bx, 32);
-                    // The single block context ignores channel and quantizer.
-                    // With natural order the scan is identical for all three.
+                    // The block context ignores the quantizer. With natural
+                    // order the scan is identical for all three channels.
                     let count = counts[c];
                     nz.plane_row_mut(c, ny)[bx] = count;
-                    let context = crate::ac_context::non_zero_bucket(u32::from(predicted));
+                    let (context, offset) = plan.token_contexts(u32::from(predicted), dct8_fine[c]);
                     out.push(Token::new(context, u32::from(count)));
                     if count != 0 {
                         write_ac_tokens(
@@ -1562,7 +1564,7 @@ pub(crate) fn write_ac_group(
                             1,
                             0,
                             i32::from(count),
-                            crate::ac_context::K_NON_ZERO_BUCKETS as u32,
+                            offset,
                             out,
                         );
                     }
@@ -2990,62 +2992,64 @@ mod tests {
             );
             let mut dc = DcGroupData::new(bw, bh).unwrap();
             dc.raw_quant_field.as_mut_slice().fill(10);
-            let plan = AcCtxPlan::fixed(speed.effort().square_merges);
-            if speed == crate::Speed::Fastest {
-                dc.ac_strategy.set_first(2, 0, STRATEGY_DCT16X16);
-                dc.ac_strategy.set_first(4, 2, STRATEGY_DCT4X4);
+            for groups in [1, 64] {
+                let plan = AcCtxPlan::fixed(speed.effort().square_merges, groups);
+                if speed == crate::Speed::Fastest {
+                    dc.ac_strategy.set_first(2, 0, STRATEGY_DCT16X16);
+                    dc.ac_strategy.set_first(4, 2, STRATEGY_DCT4X4);
+                }
+                // Asking for order statistics forces the general token walk.
+                let run = |stats| {
+                    let mut nz = [Image3B::new(32, 32)];
+                    let mut tokens = [Vec::new()];
+                    let mut quant_dc = Image3S::new(bw, bh);
+                    let mut slopes = [(0, 0); 1];
+                    let defer = crate::color_correlation::defer_cmap(&ctx);
+                    super::write_ac_group(
+                        &ctx,
+                        &mut super::AcGroupScratch::default(),
+                        &image,
+                        (0, 0),
+                        Rect::new(0, 0, bw, bh),
+                        1.,
+                        1.,
+                        [1.; 3],
+                        2.,
+                        2,
+                        &dc,
+                        0,
+                        &mut quant_dc,
+                        None,
+                        0,
+                        0,
+                        &mut nz,
+                        &[0],
+                        None,
+                        &orders,
+                        &[],
+                        stats,
+                        false,
+                        8,
+                        None,
+                        None,
+                        Some(&plan),
+                        defer.then_some(&mut slopes[..]),
+                        &mut tokens,
+                    );
+                    let stream = tokens[0]
+                        .iter()
+                        .map(|t| (t.context, t.value))
+                        .collect::<Vec<_>>();
+                    assert!(stream.len() > bw * bh * 3);
+                    (
+                        stream,
+                        [0, 1, 2].map(|c| nz[0].plane_data(c).to_vec()),
+                        [0, 1, 2].map(|c| quant_dc.plane_data(c).to_vec()),
+                        slopes,
+                    )
+                };
+                assert_eq!(run(None), run(Some(&mut OrderStats::new())));
             }
-            // Asking for order statistics forces the general token walk.
-            let run = |stats| {
-                let mut nz = [Image3B::new(32, 32)];
-                let mut tokens = [Vec::new()];
-                let mut quant_dc = Image3S::new(bw, bh);
-                let mut slopes = [(0, 0); 1];
-                let defer = crate::color_correlation::defer_cmap(&ctx);
-                super::write_ac_group(
-                    &ctx,
-                    &mut super::AcGroupScratch::default(),
-                    &image,
-                    (0, 0),
-                    Rect::new(0, 0, bw, bh),
-                    1.,
-                    1.,
-                    [1.; 3],
-                    2.,
-                    2,
-                    &dc,
-                    0,
-                    &mut quant_dc,
-                    None,
-                    0,
-                    0,
-                    &mut nz,
-                    &[0],
-                    None,
-                    &orders,
-                    &[],
-                    stats,
-                    false,
-                    8,
-                    None,
-                    None,
-                    Some(&plan),
-                    defer.then_some(&mut slopes[..]),
-                    &mut tokens,
-                );
-                let stream = tokens[0]
-                    .iter()
-                    .map(|t| (t.context, t.value))
-                    .collect::<Vec<_>>();
-                assert!(stream.len() > bw * bh * 3);
-                (
-                    stream,
-                    [0, 1, 2].map(|c| nz[0].plane_data(c).to_vec()),
-                    [0, 1, 2].map(|c| quant_dc.plane_data(c).to_vec()),
-                    slopes,
-                )
-            };
-            assert_eq!(run(None), run(Some(&mut OrderStats::new())));
         }
     }
 

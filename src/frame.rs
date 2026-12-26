@@ -34,6 +34,7 @@ mod ac_entropy;
 mod ac_groups;
 mod chroma;
 mod dc_entropy;
+mod dc_grid;
 pub(crate) use dc_entropy::{MaDcBudget, dc_wp_proxy_bits, learn_ma_dc_arm};
 mod dc_groups;
 #[cfg(feature = "extraslow")]
