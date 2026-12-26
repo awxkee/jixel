@@ -1609,11 +1609,71 @@ mod search_row_tests {
         rows
     }
 
+    #[cfg(any(
+        all(target_arch = "x86_64", feature = "avx"),
+        all(target_arch = "aarch64", feature = "neon")
+    ))]
+    #[test]
+    fn packed_luma_matches_scalar_for_all_rgb8() {
+        #[cfg(target_arch = "x86_64")]
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let luma = selected_luma_row_fn();
+        let mut expected = [0; 256];
+        let mut actual = [0; 256];
+        for rg in 0..=u16::MAX {
+            let [r, g] = rg.to_be_bytes();
+            // Vary all three channels across lanes while visiting each
+            // RGB triple once. The offsets are bijective for each blue.
+            let rgb: [_; 256] = std::array::from_fn(|b| {
+                [r.wrapping_add(b as u8), g.wrapping_sub(b as u8), b as u8]
+            });
+            luma_row_scalar(&rgb, &mut expected);
+            luma(&rgb, &mut actual);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn luma_tail_stops_at_output_length() {
+        let rgb: [_; 96] = std::array::from_fn(|i| [i as u8, 255 - i as u8, (37 * i) as u8]);
+        for rows in backends() {
+            for n in 0..=80 {
+                let mut expected = [0xa5; 82];
+                let mut actual = expected;
+                luma_row_scalar(&rgb[1..], &mut expected[1..1 + n]);
+                (rows.luma)(&rgb[1..], &mut actual[1..1 + n]);
+                assert_eq!(actual, expected, "n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn ridge_luma_thresholds_and_wide_row_counts_match_scalar() {
+        // Odd tap radius alternates the two levels on both axes. Keep
+        // chroma constant to isolate the strict luma comparisons.
+        let (w, h) = (4099, 3);
+        for (a, b) in [(0, 24), (0, 25), (231, 255), (230, 255), (0, 255)] {
+            let luma: Vec<u8> = (0..w * h).map(|i| if i & 1 == 0 { a } else { b }).collect();
+            let rgb: Vec<_> = luma.iter().map(|&v| [v; 3]).collect();
+            for y in 0..h {
+                let mut expected = vec![0xa5; w];
+                let count = ridge_row_scalar(&rgb, &luma, w, h, y, &mut expected);
+                for rows in backends() {
+                    let mut actual = vec![0xa5; w];
+                    assert_eq!((rows.ridges)(&rgb, &luma, w, h, y, &mut actual), count);
+                    assert_eq!(actual, expected, "levels={a},{b} y={y}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn luma_and_clipped_ridges_match_scalar() {
-        for w in 1..35 {
+        for w in (1..35).chain([41, 42, 43, 63, 64, 65, 129]) {
             for h in [1, 2, 5, 11, 19] {
-                for pattern in 0..4 {
+                for pattern in 0..6 {
                     let rgb: Vec<[u8; 3]> = (0..w * h)
                         .map(|i| {
                             std::array::from_fn(|c| match pattern {
@@ -1625,6 +1685,8 @@ mod search_row_tests {
                                         [0, 127, 0][c]
                                     }
                                 }
+                                4 => 90 + [0, 24, 25, 0, 25, 24, 0][i % 7],
+                                5 => [0, 15, 16, 24, 25, 40, 41, 255][(i * (c + 1) + c) % 8],
                                 _ => ((i * 37 + c * 53 + pattern * 83) % 256) as u8,
                             })
                         })

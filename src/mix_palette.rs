@@ -44,6 +44,7 @@
 use crate::Speed;
 use crate::entropy::f_log2;
 use std::collections::HashMap;
+use crate::shared_sort::SharedSort;
 
 /// The tolerance of a palette per unit of distance: the largest distance
 /// (per channel, in 8-bit levels) between a pixel and the color that
@@ -202,10 +203,19 @@ impl Colors {
             }
         }
         colors.ranked = (0..colors.entries.len() as u16).collect();
-        colors.ranked.sort_unstable_by_key(|&i| {
+        // Only the first FILL_CANDIDATES can participate in a fill.
+        // RGB breaks every frequency tie, even across the cutoff.
+        let key = |&i: &u16| {
             let e = &colors.entries[i as usize];
             (std::cmp::Reverse(e.count), e.rgb)
-        });
+        };
+        if colors.ranked.len() > FILL_CANDIDATES {
+            colors
+                .ranked
+                .select_nth_unstable_by_key(FILL_CANDIDATES, key);
+            colors.ranked.truncate(FILL_CANDIDATES);
+        }
+        colors.ranked.shared_sort_unstable_by_key(key);
         Some(colors)
     }
 
@@ -213,7 +223,7 @@ impl Colors {
     /// other, each holding [`MIN_FILL_SHARE`] of the frame with the
     /// candidates around it.
     fn fills(&self, tolerance: u8) -> Fills {
-        let candidates = &self.ranked[..self.ranked.len().min(FILL_CANDIDATES)];
+        let candidates = &self.ranked;
         let floor = MIN_FILL_SHARE * self.pixels as f64;
         // Bin into at most 32 cells per channel. Only visit cells
         // intersecting the tolerance box, then test the exact distance.
@@ -659,6 +669,25 @@ pub(crate) fn search<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_candidates_match_full_sort_across_frequency_ties() {
+        let mut pixels = Vec::new();
+        for i in (0..FILL_CANDIDATES + 513).rev() {
+            let color = [0, (i >> 8) as u8, i as u8];
+            pixels.push(color);
+            if i % 3 == 0 {
+                pixels.push(color);
+            }
+        }
+        let colors = Colors::new(&pixels).unwrap();
+        let mut all: Vec<_> = (0..colors.entries.len() as u16).collect();
+        all.sort_unstable_by_key(|&i| {
+            let e = &colors.entries[i as usize];
+            (std::cmp::Reverse(e.count), e.rgb)
+        });
+        assert_eq!(colors.ranked, all[..FILL_CANDIDATES]);
+    }
 
     #[test]
     fn medium_palette_collisions_order_and_limit() {

@@ -48,6 +48,7 @@ static CANDIDATE_BIASES: [f32; 3] = [SPEC_BIAS, 0.70, 0.85];
 const SAMPLE_STRIDE: usize = 8;
 
 /// Early-exit gate thresholds.
+const BRIGHT_START: f32 = 0.55;
 const STRONG_SCORE: f32 = 0.10;
 const VERY_STRONG_SCORE: f32 = 0.40;
 const REQUIRED_STRONG: usize = 4;
@@ -252,7 +253,7 @@ pub(crate) fn yellow_pixel_risk(r: f32, g: f32, b: f32) -> f32 {
     let rel_yellow = yellow * inv_hi;
     let rg_balance = 1.0 - (r - g).abs() * inv_hi;
 
-    let bright_w = ramp(rg_hi, 0.55, 0.85);
+    let bright_w = ramp(rg_hi, BRIGHT_START, 0.85);
     let yellow_w = ramp(rel_yellow, 0.15, 0.45);
     let balance_w = ramp(rg_balance, 0.20, 0.80);
 
@@ -456,20 +457,33 @@ fn evaluate_bias(samples: &[SamplePixel], m: &XybMatrix, steps: [f32; 3]) -> Bia
     }
 }
 
-/// Sampled pixels plus the mean immediate horizontal/vertical linear-luma
-/// gradient over the strong yellow samples (the `YELLOW_EDGE_MIN` gate
-/// statistic). Both directions avoid making the selector orientation
-/// dependent.
+// For nonnegative finite floats, unsigned bit order is numeric order.
+// Negative and nonfinite inputs always fall through to the exact score.
+#[inline]
+fn strong_yellow_mask(r: &[f32], g: &[f32], b: &[f32]) -> u32 {
+    let mut max_bits = 0;
+    for k in 0..8 {
+        max_bits = max_bits.max(r[k].to_bits()).max(g[k].to_bits());
+    }
+    if max_bits <= BRIGHT_START.to_bits() {
+        // All eight brightness weights are zero.
+        return 0;
+    }
+    let mut mask = 0;
+    for k in 0..8 {
+        let weak = yellow_pixel_risk(r[k], g[k], b[k]) <= STRONG_SCORE;
+        mask |= u32::from(!weak) << k;
+    }
+    mask
+}
+
 /// Yellow-edge strength and strong-risk fraction over every pixel: the mean
 /// absolute luma step from a risky pixel to each of its four neighbors. A
 /// one-sided, subsampled version moved by 9 % with the image's orientation
 /// and put Kodak 13 on either side of `YELLOW_EDGE_MIN` (+16 % bytes).
 ///
-/// Scanned in row bands on the pool, each computing the luma of its rows
-/// plus a one-row halo. The band height is fixed, so the band partials and
-/// the order they are added in do not depend on the thread count; the f64
-/// sum of ~10⁷ f32 steps is then rounded to f32, which absorbs the
-/// reordering (relative noise 1e-13 against an f32 ulp of 6e-8).
+/// Fixed row bands keep the summation order independent of thread count.
+/// Compute luma only at strong pixels and their immediate neighbors.
 fn yellow_edge_and_strong_fraction(linear: &Image3F, pool: &ThreadPool) -> (f32, f32) {
     const BAND_ROWS: usize = 64;
     let (w, h) = (linear.xsize(), linear.ysize());
@@ -482,36 +496,50 @@ fn yellow_edge_and_strong_fraction(linear: &Image3F, pool: &ThreadPool) -> (f32,
     let partials = pool.map(h.div_ceil(BAND_ROWS), |band| {
         let y0 = band * BAND_ROWS;
         let y1 = (y0 + BAND_ROWS).min(h);
-        let (ly0, ly1) = (y0.saturating_sub(1), (y1 + 1).min(h));
-        let luma: Vec<f32> = (ly0 * w..ly1 * w)
-            .map(|i| 0.3 * rp[i] + 0.6 * gp[i] + 0.1 * bp[i])
-            .collect();
+        let luma = |i: usize| 0.3 * rp[i] + 0.6 * gp[i] + 0.1 * bp[i];
         let (mut edge_sum, mut edge_n, mut strong) = (0.0f64, 0u64, 0u64);
         for y in y0..y1 {
-            for x in 0..w {
+            let mut record = |x: usize| {
+                let i = y * w + x;
+                strong += 1;
+                let c = luma(i);
+                if x > 0 {
+                    edge_sum += f64::from((luma(i - 1) - c).abs());
+                    edge_n += 1;
+                }
+                if x + 1 < w {
+                    edge_sum += f64::from((luma(i + 1) - c).abs());
+                    edge_n += 1;
+                }
+                if y > 0 {
+                    edge_sum += f64::from((luma(i - w) - c).abs());
+                    edge_n += 1;
+                }
+                if y + 1 < h {
+                    edge_sum += f64::from((luma(i + w) - c).abs());
+                    edge_n += 1;
+                }
+            };
+            let mut x = 0;
+            while x + 8 <= w {
+                let start = y * w + x;
+                let r = &rp[start..start + 8];
+                let g = &gp[start..start + 8];
+                let b = &bp[start..start + 8];
+                let mut mask = strong_yellow_mask(r, g, b);
+                // Consume lanes left to right to preserve the exact sum.
+                while mask != 0 {
+                    record(x + mask.trailing_zeros() as usize);
+                    mask &= mask - 1;
+                }
+                x += 8;
+            }
+            for x in x..w {
                 let i = y * w + x;
                 if yellow_pixel_risk(rp[i], gp[i], bp[i]) <= STRONG_SCORE {
                     continue;
                 }
-                strong += 1;
-                let l = (y - ly0) * w + x;
-                let c = luma[l];
-                if x > 0 {
-                    edge_sum += f64::from((luma[l - 1] - c).abs());
-                    edge_n += 1;
-                }
-                if x + 1 < w {
-                    edge_sum += f64::from((luma[l + 1] - c).abs());
-                    edge_n += 1;
-                }
-                if y > 0 {
-                    edge_sum += f64::from((luma[l - w] - c).abs());
-                    edge_n += 1;
-                }
-                if y + 1 < h {
-                    edge_sum += f64::from((luma[l + w] - c).abs());
-                    edge_n += 1;
-                }
+                record(x);
             }
         }
         (edge_sum, edge_n, strong)
@@ -740,6 +768,56 @@ pub(crate) fn select_yellow(linear: &Image3F, distance: f32, pool: &ThreadPool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yellow_edge_mask_matches_full_scan_across_bands() {
+        let pool = ThreadPool::new(1);
+        for (w, h) in [(1, 1), (7, 65), (8, 64), (9, 1), (17, 129)] {
+            let mut image = Image3F::new(w, h);
+            let mut luma = Vec::new();
+            let mut strong = Vec::new();
+            for i in 0..w * h {
+                let [r, g, b] = match (i / 8 + i % 3) % 7 {
+                    0 => [1.0, 0.9, 0.0],
+                    1 => [BRIGHT_START, BRIGHT_START, 0.0],
+                    2 => [0.58, 0.58, 0.0],
+                    3 => [0.59, 0.59, 0.0],
+                    4 => [-0.12, 0.8, 0.1],
+                    _ => [0.1, 0.3, 0.2],
+                };
+                for (c, v) in [r, g, b].into_iter().enumerate() {
+                    image.plane_row_mut(c, i / w)[i % w] = v;
+                }
+                luma.push(0.3 * r + 0.6 * g + 0.1 * b);
+                if yellow_pixel_risk(r, g, b) > STRONG_SCORE {
+                    strong.push(i);
+                }
+            }
+            let mut sum = 0.0;
+            let mut n = 0u64;
+            for &i in &strong {
+                let mut step = |j: usize| {
+                    sum += f64::from((luma[j] - luma[i]).abs());
+                    n += 1;
+                };
+                if i % w > 0 {
+                    step(i - 1);
+                }
+                if i % w + 1 < w {
+                    step(i + 1);
+                }
+                if i >= w {
+                    step(i - w);
+                }
+                if i + w < w * h {
+                    step(i + w);
+                }
+            }
+            let (edge, fraction) = yellow_edge_and_strong_fraction(&image, &pool);
+            assert_eq!(edge, (sum / n.max(1) as f64) as f32);
+            assert_eq!(fraction, strong.len() as f32 / (w * h) as f32);
+        }
+    }
 
     #[cfg(any(
         all(target_arch = "aarch64", feature = "neon"),

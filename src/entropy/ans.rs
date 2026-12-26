@@ -104,58 +104,72 @@ pub(crate) fn normalize_counts_first_maximum(counts: &[u32], freqs: &mut [u16]) 
         freqs.fill(0);
         return 0;
     }
-    // AArch64's hardware divide wins over reciprocal setup for these short
-    // histograms; other targets reuse the precomputed 64-bit divisor.
-    #[cfg(target_arch = "aarch64")]
-    let divider = total;
-    #[cfg(not(target_arch = "aarch64"))]
-    let divider = DividerU64::new(total);
     let table = ANS_TAB_SIZE as i64;
-    // A positive count below twice one normalized unit always produces 1
-    // after the minimum-frequency clamp. The shifted threshold avoids
-    // overflowing even when the total count is large.
-    let unit_limit = (total - 1) >> (ANS_LOG_TAB_SIZE - 1);
-    let mut sum: i64 = 0;
-    for (freq, &count) in freqs.iter_mut().zip(counts.iter()) {
-        *freq = if u64::from(count) <= unit_limit {
-            u16::from(count != 0)
-        } else {
-            (u64::from(count) * u64::from(ANS_TAB_SIZE) / divider) as u16
-        };
-        sum += i64::from(*freq);
-    }
-    while sum != table {
-        let (mi, mf) = first_maximum(freqs);
-        if sum < table {
-            // Incrementing the first maximum keeps it the first maximum,
-            // so the entire deficit belongs to this same symbol.
-            freqs[mi] += (table - sum) as u16;
-            return mi;
-        } else if mf > 1 {
-            // A minimum frequency of one can leave many units to remove.
-            // Until the next tie, every unit comes from the same maximum.
-            // For a small surplus the extra scan costs more than it saves.
-            let surplus = sum - table;
-            let take = if surplus > 2 {
-                let runner_up = freqs[..mi]
-                    .iter()
-                    .chain(&freqs[mi + 1..])
-                    .copied()
-                    .max()
-                    .unwrap_or(1)
-                    .max(1);
-                // At a tie remove just one from the first maximum.
-                surplus.min(i64::from((mf - runner_up).max(1)))
-            } else {
-                1
-            };
-            freqs[mi] -= take as u16;
-            sum -= take;
-        } else {
-            break;
+    let mut sum = 0i64;
+    // With T <= 2^24, rounding 2^60 / T up adds less than
+    // T / 2^48 <= 1 / T to count * 4096 / T. Even the closest
+    // noninteger quotient cannot cross the next integer. The product
+    // is at most 2^60 + T. AVX2 lacks packed 64-bit multiplication.
+    let (mut mi, mut mf) = if !cfg!(target_feature = "avx2") && total <= 1 << 24 {
+        let mut maximum = 0u16;
+        const SHIFT: u32 = 60 - ANS_LOG_TAB_SIZE;
+        let scale = (1u64 << 60).div_ceil(total);
+        for (freq, &count) in freqs.iter_mut().zip(counts) {
+            let normalized = ((u64::from(count) * scale) >> SHIFT) as u16;
+            *freq = normalized.max(u16::from(count != 0));
+            sum += i64::from(*freq);
+            maximum = maximum.max(*freq);
         }
+        let index = freqs.iter().position(|&freq| freq == maximum).unwrap();
+        (index, maximum)
+    } else {
+        // AArch64's hardware divide wins over reciprocal setup for these short
+        // histograms; other targets reuse the precomputed 64-bit divisor.
+        #[cfg(target_arch = "aarch64")]
+        let divider = total;
+        #[cfg(not(target_arch = "aarch64"))]
+        let divider = DividerU64::new(total);
+        // A positive count below twice one normalized unit always produces 1
+        // after the minimum-frequency clamp. The shifted threshold avoids
+        // overflowing even when the total count is large.
+        let unit_limit = (total - 1) >> (ANS_LOG_TAB_SIZE - 1);
+        for (freq, &count) in freqs.iter_mut().zip(counts.iter()) {
+            *freq = if u64::from(count) <= unit_limit {
+                u16::from(count != 0)
+            } else {
+                (u64::from(count) * u64::from(ANS_TAB_SIZE) / divider) as u16
+            };
+            sum += i64::from(*freq);
+        }
+        first_maximum(freqs)
+    };
+    while sum > table && mf > 1 {
+        // A minimum frequency of one can leave many units to remove.
+        // Until the next tie, every unit comes from the same maximum.
+        // For a small surplus the extra scan costs more than it saves.
+        let surplus = sum - table;
+        let take = if surplus > 2 {
+            let runner_up = freqs[..mi]
+                .iter()
+                .chain(&freqs[mi + 1..])
+                .copied()
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            // At a tie remove just one from the first maximum.
+            surplus.min(i64::from((mf - runner_up).max(1)))
+        } else {
+            1
+        };
+        freqs[mi] -= take as u16;
+        sum -= take;
+        (mi, mf) = first_maximum(freqs);
     }
-    first_maximum(freqs).0
+    // Adding a deficit to the first maximum keeps it first.
+    if sum < table {
+        freqs[mi] += (table - sum) as u16;
+    }
+    mi
 }
 
 /// Length of the populated alphabet prefix, scanning eight counts at a time
@@ -1524,48 +1538,40 @@ fn coarse_scan(
     let mut data = 0.0;
     let mut header = 0;
     let mut sum = 0u32;
-    let mut used = 0usize;
-    let (mut run_value, mut run) = (0u16, 0usize);
+    let mut used = usize::from(freqs[omit_pos] != 0);
     let (mut before, mut after) = (0u16, 0u16);
-    for (i, ((&count, &freq), &flat_price)) in counts.iter().zip(freqs).zip(flat_prices).enumerate()
-    {
-        if count != 0 {
-            flat_bits = f_fmla(count as f64, flat_price, flat_bits);
+    // Runs cannot cross the omitted symbol. Its flat price belongs
+    // between the two sides to preserve the original accumulation order.
+    for (range, maximum) in [(0..omit_pos, &mut before), (omit_pos + 1..n, &mut after)] {
+        if range.start != 0 {
+            flat_bits = f_fmla(counts[omit_pos] as f64, flat_prices[omit_pos], flat_bits);
         }
-        used += usize::from(freq != 0);
-        if i == omit_pos {
-            if run != 0 {
-                header += run_header_bits(entries[run_value as usize].entry_bits as usize, run);
+        let (mut previous, mut run) = (0u16, 0usize);
+        for i in range {
+            let count = counts[i] as f64;
+            let freq = freqs[i];
+            let entry = &entries[freq as usize];
+            let value = entry.value;
+            emit(i, value);
+            used += usize::from(freq != 0);
+            sum += u32::from(value);
+            *maximum = (*maximum).max(value);
+            // Both prices are finite even at a zero count (logs[0] = 0).
+            flat_bits = f_fmla(count, flat_prices[i], flat_bits);
+            data = f_fmla(count, ANS_LOG_TAB_SIZE as f64 - logs[value as usize], data);
+
+            // Short runs cost one literal per entry. At five repetitions
+            // switch to the run code, then charge only changes in its length.
+            run = if value == previous { run + 1 } else { 1 };
+            previous = value;
+            let bits = usize::from(entry.entry_bits);
+            if run < 5 {
+                header += bits;
+            } else {
+                header += run_header_bits(bits, run);
+                header -= run_header_bits(bits, run - 1);
             }
-            run = 0;
-            continue;
         }
-        let value = entries[freq as usize].value;
-        emit(i, value);
-        sum += u32::from(value);
-        if count != 0 {
-            data = f_fmla(
-                count as f64,
-                ANS_LOG_TAB_SIZE as f64 - logs[value as usize],
-                data,
-            );
-        }
-        if i < omit_pos {
-            before = before.max(value);
-        } else {
-            after = after.max(value);
-        }
-        if run != 0 && value == run_value {
-            run += 1;
-        } else {
-            if run != 0 {
-                header += run_header_bits(entries[run_value as usize].entry_bits as usize, run);
-            }
-            (run_value, run) = (value, 1);
-        }
-    }
-    if run != 0 {
-        header += run_header_bits(entries[run_value as usize].entry_bits as usize, run);
     }
     if used < 3 || sum >= ANS_TAB_SIZE || before >= 2048 {
         return (flat_bits, None);
@@ -2286,6 +2292,27 @@ mod tests {
                 let omit = normalize_counts_first_maximum(&counts, &mut actual);
                 assert_eq!(actual, expected);
                 assert_eq!(omit, first_maximum(&expected).0);
+            }
+        }
+    }
+
+    #[test]
+    fn coarse_runs_stop_at_the_omitted_symbol() {
+        // Literal, first RLE and variable-length transitions on either side.
+        for n in [4, 5, 6, 7, 8, 9, 13, 21, 37, 69] {
+            for omit in [0, 4, n, n + 4] {
+                let mut freqs = vec![8; n + 5];
+                freqs[omit] = ANS_TAB_SIZE as u16 - 8 * (n as u16 + 4);
+                let (grid, header) = coarse_table(&freqs, omit).unwrap();
+                let table = AnsHistogram {
+                    freqs: grid[..freqs.len()].to_vec(),
+                    method: COARSE_SHIFT as u8 + 1,
+                    omit_pos: omit as u8,
+                    cost: 0.0,
+                };
+                let mut counter = HistogramBitCounter::default();
+                encode_histogram(&table, LOG_ALPHA_SIZE as u32, &mut counter);
+                assert_eq!(header, counter.0, "run={n} omit={omit}");
             }
         }
     }

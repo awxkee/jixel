@@ -92,6 +92,21 @@ pub(crate) fn continue_saturated(
     let (_, white, _) = crate::xyb::rgb_to_xyb_pixel_f32(&ctx.xyb, 1.0, 1.0, 1.0);
     let (_, black, _) = crate::xyb::rgb_to_xyb_pixel_f32(&ctx.xyb, 0.0, 0.0, 0.0);
 
+    debug_assert!(pw.is_multiple_of(8));
+    // Most footprints never reach either limit. Check eight samples at a
+    // time before writing the class map. Keep both comparisons inclusive.
+    let low = black + Y_TOLERANCE;
+    let high = white - Y_TOLERANCE;
+    if !input.chunks(stride).take(ph).any(|row| {
+        row[..pw].as_chunks::<8>().0.iter().any(|chunk| {
+            chunk
+                .iter()
+                .fold(false, |hit, &v| hit | (v <= low) | (v >= high))
+        })
+    }) {
+        return false;
+    }
+
     // Padding past the image edge arrives replicated from the edge pixel and
     // is classified like it: it is never shown, so where it goes does not
     // matter, and a view and a copy of the same stripe agree.
@@ -101,10 +116,10 @@ pub(crate) fn continue_saturated(
     let (mut any_white, mut any_black, mut any_normal) = (false, false, false);
     for row in input.chunks(stride).take(ph) {
         scratch.class.extend(row[..pw].iter().map(|&v| {
-            let class = if v >= white - Y_TOLERANCE {
+            let class = if v >= high {
                 any_white = true;
                 WHITE
-            } else if v <= black + Y_TOLERANCE {
+            } else if v <= low {
                 any_black = true;
                 BLACK
             } else {
