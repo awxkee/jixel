@@ -1480,8 +1480,7 @@ pub(crate) fn write_ac_group(
         };
         let cfl = ctx.cfl_frame();
         // Every block is a DCT8 and the plan has no quantizer split.
-        let dct8_fine =
-            [0, 1, 2].map(|c| fine_block_context(c, STRATEGY_DCT as u8, false));
+        let dct8_fine = [0, 1, 2].map(|c| fine_block_context(c, STRATEGY_DCT, false));
         let nz = &mut num_nzeros[0];
         let out = &mut out[0];
         for by in 0..ysize_blocks {

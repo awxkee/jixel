@@ -75,7 +75,7 @@ pub(super) use global::{
 };
 pub(super) use local::{
     LOCAL_PALETTE_MAX_COLORS, LocalPaletteGroup, build_local_palette_group_limited,
-    ordered_local_palette, try_encode_local_palette_multi_group,
+    local_palette_candidate_pixels, ordered_local_palette, try_encode_local_palette_multi_group,
 };
 
 use super::GroupLayout;
@@ -382,7 +382,7 @@ pub(super) fn try_encode_palette_single_group(
             }
         };
         let nb_colors = palette.nb_colors;
-        let orders = local::local_palette_order_candidates(&palette);
+        let orders = local::local_palette_order_candidates(&palette, global::TOUR_OR_OPT_SEGMENT);
         let reuse_price = speed != crate::Speed::UltraFast;
         let (palette, price) = if reuse_price && orders.is_empty() {
             // The single-group caller only needs a rate comparison when

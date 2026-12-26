@@ -409,7 +409,7 @@ pub(super) fn prepare(flat: &mut FlatCoder, pool: &ThreadPool) -> Option<Plan> {
     // histogram counts even after scaling them by eight.
     if !matches!(
         frame.settings.speed,
-        crate::Speed::Fastest | crate::Speed::Fast
+        crate::Speed::UltraFast | crate::Speed::Fastest | crate::Speed::Fast
     ) || !frame.regular_rgb8()
         || flat.grid.single_group()
         || flat.layout != GroupLayout::DEFAULT

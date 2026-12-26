@@ -305,6 +305,11 @@ impl<'f, 'a> FlatCoder<'f, 'a> {
         )
     }
 
+    /// Whether the photo coder takes a frame of these planes.
+    pub(super) fn photo(mut self, pool: &ThreadPool) -> bool {
+        photo::prepare(&mut self, pool).is_some()
+    }
+
     /// Writes the complete frame: header, TOC and sections.
     pub(super) fn write_frame(
         mut self,

@@ -31,9 +31,9 @@
 
 use super::super::rct::inverse_ycocg;
 use super::global::{
-    Cooccurrence, PackedPalette, SCREEN_MIN_SHARE, bilevel_screen_share, build_global_palette,
-    cooccurrence, cooccurrence_chain_path, estimate_index_plane_cost, improve_chain_tour,
-    index_cost_rows, path_cooccurrence, ramp_path, screen_share,
+    Cooccurrence, PackedPalette, SCREEN_MIN_SHARE, TOUR_OR_OPT_SEGMENT, bilevel_screen_share,
+    build_global_palette, cooccurrence, cooccurrence_chain_path, estimate_index_plane_cost,
+    improve_chain_tour, index_cost_rows, path_cooccurrence, ramp_path, screen_share,
 };
 use super::{LOCAL_PALETTE_MAX_COLORS, build_local_palette_group_limited, visit_palette_colors};
 use crate::coder_scratch::CoderScratch;
@@ -151,7 +151,7 @@ fn chain_tour_never_lowers_the_path_cooccurrence() {
             }
             let cooc = Cooccurrence::from_dense(n, cooc);
             let chain = cooccurrence_chain_path(&cooc);
-            let tour = improve_chain_tour(&cooc, chain.clone());
+            let tour = improve_chain_tour(&cooc, chain.clone(), TOUR_OR_OPT_SEGMENT);
             let mut sorted = tour.clone();
             sorted.sort_unstable();
             assert_eq!(sorted, (0..n).collect::<Vec<_>>());

@@ -544,7 +544,7 @@ fn estimated_order_candidates(colors: &[[i32; 4]], cooc: &Cooccurrence) -> Vec<V
     let tour = if n > GLOBAL_PALETTE_MAX_COLORS {
         chain.clone()
     } else {
-        improve_chain_tour(cooc, chain.clone())
+        improve_chain_tour(cooc, chain.clone(), TOUR_OR_OPT_SEGMENT)
     };
     orders.push(order_of_path(&chain));
     if tour != chain {
@@ -1060,9 +1060,18 @@ pub(super) fn path_cooccurrence(cooc: &Cooccurrence, path: &[usize]) -> u64 {
 /// the colors at the ends of the segment moved and the path's own ends, and
 /// a round costs the graph's edges rather than the square of the palette.
 /// Segments of eight beat a dense search over every insertion point.
-pub(super) fn improve_chain_tour(cooc: &Cooccurrence, mut path: Vec<usize>) -> Vec<usize> {
+pub(super) const TOUR_OR_OPT_SEGMENT: usize = 8;
+/// The two fastest tiers move one or two colors at a time: the tour is a
+/// quarter of their palette frames, and the longer segments are worth under
+/// 0.2 % of a file there.
+pub(super) const FAST_TOUR_OR_OPT_SEGMENT: usize = 2;
+
+pub(super) fn improve_chain_tour(
+    cooc: &Cooccurrence,
+    mut path: Vec<usize>,
+    or_opt_segment: usize,
+) -> Vec<usize> {
     let n = cooc.len();
-    const TOUR_OR_OPT_SEGMENT: usize = 8;
     const TOUR_MAX_ROUNDS: usize = 16;
     if n < 3 {
         return path;
@@ -1126,7 +1135,7 @@ pub(super) fn improve_chain_tour(cooc: &Cooccurrence, mut path: Vec<usize>) -> V
         }
         // Or-opt: the segment [i, end) moves next to a neighbor of either
         // of its end colors, keeping or reversing its direction.
-        for len in 1..=TOUR_OR_OPT_SEGMENT.min(n - 2) {
+        for len in 1..=or_opt_segment.min(n - 2) {
             for i in 0..=n - len {
                 let end = i + len;
                 let (first, last) = (path[i], path[end - 1]);
