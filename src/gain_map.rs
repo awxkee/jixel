@@ -367,6 +367,7 @@ pub(crate) fn encode_gain_map(base: &EncodeConfig) -> Result<Option<EncodedGainM
         templates_active: false,
         templates_ground_only: false,
         template_probe: None,
+        gray: false,
     };
 
     let (w, h) = (gm.width, gm.height);

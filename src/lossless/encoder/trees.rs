@@ -265,6 +265,15 @@ pub(super) fn learn_tree_candidates(
             scratch,
         );
     }
+    if effort.palette_bands
+        && sources.palette
+        && frame.num_color == 3
+        && let Some(palette) = &palette
+    {
+        tournament.learn_banded_palette(
+            frame, color, &sources, palette, &layouts, best, pool, scratch,
+        );
+    }
     // A global palette that already won leaves nothing for per-group ones,
     // and building them would scan the image for nothing.
     let global_palette_won = best.bits() != bits_before_palette;
@@ -914,9 +923,17 @@ impl SourcePlan {
             *palette = palette_spare_wp == Some(true);
         }
         let large_palette = palette.is_some_and(GlobalPalette::is_large);
+        // At `Slow` the RGB candidate stays in further behind the palette
+        // (`RGB_COARSE_MARGIN`). Below it the wider margin changed one image
+        // of 136 and cost five others 2.8 times their encode.
+        let rgb_margin = if frame.settings.speed >= crate::Speed::Slow {
+            palette::RGB_COARSE_MARGIN
+        } else {
+            PALETTE_COARSE_MARGIN
+        };
         self.rgb = self.keep_both
             || large_palette
-            || (!unranked && rgb_coarse <= palette_coarse * PALETTE_COARSE_MARGIN);
+            || (!unranked && rgb_coarse <= palette_coarse * rgb_margin);
         // A gray plane's levels well ahead are learned alone
         // (`LEVELS_ALONE_COARSE_LEAD`).
         if !self.keep_both
@@ -930,9 +947,22 @@ impl SourcePlan {
         } else {
             PALETTE_COARSE_MARGIN
         };
+        // The index plane's own estimate is a second opinion at `Slow`: a
+        // palette it places ahead of the RGB tree stays in while the coarse
+        // learn has it within the wider margin. A doodle of 1914 colors
+        // ranked 1.12 at the coarse learn and 0.88 by the index estimate,
+        // and its palette frame wrote 6.6 % smaller.
+        let index_leads = !large_palette
+            && rgb_margin > PALETTE_COARSE_MARGIN
+            && palette
+                .and_then(GlobalPalette::index_bits)
+                .is_some_and(|bits| bits <= rgb_coarse)
+            && palette_coarse <= rgb_coarse * rgb_margin;
         self.palette = unranked
             || (palette_stage.is_some()
-                && (self.keep_both || palette_coarse <= rgb_coarse * palette_margin));
+                && (self.keep_both
+                    || index_leads
+                    || palette_coarse <= rgb_coarse * palette_margin));
 
         // Small images stop here: the preset ranking costs more than it finds.
         let rank_more = source_values_of(xsize, ysize, frame.coded_chans) >= RANK_MIN_VALUES;
@@ -1054,6 +1084,8 @@ struct Tournament {
     /// The best source's first-stage estimate so far: the bar a further
     /// candidate must clear before it is grown into a complete frame.
     best_source_coarse: f64,
+    /// The smallest final estimate of the global palette's frames.
+    palette_final: f64,
 }
 
 impl Tournament {
@@ -1065,6 +1097,7 @@ impl Tournament {
             rgb_coarse: f64::INFINITY,
             rgb_final: f64::INFINITY,
             best_source_coarse: f64::INFINITY,
+            palette_final: f64::INFINITY,
         }
     }
 
@@ -1184,26 +1217,60 @@ impl Tournament {
         // one column wider, cropped to the image by the decoder.
         let may_pad = matches!(frame.kind, ModularFrameKind::Regular) && frame.alpha.is_none();
         let packed = PackedPalette::new(palette, frame.xsize, frame.ysize, may_pad);
-        let padded_frame = packed
-            .as_ref()
-            .and_then(PackedPalette::padded_xsize)
-            .map(|xsize| CoreFrame {
+        let padded = |packed: Option<&PackedPalette<'_>>| {
+            let (xsize, ysize) = packed?.padded_size()?;
+            Some(CoreFrame {
                 xsize,
+                ysize,
                 kind: ModularFrameKind::RgbCrop {
                     x0: 0,
                     y0: 0,
                     width: xsize,
-                    height: frame.ysize,
+                    height: ysize,
                     full: true,
                     last: true,
                 },
                 ..*frame
-            });
+            })
+        };
+        let padded_frame = padded(packed.as_ref());
         let packed_frame = padded_frame.as_ref().unwrap_or(frame);
         let mut held: Option<(GroupLayout, LearnedCandidate)> = None;
         if packed.is_some() || palette.is_bilevel() {
-            let screen = palette.is_bilevel()
-                && palette.screen_share(frame.xsize, frame.ysize) >= palette::SCREEN_MIN_SHARE;
+            let screen_share = if palette.is_bilevel() {
+                palette.screen_share(frame.xsize, frame.ysize)
+            } else {
+                0.0
+            };
+            let screen = screen_share >= palette::SCREEN_MIN_SHARE;
+            // A page with some repeated screen also codes its index image
+            // four pixels to a sample (see `PackedPalette::blocks`), in a
+            // frame padded to even sizes. Its estimates do not rank it
+            // against the pair form (winners measure 0.88..1.19 of the
+            // pair estimate, losers from 1.01), so the frame is written
+            // and the smallest stays.
+            let blocks = (screen_share >= palette::BLOCKS_MIN_SHARE)
+                .then(|| PackedPalette::blocks(palette, frame.xsize, frame.ysize, may_pad))
+                .flatten();
+            let blocks_padded = padded(blocks.as_ref());
+            if let Some(blocks) = &blocks {
+                let arm = blocks.source();
+                let frame = blocks_padded.as_ref().unwrap_or(frame);
+                if let Some((layout, cand, _)) = self.learn_palette_layouts(
+                    frame,
+                    sources,
+                    &arm,
+                    palette_layouts,
+                    None,
+                    f64::INFINITY,
+                    pool,
+                    scratch,
+                ) {
+                    self.write_palette(
+                        frame, color, sources, &arm, layout, &cand, best, pool, scratch,
+                    );
+                }
+            }
             let mut arms: Vec<MaSource<'_>> = Vec::with_capacity(3);
             if let Some(packed) = packed.as_ref().filter(|packed| !packed.races_coarse()) {
                 arms.push(packed.source());
@@ -1494,6 +1561,48 @@ impl Tournament {
         )
     }
 
+    /// 5d': the global palette's banded form (`GlobalPalette::banded`), for
+    /// an image whose bands share few colors. It is learned in full and
+    /// written when its final estimate undercuts the plain palette's.
+    #[allow(clippy::too_many_arguments)]
+    fn learn_banded_palette(
+        &mut self,
+        frame: &CoreFrame<'_>,
+        color: &mut ColorTransform<'_>,
+        sources: &SourcePlan,
+        palette: &GlobalPalette,
+        layouts: &LayoutPlan,
+        best: &mut SmallestFrame,
+        pool: &ThreadPool,
+        scratch: &mut CoderScratch,
+    ) {
+        if !self.palette_final.is_finite() || palette.is_large() || palette.is_bilevel() {
+            return;
+        }
+        let Some(banded) = palette.banded(frame.xsize, frame.ysize, pool, scratch) else {
+            return;
+        };
+        let source = banded.source(frame.xsize, frame.ysize);
+        let Some((layout, cand, coarse)) = self.learn_palette_layouts(
+            frame,
+            sources,
+            &source,
+            &layouts.all[..1],
+            None,
+            f64::INFINITY,
+            pool,
+            scratch,
+        ) else {
+            return;
+        };
+        if cand.est_real < self.palette_final {
+            self.write_palette(
+                frame, color, sources, &source, layout, &cand, best, pool, scratch,
+            );
+            self.best_source_coarse = self.best_source_coarse.min(coarse);
+        }
+    }
+
     /// Writes the learned palette frame and offers it to `best`. The frame
     /// write (tokenize, code, sections) is the palette candidate's most
     /// expensive step after the learn; a final estimate clearly behind the
@@ -1511,6 +1620,7 @@ impl Tournament {
         pool: &ThreadPool,
         scratch: &mut CoderScratch,
     ) {
+        self.palette_final = self.palette_final.min(cand.est_real);
         if !sources.keep_both && cand.est_real > self.rgb_final * PALETTE_FINAL_MARGIN {
             return;
         }

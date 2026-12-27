@@ -829,6 +829,18 @@ fn joint_split(
                     continue;
                 }
                 let (_, k, c, a) = best;
+                // A pixel that is mostly ink shows the base under it for the
+                // rest, and beside transparency that base continues into
+                // pixels nobody sees, which the coder fills as it likes: a
+                // cut-out's outline came back with 1260 opaque pixels over 30
+                // levels off, all within two pixels of its edge. Such a
+                // pixel stays in the base as it is.
+                if c >= 0.5
+                    && alpha
+                        .is_some_and(|alpha| neighbors8(i, width, height).any(|j| alpha[j] != 255))
+                {
+                    continue;
+                }
                 mixes.push((k as u8, best.0));
                 ink[o] = slots[k] as u8 + 1;
                 coverage[o] = a;

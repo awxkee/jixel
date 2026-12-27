@@ -268,6 +268,9 @@ effort_gates! {
     /// A frame of 4097 to 16384 colors learns a global palette beside its
     /// other sources (`OrderRace::large`).
     palette_large,
+    /// A global palette's banded form, entries of their own for every band
+    /// of the image, is learned beside it (`GlobalPalette::banded`).
+    palette_bands,
     tree_group_palette,
     tree_ctx_v1,
     /// Gradient and photo-like rectangles of a screenshot as cropped frames
@@ -429,6 +432,7 @@ static MEDIUM_SLOW: Effort = Effort {
     tree_deep_final: false,
     tree_fresh_final_samples: false,
     palette_order_race: false,
+    palette_bands: false,
     patches_default: false,
     region_frames: false,
     ..SLOW

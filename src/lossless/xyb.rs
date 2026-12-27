@@ -409,12 +409,14 @@ pub(crate) fn encode_frame_lossless_xyb_page(
     );
 }
 
-/// One lossless 8-bit RGB(+alpha) frame of a layered codestream.
+/// One lossless 8-bit RGB(+alpha) frame of a layered codestream; `gray`
+/// when `linear` holds one gray plane.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_frame_lossless_layer(
     linear: &Image3Si,
     alpha: &AlphaPlane,
     kind: ModularFrameKind<'_>,
+    gray: bool,
     speed: crate::Speed,
     decoding_speed: crate::DecodingSpeed,
     pool: &ThreadPool,
@@ -431,6 +433,7 @@ pub(crate) fn encode_frame_lossless_layer(
         Some(alpha),
         LosslessSettings {
             lossy_layer: true,
+            num_color: if gray { 1 } else { 3 },
             ..LosslessSettings::rgb8(speed, decoding_speed)
         },
         kind,

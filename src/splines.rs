@@ -112,6 +112,7 @@ pub(crate) struct SplinesContext {
     #[cfg(any(not(target_arch = "aarch64"), test))]
     fit_add_scaled: fn(&mut [f64], &[f64], f64),
     fit_accumulate: FitAccumulateFn,
+    fit_batch: fn(&mut fit::FitSystem, &fit::FitBatch),
     fit_sub_dot: fn(f64, &[f64], &[f64]) -> f64,
     fit_score: FitScoreFn,
     #[cfg(any(not(target_arch = "aarch64"), test))]
@@ -143,6 +144,7 @@ impl SplinesContext {
             #[cfg(any(not(target_arch = "aarch64"), test))]
             fit_add_scaled: fit::add_scaled_scalar,
             fit_accumulate: fit::accumulate_fit_scalar,
+            fit_batch: fit::accumulate_batch::<false>,
             fit_sub_dot: fit::sub_dot_scalar,
             fit_score: fit::fit_score_scalar,
             #[cfg(any(not(target_arch = "aarch64"), test))]
@@ -188,6 +190,7 @@ impl SplinesContext {
             fit_accumulate: |ata, atb, btb, row, target| unsafe {
                 fit_neon::accumulate_fit_neon(ata, atb, btb, row, target)
             },
+            fit_batch: fit::accumulate_batch::<true>,
             fit_sub_dot: |acc, left, right| unsafe { fit_neon::sub_dot_neon(acc, left, right) },
             fit_score: |ata, rhs, sol| unsafe { fit_neon::fit_score_neon(ata, rhs, sol) },
             ..kernels
@@ -274,6 +277,7 @@ impl SplinesContext {
                 fit_accumulate: |ata, atb, btb, row, target| unsafe {
                     avx::accumulate_fit_avx2(ata, atb, btb, row, target)
                 },
+                fit_batch: |system, batch| unsafe { fit::accumulate_batch_avx2(system, batch) },
                 fit_sub_dot: |acc, left, right| unsafe { avx::sub_dot_avx2(acc, left, right) },
                 fit_score: |ata, rhs, sol| unsafe { avx::fit_score_avx2(ata, rhs, sol) },
                 ..kernels
@@ -460,26 +464,40 @@ fn catmull_rom_spans_with(
         return vec![control[0]];
     }
     let n = control.len();
-    let mut p = Vec::with_capacity(n + 2);
-    p.push(Point::new(
-        control[0].x + (control[0].x - control[1].x),
-        control[0].y + (control[0].y - control[1].y),
-    ));
-    p.extend_from_slice(control);
-    p.push(Point::new(
-        control[n - 1].x + (control[n - 1].x - control[n - 2].x),
-        control[n - 1].y + (control[n - 1].y - control[n - 2].y),
-    ));
+    // A local edit often samples only a few spans of a much longer
+    // spline. Form the two extrapolated endpoints only when needed.
+    let extrapolate =
+        |a: Point<f32>, b: Point<f32>| Point::new(a.x + (a.x - b.x), a.y + (a.y - b.y));
     let mut out = Vec::with_capacity(spans.len() * SPAN_STEPS.len() + 1);
-    for q in p.array_windows::<4>().skip(spans.start).take(spans.len()) {
-        out.push(q[1]);
-        let mut d = [0f32; 3];
+    let length = |a: Point<f32>, b: Point<f32>| fast_hypot(b.x - a.x, b.y - a.y).sqrt();
+    let mut d = [0f32; 3];
+    for i in spans.clone() {
+        let a = control[i];
+        let b = control[i + 1];
+        let left = if i == 0 {
+            extrapolate(a, b)
+        } else {
+            control[i - 1]
+        };
+        let right = if i + 2 == n {
+            extrapolate(b, a)
+        } else {
+            control[i + 2]
+        };
+        if i == spans.start {
+            d[0] = length(left, a);
+            d[1] = length(a, b);
+        } else {
+            d[0] = d[1];
+            d[1] = d[2];
+        }
+        d[2] = length(b, right);
         let mut t = [0f32; 4];
         for k in 0..3 {
-            d[k] = fast_hypot(q[k + 1].x - q[k].x, q[k + 1].y - q[k].y).sqrt();
             t[k + 1] = t[k] + d[k];
         }
-        sample_span(q, d, t, &mut out);
+        out.push(a);
+        sample_span(&[left, a, b, right], d, t, &mut out);
     }
     out.push(control[spans.end]);
     out
@@ -1076,6 +1094,16 @@ mod tests {
                     .zip(&scalar)
                     .all(|(&a, &b)| same_point(a, b))
             );
+            // A local trial starts with a fresh set of knot distances.
+            // Include both ends, interior spans and a single-point range.
+            for start in 0..control.len() {
+                for end in start..control.len() {
+                    let part = catmull_rom_spans(&control, start..end);
+                    let expected = &selected[start * SPAN_STEPS.len()..=end * SPAN_STEPS.len()];
+                    assert_eq!(part.len(), expected.len());
+                    assert!(part.iter().zip(expected).all(|(&a, &b)| same_point(a, b)));
+                }
+            }
             // The arc walker requires positions where adding a one-pixel step can progress.
             if control[0].x < 1e6 {
                 let selected = equally_spaced(&selected);
