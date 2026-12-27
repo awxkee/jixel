@@ -593,6 +593,9 @@ pub struct EncodeConfig {
     /// The plain arm of the glyph-template race: glyph searches report how
     /// many shapes templates could share.
     pub(crate) template_probe: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// The RGB samples are one gray plane repeated ([`encode_image_gray`]
+    /// through the RGB arms): every file the arms write is a gray image.
+    pub(crate) gray: bool,
 }
 
 /// Order in which a lossy VarDCT frame stores its groups. A progressive
@@ -751,6 +754,7 @@ impl Default for EncodeConfig {
             patches_lite: false,
             lossy_fallback: false,
             template_probe: None,
+            gray: false,
         }
     }
 }
@@ -1667,6 +1671,17 @@ pub fn encode_image(
             encode_image(input, width, height, config)
         });
     }
+    // Lossy RGB samples that repeat one gray plane code as the gray image
+    // (as lossless ones do, see `encode_gray_input`): its file declares one
+    // color channel, and shaded art takes the gray path's quantized page
+    // (`few_level::quantize_shaded`).
+    if !config.lossless
+        && config.icc_profile.is_none()
+        && checked_buffer_size::<u8>(width, height, 3).is_ok_and(|size| size == input.len())
+        && crate::gray_scan::is_gray(input, width, 3)
+    {
+        return encode_image_gray(&gray_plane(input), width, height, config);
+    }
     let coded = encode_rgb_templates(input, width, height, config)?;
     // Once, against the finished file: the lossy arms code the image
     // several times over on their way to it.
@@ -1687,6 +1702,11 @@ fn encode_rgb_templates(
     height: usize,
     config: &EncodeConfig,
 ) -> Result<Vec<u8>, EncodeError> {
+    // Templates need an alpha channel and an RGB atlas: a gray image keeps
+    // the plain encode.
+    if config.gray {
+        return encode_image_rgb(input, width, height, config);
+    }
     race_glyph_templates(config, width, height, |config| {
         if config.templates_active {
             encode_lossy_u8_alpha::<3>(input, width, height, config)
@@ -1866,6 +1886,11 @@ fn encode_image_rgb(
         exact.lossy_fallback = true;
         return encode_image_rgb(quantized.as_flattened(), width, height, &exact);
     }
+    if config.lossless && config.gray {
+        let mut exact = config.clone();
+        exact.gray = false;
+        return encode_gray_impl::<1>(&gray_plane(input), width, height, &exact);
+    }
     if config.lossless {
         let region_policy = !config.upsampling
             && match config.speed {
@@ -1903,6 +1928,13 @@ fn encode_image_rgb(
         );
     }
     encode_rgb_lossy_arms(input, width, height, config)
+}
+
+/// The one plane of RGB samples that repeat a gray plane.
+fn gray_plane(rgb: &[u8]) -> Vec<u8> {
+    let pixels = rgb.as_chunks::<3>().0;
+    debug_assert!(pixels.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
+    pixels.iter().map(|p| p[1]).collect()
 }
 
 /// Whether the mix-palette arms run: lossy XYB sRGB at `Medium` and up.
@@ -2188,7 +2220,7 @@ fn palette_page_arm(
                 lossless: false,
                 xyb_encoded: true,
                 xyb: &ctx.xyb,
-                grayscale: false,
+                grayscale: config.gray,
                 orientation: config.orientation,
                 lossy_modular_16: false,
                 extra_16: false,
@@ -2312,6 +2344,9 @@ struct VectorSearch<'source, 'pixels> {
     snapped_floor: Option<(u32, Vec<u8>)>,
     plain_split: bool,
     prefer_flattened: bool,
+    /// Color changes between neighbors in the base of the plain split, when
+    /// its encode was given up (see [`VECTOR_GIVE_UP`]).
+    given_up_changes: Option<usize>,
 }
 
 impl<'source, 'pixels> VectorSearch<'source, 'pixels> {
@@ -2323,6 +2358,7 @@ impl<'source, 'pixels> VectorSearch<'source, 'pixels> {
             snapped_floor: None,
             plain_split: false,
             prefer_flattened: false,
+            given_up_changes: None,
         }
     }
 
@@ -2382,6 +2418,9 @@ fn snapped_vector_race(
         .into_iter()
         .filter(|&s| s < nominal && s >= floor);
     let mut smallest: Option<Vec<u8>> = None;
+    // The handover below reads `smallest` only while it is under twice the
+    // finished encode, and no step wins from there.
+    let give_up = Some(VECTOR_GIVE_UP * current.len());
     for steps in std::iter::once(nominal).chain(coarser) {
         let snapped = if let Some((_, bytes)) = search
             .snapped_floor
@@ -2392,7 +2431,21 @@ fn snapped_vector_race(
             let Some(split) = search.split_snapped(steps) else {
                 break;
             };
-            encode_vector_layers(split, width, height, config)?.bytes
+            // The plain split was given up at twice the plain encode; the
+            // snap must have flattened much of its base for this one to
+            // differ. A base codes at steady bytes per color change (within
+            // a quarter between the two splits of one image), so halving
+            // the bytes takes the changes under 0.63.
+            if let Some(plain_changes) = search.given_up_changes
+                && base_changes(&split.base, width) as f64
+                    > SNAP_KEPT_CHANGES * plain_changes as f64
+            {
+                break;
+            }
+            match encode_vector_layers_within(split, width, height, config, give_up)? {
+                Some(encoded) => encoded.bytes,
+                None => break,
+            }
         };
         // A coarser encode gives edge quality away, and the finished encode
         // may be the vector one at full precision: it must save a tenth
@@ -2406,8 +2459,15 @@ fn snapped_vector_race(
         if snapped.len() < limit {
             return Ok(snapped);
         }
+        // Coarser edges take little off (8 % at most over 16 gray pages):
+        // an encode this far over is not carried further, unless the
+        // handover below still wants the smallest one.
+        let far = snapped.len() as f64 > SNAP_COARSER_REACH * current.len() as f64;
         if smallest.as_ref().is_none_or(|s| snapped.len() < s.len()) {
             smallest = Some(snapped);
+        }
+        if far && (search.plain_split || config.distance < SNAP_HANDOVER_MIN_DISTANCE) {
+            break;
         }
     }
     // Art only the snapped split takes hands over the same way as
@@ -2434,6 +2494,30 @@ fn snapped_vector_race(
         });
     }
     Ok(current)
+}
+
+/// Share of the plain split's base color changes a snapped split may keep
+/// and still be coded after the plain one was given up.
+const SNAP_KEPT_CHANGES: f64 = 0.65;
+
+/// A snapped encode past this many times the finished one ends the search
+/// of coarser edge precisions.
+const SNAP_COARSER_REACH: f64 = 1.25;
+
+/// Pixels of an interleaved RGB frame whose color differs from the pixel to
+/// their left, plus those that differ from the pixel above.
+fn base_changes(rgb: &[u8], width: usize) -> usize {
+    let px = rgb.as_chunks::<3>().0;
+    let across = px
+        .chunks_exact(width)
+        .map(|row| row.windows(2).filter(|pair| pair[0] != pair[1]).count())
+        .sum::<usize>();
+    let down = px
+        .iter()
+        .zip(&px[width.min(px.len())..])
+        .filter(|(above, below)| above != below)
+        .count();
+    across + down
 }
 
 /// Distance from which the snapped split's handover runs.
@@ -2666,8 +2750,11 @@ fn vector_arm(
     // the layers, far above VarDCT in quality, are kept up to that margin.
     // Repeated-glyph patches code thin text far below the model, which does
     // not see them: there the plain encode sets the budget and the vector
-    // encode is one candidate among the layer stacks.
-    if glyph_text {
+    // encode is one candidate among the layer stacks. So it is on a gray
+    // image: the model was fitted on color art, and a gray VarDCT encode,
+    // with no chroma to code, measures 0.08..1.1 of it (median 0.51 of 86
+    // gray pages at distance 1.2).
+    if glyph_text || config.gray {
         race.plain = Some(encode_without_layers(input, width, height, config)?);
     }
     let budget = match &race.plain {
@@ -2679,7 +2766,16 @@ fn vector_arm(
             estimate * crate::vector_layers::VARDCT_BYTES_MARGIN
         }
     };
-    let encoded = encode_vector_layers(split, width, height, config)?;
+    // Against a real plain encode a hopeless vector encode stops early.
+    let give_up = race
+        .plain
+        .as_ref()
+        .map(|plain| VECTOR_GIVE_UP * plain.len());
+    let changes = give_up.map(|_| base_changes(&split.base, width));
+    let Some(encoded) = encode_vector_layers_within(split, width, height, config, give_up)? else {
+        search.given_up_changes = changes;
+        return Ok(VectorArm::Raced(race));
+    };
     // Reuse a clear win from the nominal split to price alternate edge
     // precisions. Close races keep both representations: some line art
     // compresses better as separate fill and coverage frames.
@@ -2869,6 +2965,7 @@ fn encode_rgb_frame(
     ctx.set_coding(config.coding_transform, distance);
     let cfg = EncodeConfigImpl::with_distance(distance)
         .with_progressive_from(config)
+        .with_grayscale(config.gray)
         .with_icc_profile(config.icc_profile.clone())
         .with_exif(config.exif.clone())
         .with_gain_map(encode_gain_map(config)?)
@@ -2965,19 +3062,23 @@ fn select_ink_layered_margin(
     // times, and strokes extracted from photographed text are not exact, so
     // the stack must simply be smaller than the plain encode.
     let photographic = plan.textured > INK_MODEL_MAX_TEXTURED;
+    // Nor is the model trusted on a gray image (see `vector_arm`): the stack
+    // is built to the same budget as that of an RGB image, and must then be
+    // smaller than the plain encode.
+    let gray = config.gray;
     // Only the bytes outlive the stack: release its planes and context before
     // the plain encode allocates its own.
     let Some(stack) = InkStack::encode(plan, width, height, config, alpha.as_ref(), budget)? else {
         return ordinary(alpha).map(ordinary_only);
     };
-    if !glyph_text && !photographic && stack.len() as f64 <= budget {
+    if !glyph_text && !photographic && !gray && stack.len() as f64 <= budget {
         let outcome = stack_outcome(stack.len(), budget);
         return Ok((stack, outcome));
     }
     // Past the modeled VarDCT size the plain encode decides: the stack, exact
     // on its strokes, may cost one quality step more than it.
     let plain = ordinary(alpha)?;
-    let step = if glyph_text || photographic {
+    let step = if glyph_text || photographic || gray {
         1.0
     } else {
         INK_STACK_STEP
@@ -3135,7 +3236,7 @@ impl InkStack {
                 lossless: false,
                 xyb_encoded: true,
                 xyb: &self.ctx.xyb,
-                grayscale: false,
+                grayscale: config.gray,
                 orientation: config.orientation,
                 lossy_modular_16: false,
                 extra_16: false,
@@ -3617,7 +3718,7 @@ fn encode_crop_stack(
                 lossless: false,
                 xyb_encoded: true,
                 xyb: &ctx.xyb,
-                grayscale: false,
+                grayscale: config.gray,
                 orientation: config.orientation,
                 lossy_modular_16: false,
                 extra_16: false,
@@ -3718,9 +3819,38 @@ fn encode_vector_layers(
     height: usize,
     config: &EncodeConfig,
 ) -> Result<VectorEncode, EncodeError> {
+    let encoded = encode_vector_layers_within(split, width, height, config, None)?;
+    Ok(encoded.expect("no limit to give up at"))
+}
+
+/// A vector encode whose base frame alone is this many times the encode it
+/// races is given up: the base holds what the split could not flatten, the
+/// band and the single frame add to it or take a tenth off, and of 26 gray
+/// pages the smallest win was 0.64 of the raced encode.
+const VECTOR_GIVE_UP: usize = 2;
+
+/// [`encode_vector_layers`], or `None` once the base frame alone is over
+/// `give_up` bytes: the band and single-frame encodes, two thirds of the
+/// work, are then skipped.
+fn encode_vector_layers_within(
+    split: crate::vector_layers::VectorSplit,
+    width: usize,
+    height: usize,
+    config: &EncodeConfig,
+    give_up: Option<usize>,
+) -> Result<Option<VectorEncode>, EncodeError> {
     use crate::patches::ModularFrameKind;
     let pixels = width * height;
+    let gray = config.gray;
     let convert = |rgb: &[u8], image: &mut Image3Si| {
+        if gray {
+            let plane = image.plane_mut(0).as_mut_slice();
+            for (out, pixel) in plane.iter_mut().zip(rgb.as_chunks::<3>().0) {
+                debug_assert!(pixel[0] == pixel[1] && pixel[1] == pixel[2]);
+                *out = i32::from(pixel[1]);
+            }
+            return;
+        }
         rgb8_to_ycocg(
             rgb.as_chunks::<3>().0,
             image.all_planes_mut().map(|plane| plane.as_mut_slice()),
@@ -3738,7 +3868,11 @@ fn encode_vector_layers(
         .iter()
         .any(|&a| a != 0)
         .then_some((layer, AlphaPlane::from_u8(coverage)));
-    let mut image = Image3Si::new(width, height);
+    let mut image = if gray {
+        Image3Si::try_new_per_plane([(width, height), (0, 0), (0, 0)])?
+    } else {
+        Image3Si::new(width, height)
+    };
     let mut scratch = Box::new(CoderScratch::lossless());
     let mut w = BitWriter::new();
     w.write(8, 0xFF);
@@ -3755,7 +3889,7 @@ fn encode_vector_layers(
             lossless: true,
             xyb_encoded: false,
             xyb: &XybMatrix::SPEC,
-            grayscale: false,
+            grayscale: config.gray,
             orientation: config.orientation,
             lossy_modular_16: false,
             extra_16: false,
@@ -3795,6 +3929,7 @@ fn encode_vector_layers(
             } else {
                 ModularFrameKind::Regular
             },
+            gray,
             speed,
             decoding_speed,
             &pool,
@@ -3803,12 +3938,16 @@ fn encode_vector_layers(
         );
     }
     let base_bytes = (w.bits_written() - start) / 8;
+    if give_up.is_some_and(|limit| base_bytes > limit) {
+        return Ok(None);
+    }
     if let Some((layer, coverage)) = band.as_ref().filter(|_| !single_only) {
         convert(layer, &mut image);
         crate::lossless::encode_frame_lossless_layer(
             &image,
             coverage,
             ModularFrameKind::RgbBlendLast,
+            gray,
             speed,
             decoding_speed,
             &pool,
@@ -3857,6 +3996,7 @@ fn encode_vector_layers(
             &image,
             &base_alpha,
             ModularFrameKind::Regular,
+            gray,
             speed,
             decoding_speed,
             &pool,
@@ -3881,12 +4021,12 @@ fn encode_vector_layers(
         false,
         encode_gain_map(config)?.as_ref(),
     )?;
-    Ok(VectorEncode {
+    Ok(Some(VectorEncode {
         layered: bytes.len() + saved,
         bytes,
         base: base_bytes,
         band: band_bytes,
-    })
+    }))
 }
 
 /// Encode interleaved 8-bit RGBA samples. Lossy RGB samples use
@@ -3919,6 +4059,14 @@ pub fn encode_image_with_alpha(
         return Err(EncodeError::InvalidDistance(config.distance));
     }
 
+    if config.lossless && config.gray {
+        let mut exact = config.clone();
+        exact.gray = false;
+        let pixels = input.as_chunks::<4>().0;
+        debug_assert!(pixels.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
+        let gray_alpha: Vec<u8> = pixels.iter().flat_map(|p| [p[1], p[3]]).collect();
+        return encode_gray_impl::<2>(&gray_alpha, width, height, &exact);
+    }
     if config.lossless {
         return encode_with_config_loseless(
             input,
@@ -4142,6 +4290,7 @@ fn encode_lossy_u8_alpha_frame<const CHANNELS: usize>(
     apply_yellow_opsin(&mut ctx, &linear, distance);
     let cfg = EncodeConfigImpl::with_distance(distance)
         .with_progressive_from(config)
+        .with_grayscale(config.gray)
         .with_alpha(alpha)
         .with_icc_profile(config.icc_profile.clone())
         .with_exif(config.exif.clone())
@@ -4400,6 +4549,57 @@ fn encode_gray_impl<const CHANNELS: usize>(
                 .with_upsampling(config.upsampling)
                 .with_num_threads(config.num_threads),
         );
+    }
+    // Gray with alpha takes the arms of an RGBA image of the same pixels
+    // (vector layers, ink stack, mix palette), each writing a gray file.
+    if CHANNELS == 2 && config.coding_transform == CodingTransform::Xyb {
+        let rgba: Vec<u8> = pixels
+            .iter()
+            .flat_map(|px| [px[0], px[0], px[0], px[1]])
+            .collect();
+        let mut config = config.clone();
+        config.gray = true;
+        let coded = encode_lossy_u8_alpha::<4>(&rgba, width, height, &config)?;
+        if let Some(mixed) = rgba_mix_palette_arm(&rgba, width, height, &config, coded.len())? {
+            return Ok(mixed);
+        }
+        return Ok(coded);
+    }
+    // An opaque gray image takes the arms of an RGB one of the same pixels
+    // (layers, crop frames, palettes), each writing a gray file.
+    if CHANNELS == 1 && config.coding_transform == CodingTransform::Xyb {
+        let rgb: Vec<u8> = input.iter().flat_map(|&v| [v; 3]).collect();
+        let mut config = config.clone();
+        config.gray = true;
+        let mut coded = encode_rgb_templates(&rgb, width, height, &config)?;
+        if let Some(mixed) = mix_palette_arm(&rgb, width, height, &config, coded.len())? {
+            coded = mixed;
+        } else if let Some(page) = palette_page_arm(&rgb, width, height, &config, coded.len())? {
+            coded = page;
+        }
+        drop(rgb);
+        // Shaded art with flat fills also races its quantized page through
+        // the lossless coder (see [`crate::few_level::quantize_shaded`]),
+        // where its differences promise a file near the lossy one: the
+        // second encode costs about what a `Medium` lossy one does.
+        if config.speed >= Speed::Medium
+            && bilevel_codes_exactly(&config)
+            && let Some(quantized) =
+                crate::few_level::quantize_shaded(input, width, height, config.distance)
+            && crate::few_level::difference_bytes(&quantized, width)
+                <= crate::few_level::shaded_max_difference_share(config.speed >= Speed::Slow)
+                    * coded.len() as f64
+        {
+            let mut exact = config.clone();
+            exact.gray = false;
+            exact.lossless = true;
+            exact.lossy_fallback = true;
+            let shaded = encode_gray_impl::<1>(&quantized, width, height, &exact)?;
+            if shaded.len() < coded.len() {
+                return Ok(shaded);
+            }
+        }
+        return Ok(coded);
     }
     let distance = config.distance.max(MIN_DISTANCE);
     let decoder = TransferLut::for_gray(8, config.color_encoding.transfer, config.intensity_target);
@@ -7507,6 +7707,95 @@ mod gray_input_tests {
             .with_decoding_speed(config.decoding_speed)
             .with_upsampling(config.upsampling)
             .with_num_threads(config.num_threads)
+    }
+
+    /// A lossy gray image with alpha takes the layer arms of an RGBA one: a
+    /// flat cut-out codes far below its plain frame.
+    #[test]
+    fn lossy_gray_alpha_flat_art_takes_the_layer_arms() {
+        let (width, height) = (256usize, 256usize);
+        let gray_alpha: Vec<u8> = (0..width * height)
+            .flat_map(|i| {
+                let (x, y) = ((i % width) as f32 - 128.0, (i / width) as f32 - 128.0);
+                let radius = (x * x + y * y).sqrt();
+                // A flat disc with a flat ring, anti-aliased against nothing.
+                let cover = (100.0 - radius + 0.5).clamp(0.0, 1.0);
+                let value = if radius < 60.0 { 60 } else { 190 };
+                [value, (255.0 * cover).round() as u8]
+            })
+            .collect();
+        let config = EncodeConfig::default()
+            .with_distance(1.0)
+            .with_speed(Speed::Slow)
+            .with_num_threads(1);
+        let mut plain = config.clone();
+        plain.vector_layers = false;
+        plain.ink_layer = false;
+        let layered = encode_image_gray_alpha(&gray_alpha, width, height, &config).unwrap();
+        let plain = encode_image_gray_alpha(&gray_alpha, width, height, &plain).unwrap();
+        assert!(
+            layered.len() * 10 < plain.len() * 9,
+            "{} against {} plain",
+            layered.len(),
+            plain.len()
+        );
+    }
+
+    /// Lossy RGB input that repeats one gray plane is the gray image's file;
+    /// one pixel of color keeps it RGB.
+    #[test]
+    fn lossy_gray_rgb_input_codes_as_the_gray_image() {
+        let (width, height) = (96usize, 64usize);
+        let gray: Vec<u8> = (0..width * height)
+            .map(|i| ((i % width * 2 + i / width * 3) ^ (i / 7)) as u8)
+            .collect();
+        let mut rgb: Vec<u8> = gray.iter().flat_map(|&v| [v; 3]).collect();
+        for speed in [Speed::Fast, Speed::Medium] {
+            let config = EncodeConfig::default()
+                .with_distance(1.5)
+                .with_speed(speed)
+                .with_num_threads(1);
+            let as_gray = encode_image_gray(&gray, width, height, &config).unwrap();
+            assert_eq!(encode_image(&rgb, width, height, &config).unwrap(), as_gray);
+            rgb[5] ^= 0x40;
+            assert_ne!(encode_image(&rgb, width, height, &config).unwrap(), as_gray);
+            rgb[5] ^= 0x40;
+        }
+    }
+
+    /// A lossy gray image takes the layer arms of an RGB one: flat art codes
+    /// far below its plain VarDCT frame.
+    #[test]
+    fn lossy_gray_flat_art_takes_the_layer_arms() {
+        let (width, height) = (256usize, 256usize);
+        let gray: Vec<u8> = (0..width * height)
+            .map(|i| {
+                let (x, y) = ((i % width) as f32 - 128.0, (i / width) as f32 - 120.0);
+                // An anti-aliased disc over a flat ground, and a flat bar.
+                let cover = (70.0 - (x * x + y * y).sqrt() + 0.5).clamp(0.0, 1.0);
+                if i / width >= 224 {
+                    120
+                } else {
+                    (200.0 - 160.0 * cover).round() as u8
+                }
+            })
+            .collect();
+        let config = EncodeConfig::default()
+            .with_distance(1.0)
+            .with_speed(Speed::Slow)
+            .with_num_threads(1);
+        let mut plain = config.clone();
+        plain.vector_layers = false;
+        plain.ink_layer = false;
+        plain.crop_frames = false;
+        let layered = encode_image_gray(&gray, width, height, &config).unwrap();
+        let plain = encode_image_gray(&gray, width, height, &plain).unwrap();
+        assert!(
+            layered.len() * 10 < plain.len() * 9,
+            "{} against {} plain",
+            layered.len(),
+            plain.len()
+        );
     }
 
     /// RGB and RGBA input that the scan finds gray codes, sample depth by

@@ -40,7 +40,7 @@ use super::render::{DotDraw, RenderPlan, TiledSpline};
 use super::render_spline;
 use super::{
     CTX_DCT, CTX_NUM_POINTS, CTX_POINTS, NUM_SPLINE_CONTEXTS, PixelBox, Point, QUANT_ADJUST,
-    QuantizedSpline, SplineSet, spline_tokens,
+    QuantizedSpline, SplineSet, sample_curve, spline_tokens,
 };
 use crate::adaptive_quant::dirty_log2f;
 use crate::bit_writer::BitWriter;
@@ -413,7 +413,7 @@ struct TrialBlock {
 #[derive(Clone, Copy)]
 enum BlockCosts<'a> {
     Current(&'a [Option<(f32, f32)>]),
-    Original(&'a [OnceLock<(f32, f32)>]),
+    Shared(&'a [OnceLock<(f32, f32)>]),
 }
 
 impl TrialBlock {
@@ -465,15 +465,14 @@ impl TrialBlock {
     }
 
     #[inline]
-    fn add_delta(
+    fn delta(
         &mut self,
         model: &BlockModel,
         current: &Image3F,
         quant_field: &[f32],
         cache: BlockCosts<'_>,
         forbidden: Option<&[bool]>,
-        delta: &mut f32,
-    ) -> Option<()> {
+    ) -> Option<f32> {
         let (w, h) = (current.xsize(), current.ysize());
         let blocks_w = w.div_ceil(8);
         let (bx, by) = (self.cell % blocks_w, self.cell / blocks_w);
@@ -494,7 +493,7 @@ impl TrialBlock {
                 })
         });
         if !touched {
-            return Some(());
+            return Some(0.0);
         }
         if forbidden.is_some_and(|mask| mask[self.cell]) {
             return None;
@@ -514,11 +513,10 @@ impl TrialBlock {
                 .copied()
                 .flatten()
                 .unwrap_or_else(base_cost),
-            BlockCosts::Original(cache) => *cache[self.cell].get_or_init(base_cost),
+            BlockCosts::Shared(cache) => *cache[self.cell].get_or_init(base_cost),
         };
         let (d1, r1) = model.pixels_cost(&self.pixels, qac);
-        *delta += (d1 - d0) + crate::ac_strategy::RD_LAMBDA * (r1 - r0);
-        Some(())
+        Some((d1 - d0) + crate::ac_strategy::RD_LAMBDA * (r1 - r0))
     }
 }
 
@@ -637,16 +635,30 @@ impl Trial {
         cache: &[Option<(f32, f32)>],
         forbidden: Option<&[bool]>,
     ) -> Option<f32> {
+        self.delta_with(
+            model,
+            current,
+            quant_field,
+            BlockCosts::Current(cache),
+            forbidden,
+            |_| {},
+        )
+    }
+
+    fn delta_with(
+        &mut self,
+        model: &BlockModel,
+        current: &Image3F,
+        quant_field: &[f32],
+        cache: BlockCosts<'_>,
+        forbidden: Option<&[bool]>,
+        mut save: impl FnMut(f32),
+    ) -> Option<f32> {
         let mut delta = 0.0;
         for block in &mut self.blocks {
-            block.add_delta(
-                model,
-                current,
-                quant_field,
-                BlockCosts::Current(cache),
-                forbidden,
-                &mut delta,
-            )?;
+            let term = block.delta(model, current, quant_field, cache, forbidden)?;
+            save(term);
+            delta += term;
         }
         Some(delta)
     }
@@ -664,6 +676,45 @@ impl Trial {
                 }
             }
         }
+    }
+}
+
+/// Each term belongs to one tile in the plan's raster order. Keeping the
+/// individual addends lets repricing reproduce the original f32 reduction.
+struct SplineScore {
+    delta: f32,
+    terms: Vec<f32>,
+}
+
+impl SplineScore {
+    fn rescore(
+        &self,
+        plan: &TiledSpline,
+        model: &BlockModel,
+        current: &Image3F,
+        quant_field: &[f32],
+        cache: &[OnceLock<(f32, f32)>],
+        forbidden: Option<&[bool]>,
+        changed: &[bool],
+    ) -> Option<f32> {
+        debug_assert_eq!(self.terms.len(), plan.tiles.len());
+        let mut delta = 0.0;
+        for (tile, &term) in plan.tiles.iter().zip(&self.terms) {
+            delta += if changed[tile.cell] {
+                let mut block = TrialBlock::load(current, tile.cell);
+                plan.draw_tile(tile, &mut block.pixels, -1.0);
+                block.delta(
+                    model,
+                    current,
+                    quant_field,
+                    BlockCosts::Shared(cache),
+                    forbidden,
+                )?
+            } else {
+                term
+            };
+        }
+        Some(delta)
     }
 }
 
@@ -774,65 +825,6 @@ fn cache_blocks(
     }
 }
 
-/// `cache_blocks` over many plans, computing the missing block costs on the
-/// pool. Each cost depends on its own block only, so the cache matches.
-fn cache_blocks_parallel<'p>(
-    model: &BlockModel,
-    scratch: &mut CoderScratch,
-    current: &Image3F,
-    quant_field: &[f32],
-    cache: &mut [Option<(f32, f32)>],
-    plans: impl Iterator<Item = &'p TiledSpline>,
-) {
-    const CHUNK: usize = 16;
-    let pending = plans.flat_map(|plan| plan.tiles.iter().map(|tile| tile.cell));
-    let blocks_w = current.xsize().div_ceil(8);
-    let cost =
-        |cell: usize| model.cost(current, cell % blocks_w, cell / blocks_w, quant_field[cell]);
-    if model.ctx.thread_pool.num_threads() == 1 {
-        for cell in pending {
-            cache[cell].get_or_insert_with(|| cost(cell));
-        }
-        return;
-    }
-    let mut cells = Vec::new();
-    for cell in pending {
-        if cache[cell].is_none() {
-            // Mark scheduled entries so overlapping alternatives only add
-            // each cell once. Nothing reads the cache until the fill ends.
-            cache[cell] = Some((0.0, 0.0));
-            cells.push(cell);
-        }
-    }
-    if cells.len() <= CHUNK {
-        for cell in cells {
-            cache[cell] = Some(cost(cell));
-        }
-        return;
-    }
-    cells.shared_sort();
-    let mut jobs = Vec::with_capacity(cells.len().div_ceil(CHUNK));
-    let mut start = 0;
-    let mut tail = cache;
-    for cells in cells.chunks(CHUNK) {
-        let end = cells.last().unwrap() + 1;
-        let (entries, rest) = tail.split_at_mut(end - start);
-        jobs.push((start, cells, entries));
-        start = end;
-        tail = rest;
-    }
-    // The sorted ranges give each worker a disjoint mutable cache slice.
-    model.ctx.thread_pool.steal_for_each_mut(
-        scratch,
-        &mut jobs,
-        |_, (start, cells, entries), _| {
-            for &cell in *cells {
-                entries[cell - *start] = Some(cost(cell));
-            }
-        },
-    );
-}
-
 #[cfg(test)]
 fn block_touched(a: &Image3F, b: &Image3F, bx: usize, by: usize) -> bool {
     let (w, h) = (a.xsize(), a.ysize());
@@ -904,18 +896,25 @@ fn prune_selected(
     // Cap speculation at four proposals: larger batches waste too much work
     // after early acceptances. One worker retains the serial schedule.
     let batch_size = model.ctx.thread_pool.num_threads().min(4);
-    let mut cache = vec![None; blocks_w * h.div_ceil(8)];
+    let mut cache = vec![OnceLock::new(); blocks_w * h.div_ceil(8)];
     let mut try_points = |sp: &mut QuantizedSpline,
                           incumbent: &mut TiledSpline,
                           incumbent_bits: &mut f32,
                           restored: &mut Option<Trial>,
                           points: Vec<Vec<Point<i32>>>|
      -> Option<usize> {
-        let old = incumbent.bounds()?;
-        let proposals = model
+        incumbent.bounds()?;
+        // Restore the incumbent once across consecutive rejected proposals.
+        // Combining planning and scoring avoids a second pool dispatch.
+        let restored_trial = restored.get_or_insert_with(|| {
+            let mut trial = Trial::new(current, &[incumbent]);
+            trial.draw_pooled(&model.ctx.thread_pool, scratch, incumbent, 1.0);
+            trial
+        });
+        let trials = model
             .ctx
             .thread_pool
-            .steal_map(scratch, points.len(), |index, _| {
+            .steal_map(scratch, points.len(), |index, scratch| {
                 let points = &points[index];
                 if points.len() < 2
                     || points.len() >= sp.points.len()
@@ -933,55 +932,34 @@ fn prune_selected(
                 let bits = prices.spline_bits(&simpler);
                 let plan = RenderPlan::new(model.ctx, &simpler, QUANT_ADJUST, w, h).tiled();
                 plan.bounds()?;
-                Some((simpler, plan, bits))
-            });
-        if proposals.iter().all(Option::is_none) {
-            return None;
-        }
-        cache_blocks(model, current, quant_field, &mut cache, incumbent);
-        for (_, plan, _) in proposals.iter().flatten() {
-            cache_blocks(model, current, quant_field, &mut cache, plan);
-        }
-        // Rejected proposals leave both the image and incumbent unchanged.
-        // Preserve the exact sample-by-sample addition once and share its
-        // rounded pixels until an accepted proposal changes the residual.
-        let restored_trial = restored.get_or_insert_with(|| {
-            let mut trial = Trial::new(current, &[incumbent]);
-            trial.draw_pooled(&model.ctx.thread_pool, scratch, incumbent, 1.0);
-            trial
-        });
-        let trials = model
-            .ctx
-            .thread_pool
-            .steal_map(scratch, proposals.len(), |i, scratch| {
-                let (_, proposal, bits) = proposals[i].as_ref()?;
-                let mut trial = Trial::replacement(current, restored_trial, proposal);
-                trial.draw_pooled(&model.ctx.thread_pool, scratch, proposal, -1.0);
-                let delta = trial.delta(model, current, quant_field, &cache, forbidden)?;
+                let mut trial = Trial::replacement(current, restored_trial, &plan);
+                trial.draw_pooled(&model.ctx.thread_pool, scratch, &plan, -1.0);
+                let delta = trial.delta_with(
+                    model,
+                    current,
+                    quant_field,
+                    BlockCosts::Shared(&cache),
+                    forbidden,
+                    |_| {},
+                )?;
                 let extra = bits - *incumbent_bits;
                 (delta + crate::ac_strategy::RD_LAMBDA * margin(model.distance) * extra < 0.0)
-                    .then_some(trial)
+                    .then_some((simpler, plan, bits, trial))
             });
         // Greedy pruning accepts the first improving proposal, not the best
         // of the batch. Later trials used stale geometry after this commit.
-        for (index, (trial, proposal)) in trials.into_iter().zip(proposals).enumerate() {
-            let Some(trial) = trial else { continue };
-            let (simpler, proposal, bits) = proposal.unwrap();
-            let new = proposal.bounds().unwrap();
-            let b = (
-                old.0.min(new.0),
-                old.1.min(new.1),
-                old.2.max(new.2),
-                old.3.max(new.3),
-            );
+        for (index, trial) in trials.into_iter().enumerate() {
+            let Some((simpler, proposal, bits, trial)) = trial else {
+                continue;
+            };
             trial.commit(current);
+            for block in &trial.blocks {
+                cache[block.cell] = OnceLock::new();
+            }
             *sp = simpler;
             *incumbent = proposal;
             *incumbent_bits = bits;
             *restored = None;
-            for by in b.1 / 8..=b.3 / 8 {
-                cache[by * blocks_w..][b.0 / 8..=b.2 / 8].fill(None);
-            }
             return Some(index);
         }
         None
@@ -1378,7 +1356,8 @@ fn refine_selected_widths(
         if dots::is_dot(sp) {
             continue;
         }
-        let mut incumbent = RenderPlan::new(model.ctx, sp, QUANT_ADJUST, w, h).tiled();
+        let mut curve = None;
+        let mut incumbent = None;
         let mut restored = None;
         for i in 1..=2 {
             let mut best: Option<(f32, QuantizedSpline, TiledSpline, Trial)> = None;
@@ -1400,14 +1379,21 @@ fn refine_selected_widths(
                 if dc - swing < 0.5 || dc + swing > 12.0 {
                     continue;
                 }
-                let plan = RenderPlan::new(model.ctx, &proposal, QUANT_ADJUST, w, h).tiled();
+                // Some widths admit no harmonic step. Build their geometry
+                // and restored pixels only after a proposal clears the bound.
+                let curve = curve.get_or_insert_with(|| sample_curve(&sp.points));
+                let plan =
+                    RenderPlan::from_curve(model.ctx, &proposal, QUANT_ADJUST, w, h, curve).tiled();
                 if plan.bounds().is_none() {
                     continue;
                 }
                 let restored = restored.get_or_insert_with(|| {
-                    cache_blocks(model, current, quant_field, &mut cache, &incumbent);
-                    let mut trial = Trial::new(current, &[&incumbent]);
-                    trial.draw_pooled(&model.ctx.thread_pool, scratch, &incumbent, 1.0);
+                    let plan = incumbent.get_or_insert_with(|| {
+                        RenderPlan::from_curve(model.ctx, sp, QUANT_ADJUST, w, h, curve).tiled()
+                    });
+                    cache_blocks(model, current, quant_field, &mut cache, plan);
+                    let mut trial = Trial::new(current, &[plan]);
+                    trial.draw_pooled(&model.ctx.thread_pool, scratch, plan, 1.0);
                     trial
                 });
                 cache_blocks(model, current, quant_field, &mut cache, &plan);
@@ -1429,7 +1415,7 @@ fn refine_selected_widths(
                     cache[block.cell] = None;
                 }
                 *sp = proposal;
-                incumbent = plan;
+                incumbent = Some(plan);
                 restored = None;
             }
         }
@@ -1484,19 +1470,16 @@ impl<'a> Pretest<'a> {
         for tile in &plan.tiles {
             let mut block = TrialBlock::load(xyb, tile.cell);
             plan.draw_tile(tile, &mut block.pixels, -1.0);
-            if block
-                .add_delta(
-                    &self.model,
-                    xyb,
-                    self.quant_field,
-                    BlockCosts::Original(&self.costs),
-                    None,
-                    &mut delta,
-                )
-                .is_none()
-            {
+            let Some(term) = block.delta(
+                &self.model,
+                xyb,
+                self.quant_field,
+                BlockCosts::Shared(&self.costs),
+                None,
+            ) else {
                 return false;
-            }
+            };
+            delta += term;
         }
         let bits = self.prices.spline_bits(spline);
         delta
@@ -1584,12 +1567,10 @@ fn decide_groups(
     let lambda = crate::ac_strategy::RD_LAMBDA;
     let (w, h) = (current.xsize(), current.ysize());
     let mut curves: Vec<Option<KeptCurve>> = kept.iter().map(KeptCurve::new).collect();
-    let mut cache = vec![None; w.div_ceil(8) * h.div_ceil(8)];
-    let invalidate = |cache: &mut [Option<(f32, f32)>], plans: &[&TiledSpline]| {
-        for plan in plans {
-            for tile in &plan.tiles {
-                cache[tile.cell] = None;
-            }
+    let mut cache = vec![OnceLock::new(); w.div_ceil(8) * h.div_ceil(8)];
+    let invalidate = |cache: &mut [OnceLock<(f32, f32)>], trial: &Trial| {
+        for block in &trial.blocks {
+            cache[block.cell] = OnceLock::new();
         }
     };
     for group in groups {
@@ -1678,9 +1659,28 @@ fn decide_groups(
             restore.draw(plan, 1.0);
         }
         restore.commit(current);
-        invalidate(&mut cache, &member_refs);
+        invalidate(&mut cache, &restore);
         let colored = members.iter().any(|&i| has_chroma(&kept[i]));
-        let alt_plans = model
+        let mut subset = Trial::new(current, &member_refs);
+        for plan in &member_plans {
+            subset.draw(plan, -1.0);
+        }
+        let Some(d_subset) = subset.delta_with(
+            model,
+            current,
+            quant_field,
+            BlockCosts::Shared(&cache),
+            forbidden,
+            |_| {},
+        ) else {
+            subset.commit(current);
+            invalidate(&mut cache, &subset);
+            continue;
+        };
+        let j_subset = d_subset + lambda * members.iter().map(|&i| kept_price[i]).sum::<f32>();
+        // Plan, draw and score each alternative in one job. Workers share
+        // the cost of a residual block only if a trial actually touches it.
+        let evaluations = model
             .ctx
             .thread_pool
             .steal_map(scratch, group.alts.len(), |a, _| {
@@ -1689,39 +1689,17 @@ fn decide_groups(
                     return None;
                 }
                 let plan = RenderPlan::new(model.ctx, alt, QUANT_ADJUST, w, h).tiled();
-                plan.bounds().map(|_| plan)
-            });
-        cache_blocks_parallel(
-            model,
-            scratch,
-            current,
-            quant_field,
-            &mut cache,
-            member_plans.iter().chain(alt_plans.iter().flatten()),
-        );
-        let mut subset = Trial::new(current, &member_refs);
-        for plan in &member_plans {
-            subset.draw(plan, -1.0);
-        }
-        let Some(d_subset) = subset.delta(model, current, quant_field, &cache, forbidden) else {
-            subset.commit(current);
-            invalidate(&mut cache, &member_refs);
-            continue;
-        };
-        let j_subset = d_subset + lambda * members.iter().map(|&i| kept_price[i]).sum::<f32>();
-        let (state, cached): (&Image3F, &[Option<(f32, f32)>]) = (current, &cache);
-        let evaluations = model
-            .ctx
-            .thread_pool
-            .steal_map(scratch, group.alts.len(), |a, _| {
-                let plan = alt_plans[a].as_ref()?;
-                let mut trial = Trial::new(state, &[plan]);
-                trial.draw(plan, -1.0);
-                let d = trial.delta(model, state, quant_field, cached, forbidden)?;
-                Some((
-                    d + lambda * margin * prices.spline_bits(&group.alts[a]),
-                    trial,
-                ))
+                plan.bounds()?;
+                let mut trial = Trial::drawn(current, &plan);
+                let d = trial.delta_with(
+                    model,
+                    current,
+                    quant_field,
+                    BlockCosts::Shared(&cache),
+                    forbidden,
+                    |_| {},
+                )?;
+                Some((d + lambda * margin * prices.spline_bits(alt), trial))
             });
         let mut best: Option<(f32, usize, Trial)> = None;
         for (a, evaluation) in evaluations.into_iter().enumerate() {
@@ -1733,7 +1711,7 @@ fn decide_groups(
         }
         if let Some((j, a, trial)) = best.filter(|&(j, _, _)| j < j_subset && j < 0.0) {
             trial.commit(current);
-            invalidate(&mut cache, &[alt_plans[a].as_ref().unwrap()]);
+            invalidate(&mut cache, &trial);
             *gain_bits += (j_subset - j) / lambda;
             let alt = group.alts[a].clone();
             kept_price.push(margin * prices.spline_bits(&alt));
@@ -1743,7 +1721,7 @@ fn decide_groups(
             *gain_bits += j_subset / lambda;
         } else {
             subset.commit(current);
-            invalidate(&mut cache, &member_refs);
+            invalidate(&mut cache, &subset);
             continue;
         }
         for &i in members.iter().rev() {
@@ -2125,6 +2103,41 @@ pub(super) fn select_dots(
     Some(encoding)
 }
 
+/// Only candidates sharing a tile can affect one another. Include every
+/// alternative, including faint tails, so each tile sees exactly the greedy
+/// input order. A level can be split to bound the live trial pixels.
+fn schedule_splines(prepared: &[Vec<TiledSpline>], cells: usize) -> Vec<Vec<usize>> {
+    let mut next_free = vec![0; cells];
+    let mut levels = Vec::<Vec<usize>>::new();
+    for (i, plans) in prepared.iter().enumerate() {
+        let tiles = || plans.iter().flat_map(|p| &p.tiles);
+        let level = tiles().map(|t| next_free[t.cell]).max().unwrap_or(0);
+        if level == levels.len() {
+            levels.push(Vec::new());
+        }
+        levels[level].push(i);
+        for tile in tiles() {
+            next_free[tile.cell] = level + 1;
+        }
+    }
+    let mut batches = Vec::new();
+    for level in levels {
+        let mut batch = Vec::new();
+        let mut size = 0;
+        for i in level {
+            let tiles: usize = prepared[i].iter().map(|p| p.tiles.len()).sum();
+            if !batch.is_empty() && size + tiles > MAX_BATCH_TILES {
+                batches.push(std::mem::take(&mut batch));
+                size = 0;
+            }
+            batch.push(i);
+            size += tiles;
+        }
+        batches.push(batch);
+    }
+    batches
+}
+
 /// Subtracts the accepted splines from `xyb` and returns them.
 pub(super) fn rd_select(
     ctx: &EncodingContext,
@@ -2147,147 +2160,94 @@ pub(super) fn rd_select(
     let prepared = ctx
         .thread_pool
         .steal_map(scratch, candidates.len(), |i, _| {
-            candidates[i]
-                .alts
-                .iter()
-                .map(|alt| RenderPlan::new(model.ctx, alt, QUANT_ADJUST, w, h).tiled())
-                .collect::<Vec<_>>()
+            let alts = &candidates[i].alts;
+            let mut plans = Vec::with_capacity(alts.len());
+            for group in alts.chunk_by(|a, b| a.points == b.points) {
+                if group.len() == 1 || dots::is_dot(&group[0]) {
+                    plans.extend(
+                        group
+                            .iter()
+                            .map(|alt| RenderPlan::new(ctx, alt, QUANT_ADJUST, w, h).tiled()),
+                    );
+                } else {
+                    let curve = sample_curve(&group[0].points);
+                    plans.extend(group.iter().map(|alt| {
+                        RenderPlan::from_curve(ctx, alt, QUANT_ADJUST, w, h, &curve).tiled()
+                    }));
+                }
+            }
+            plans
         });
     struct Evaluation {
-        delta: f32,
+        score: SplineScore,
         trial: Trial,
     }
-    let evaluate = |plan: &TiledSpline, current: &Image3F, cache: &[Option<(f32, f32)>]| {
+    let evaluate = |plan: &TiledSpline, current: &Image3F, cache: &[OnceLock<(f32, f32)>]| {
         plan.bounds()?;
         let mut trial = Trial::drawn(current, plan);
-        let delta = trial.delta(&model, current, quant_field, cache, forbidden)?;
-        Some(Evaluation { delta, trial })
-    };
-    let invalidate = |cache: &mut [Option<(f32, f32)>], b: PixelBox| {
-        for by in b.1 / 8..=b.3 / 8 {
-            cache[by * blocks_w..][b.0 / 8..=b.2 / 8].fill(None);
-        }
+        let mut terms = Vec::with_capacity(plan.tiles.len());
+        let delta = trial.delta_with(
+            &model,
+            current,
+            quant_field,
+            BlockCosts::Shared(cache),
+            forbidden,
+            |term| terms.push(term),
+        )?;
+        Some(Evaluation {
+            score: SplineScore { delta, terms },
+            trial,
+        })
     };
 
-    // Candidates commit in their original greedy order. Disjoint candidates can
-    // share a residual snapshot while all their alternatives run concurrently.
-    // Keep winning trials and retain preparation across repricing passes.
     let mut prices = CostModel::prior(1.0);
     let mut current = xyb.clone();
-    let mut block_cache = vec![None; blocks_w * h.div_ceil(8)];
-    let mut deltas: Vec<Vec<Option<f32>>> = Vec::with_capacity(candidates.len());
-    let mut first_choices = Vec::with_capacity(candidates.len());
-    let mut occupied = vec![false; block_cache.len()];
+    // Lazy costs avoid a separate pool dispatch and DCTs for untouched
+    // tiles. The cache is invalidated only between disjoint batches.
+    let mut block_cache = vec![OnceLock::new(); blocks_w * h.div_ceil(8)];
+    let mut deltas: Vec<Vec<Option<SplineScore>>> =
+        (0..candidates.len()).map(|_| Vec::new()).collect();
+    let mut first_choices = vec![None; candidates.len()];
     let mut changed = vec![false; block_cache.len()];
-    let mut next = 0;
-    let mut second_pass_batches = Vec::new();
-    while next < candidates.len() {
-        let start = next;
-        let mut batch_tiles = 0usize;
-        // The first pass has fixed prices. Only candidates whose complete
-        // alternative supports are disjoint may read the same residual.
-        let batch = ctx.thread_pool.num_threads().max(1);
-        while next < candidates.len() && next - start < batch {
-            let plans = &prepared[next];
-            let tiles: usize = plans.iter().map(|plan| plan.tiles.len()).sum();
-            if next != start
-                && (batch_tiles + tiles > MAX_BATCH_TILES
-                    || plans
-                        .iter()
-                        .any(|plan| plan.tiles.iter().any(|tile| occupied[tile.cell])))
-            {
-                break;
-            }
-            for plan in plans {
-                for tile in &plan.tiles {
-                    occupied[tile.cell] = true;
-                }
-            }
-            batch_tiles += tiles;
-            next += 1;
-        }
-        second_pass_batches.push(start..next);
-        cache_blocks_parallel(
-            &model,
-            scratch,
-            &current,
-            quant_field,
-            &mut block_cache,
-            prepared[start..next].iter().flatten(),
-        );
-        let assess = |candidate: &Candidate,
-                      plans: &[TiledSpline],
-                      mut evaluations: Vec<Option<Evaluation>>| {
-            let mut row = vec![None; candidate.alts.len()];
-            let mut best: Option<(f32, usize, PixelBox)> = None;
-            for (index, evaluation) in evaluations.iter().enumerate() {
-                let Some(evaluation) = evaluation else {
+    // A single worker needs only one candidate's trial buffers at a time.
+    let batches = if ctx.thread_pool.num_threads() == 1 {
+        (0..prepared.len()).map(|i| vec![i]).collect()
+    } else {
+        schedule_splines(&prepared, block_cache.len())
+    };
+    for batch in &batches {
+        let jobs: Vec<_> = batch.iter().flat_map(|&i| &prepared[i]).collect();
+        let mut evaluations = ctx
+            .thread_pool
+            .steal_map(scratch, jobs.len(), |job, _| {
+                evaluate(jobs[job], &current, &block_cache)
+            })
+            .into_iter();
+        for &i in batch {
+            let candidate = &candidates[i];
+            let mut best = None;
+            deltas[i].reserve(candidate.alts.len());
+            for (index, alt) in candidate.alts.iter().enumerate() {
+                let Some(Evaluation { score, trial }) = evaluations.next().unwrap() else {
+                    deltas[i].push(None);
                     continue;
                 };
-                let b = plans[index].bounds().unwrap();
-                let dj = evaluation.delta;
-                row[index] = Some(dj);
-                let alt = &candidate.alts[index];
-                let bits = line_price(&prices, candidate, alt);
-                let j = dj + lambda * bits;
-                if best.is_none_or(|(bj, _, _)| j < bj) {
-                    best = Some((j, index, b));
+                let j = score.delta + lambda * line_price(&prices, candidate, alt);
+                if best.as_ref().is_none_or(|(bj, _, _)| j < *bj) {
+                    best = Some((j, index, trial));
                 }
+                deltas[i].push(Some(score));
             }
-            let accepted = best.filter(|&(j, _, _)| j < 0.0);
-
-            let chosen =
-                accepted.map(|(_, index, b)| (index, b, evaluations[index].take().unwrap().trial));
-            (row, chosen)
-        };
-        let results = if next - start == 1 {
-            let plans = &prepared[start];
-            let evaluations = ctx.thread_pool.steal_map(scratch, plans.len(), |i, _| {
-                evaluate(&plans[i], &current, &block_cache)
-            });
-            vec![assess(&candidates[start], plans, evaluations)]
-        } else {
-            let jobs: Vec<_> = (start..next)
-                .flat_map(|i| (0..prepared[i].len()).map(move |alt| (i, alt)))
-                .collect();
-            let mut evaluations = ctx
-                .thread_pool
-                .steal_map(scratch, jobs.len(), |i, _| {
-                    let (candidate, alt) = jobs[i];
-                    evaluate(&prepared[candidate][alt], &current, &block_cache)
-                })
-                .into_iter();
-            (start..next)
-                .map(|i| {
-                    let plans = &prepared[i];
-                    assess(
-                        &candidates[i],
-                        plans,
-                        evaluations.by_ref().take(plans.len()).collect(),
-                    )
-                })
-                .collect()
-        };
-        for (row, chosen) in results {
-            first_choices.push(chosen.as_ref().map(|(index, _, _)| *index));
-            if let Some((_, b, trial)) = chosen {
+            if let Some((_, index, trial)) = best.filter(|&(j, _, _)| j < 0.0) {
+                first_choices[i] = Some(index);
                 trial.commit(&mut current);
-                invalidate(&mut block_cache, b);
-                for by in b.1 / 8..=b.3 / 8 {
-                    changed[by * blocks_w..][b.0 / 8..=b.2 / 8].fill(true);
-                }
-            }
-            deltas.push(row);
-        }
-        for plans in &prepared[start..next] {
-            for plan in plans {
-                for tile in &plan.tiles {
-                    occupied[tile.cell] = false;
+                for block in &trial.blocks {
+                    block_cache[block.cell] = OnceLock::new();
+                    changed[block.cell] = true;
                 }
             }
         }
     }
-    drop(occupied);
     for c in 0..3 {
         for y in 0..h {
             current
@@ -2299,7 +2259,7 @@ pub(super) fn rd_select(
     // the original pixels. Discard only costs that may reflect its commits.
     for (cost, modified) in block_cache.iter_mut().zip(&mut changed) {
         if *modified {
-            *cost = None;
+            *cost = OnceLock::new();
             *modified = false;
         }
     }
@@ -2313,138 +2273,81 @@ pub(super) fn rd_select(
             prices.add(c, v, 1.0);
         }
     }
+    let mut winners = vec![None; candidates.len()];
+    for batch in batches {
+        // A different winner can affect later trials only in tiles of the
+        // old or new plan. Even a sub-threshold pixel change must count.
+        let mut jobs = Vec::new();
+        for &i in &batch {
+            for (index, plan) in prepared[i].iter().enumerate() {
+                if deltas[i][index].is_some() && plan.tiles.iter().any(|tile| changed[tile.cell]) {
+                    jobs.push((i, index));
+                }
+            }
+        }
+        if !jobs.is_empty() {
+            let rescored = ctx.thread_pool.steal_map(scratch, jobs.len(), |job, _| {
+                let (i, index) = jobs[job];
+                deltas[i][index].as_ref().unwrap().rescore(
+                    &prepared[i][index],
+                    &model,
+                    &current,
+                    quant_field,
+                    &block_cache,
+                    forbidden,
+                    &changed,
+                )
+            });
+            for ((i, index), delta) in jobs.into_iter().zip(rescored) {
+                let score = &mut deltas[i][index];
+                if let Some(delta) = delta {
+                    score.as_mut().unwrap().delta = delta;
+                } else {
+                    *score = None;
+                }
+            }
+        }
+        for i in batch {
+            let candidate = &candidates[i];
+            let plans = &prepared[i];
+            let first = first_choices[i];
+            let mut best = None;
+            for (index, (alt, score)) in candidate.alts.iter().zip(&deltas[i]).enumerate() {
+                let Some(score) = score else { continue };
+                let j = score.delta + lambda * line_price(&prices, candidate, alt);
+                if best.is_none_or(|(bj, _)| j < bj) {
+                    best = Some((j, index));
+                }
+            }
+            let accepted = best.filter(|&(j, _)| j < 0.0);
+            let choice = accepted.map(|(_, index)| index);
+            if first != choice {
+                for index in first.into_iter().chain(choice) {
+                    for tile in &plans[index].tiles {
+                        changed[tile.cell] = true;
+                    }
+                }
+            }
+            if let Some((j, index)) = accepted {
+                let plan = &plans[index];
+                Trial::drawn(&current, plan).commit(&mut current);
+                for tile in &plan.tiles {
+                    block_cache[tile.cell] = OnceLock::new();
+                }
+                winners[i] = Some((j, index));
+            }
+        }
+    }
+    // Prices above and gain here must be accumulated in candidate order,
+    // independent of which disjoint jobs ran first.
     let mut kept = Vec::new();
     let mut kept_candidates = Vec::new();
     let mut gain_bits = 0.0;
-    // Prices are fixed during repricing, and the first pass already proved
-    // these complete alternative supports disjoint. Recompute them together
-    // against one snapshot while keeping commits in the original greedy order.
-    for batch in second_pass_batches {
-        let parallel_batch = batch.len() > 1;
-        let recomputations: Vec<Vec<bool>> = batch
-            .clone()
-            .map(|i| {
-                deltas[i]
-                    .iter()
-                    .zip(&prepared[i])
-                    .map(|(cached, plan)| {
-                        cached.is_some_and(|_| {
-                            let b = plan.bounds().unwrap();
-                            (b.1 / 8..=b.3 / 8).any(|by| {
-                                changed[by * blocks_w..][b.0 / 8..=b.2 / 8]
-                                    .iter()
-                                    .any(|&v| v)
-                            })
-                        })
-                    })
-                    .collect()
-            })
-            .collect();
-        cache_blocks_parallel(
-            &model,
-            scratch,
-            &current,
-            quant_field,
-            &mut block_cache,
-            batch
-                .clone()
-                .zip(&recomputations)
-                .flat_map(|(i, recompute)| {
-                    prepared[i]
-                        .iter()
-                        .zip(recompute)
-                        .filter_map(|(plan, &needed)| needed.then_some(plan))
-                }),
-        );
-        let mut batched_evaluations = if parallel_batch {
-            let jobs: Vec<_> = batch
-                .clone()
-                .zip(&recomputations)
-                .flat_map(|(i, needed)| {
-                    needed
-                        .iter()
-                        .enumerate()
-                        .filter_map(move |(alt, &needed)| needed.then_some((i, alt)))
-                })
-                .collect();
-            ctx.thread_pool.steal_map(scratch, jobs.len(), |job, _| {
-                let (i, alt) = jobs[job];
-                evaluate(&prepared[i][alt], &current, &block_cache)
-            })
-        } else {
-            Vec::new()
-        }
-        .into_iter();
-        for (i, recompute) in batch.zip(recomputations) {
-            let candidate = &candidates[i];
-            let plans = &prepared[i];
-            let row = &deltas[i];
-            let first = first_choices[i];
-            let accepted = {
-                let mut evaluations = if parallel_batch {
-                    recompute
-                        .iter()
-                        .map(|&needed| {
-                            if needed {
-                                batched_evaluations.next().unwrap()
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                } else if recompute.iter().any(|&needed| needed) {
-                    ctx.thread_pool.steal_map(scratch, plans.len(), |i, _| {
-                        recompute[i]
-                            .then(|| evaluate(&plans[i], &current, &block_cache))
-                            .flatten()
-                    })
-                } else {
-                    std::iter::repeat_with(|| None).take(plans.len()).collect()
-                };
-                let mut best: Option<(f32, usize, PixelBox)> = None;
-                for (index, (alt, cached)) in candidate.alts.iter().zip(row).enumerate() {
-                    let Some(mut dj) = *cached else { continue };
-                    let b = plans[index].bounds().unwrap();
-                    if recompute[index] {
-                        let Some(evaluation) = &evaluations[index] else {
-                            continue;
-                        };
-                        dj = evaluation.delta;
-                    }
-                    let j = dj + lambda * line_price(&prices, candidate, alt);
-                    if best.is_none_or(|(bj, _, _)| j < bj) {
-                        best = Some((j, index, b));
-                    }
-                }
-                best.filter(|&(j, _, _)| j < 0.0).map(|(j, index, b)| {
-                    (
-                        j,
-                        index,
-                        b,
-                        evaluations[index].take().map(|eval| eval.trial),
-                    )
-                })
-            };
-            let choice = accepted.as_ref().map(|(_, index, _, _)| *index);
-            if first != choice {
-                for index in first.into_iter().chain(choice) {
-                    let b = plans[index].bounds().unwrap();
-                    for by in b.1 / 8..=b.3 / 8 {
-                        changed[by * blocks_w..][b.0 / 8..=b.2 / 8].fill(true);
-                    }
-                }
-            }
-            if let Some((j, index, b, trial)) = accepted {
-                if let Some(trial) = trial {
-                    trial.commit(&mut current);
-                } else {
-                    Trial::drawn(&current, &plans[index]).commit(&mut current);
-                }
-                invalidate(&mut block_cache, b);
-                gain_bits -= j / lambda;
-                kept_candidates.push(i);
-                kept.push(candidate.alts[index].clone());
-            }
+    for (i, winner) in winners.iter().enumerate() {
+        if let Some((j, index)) = *winner {
+            gain_bits -= j / lambda;
+            kept_candidates.push(i);
+            kept.push(candidates[i].alts[index].clone());
         }
     }
     drop(prepared);
@@ -2829,6 +2732,92 @@ mod tests {
                 .delta(&model, &current, &quant, &cache, Some(&forbidden))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn spline_schedule_includes_every_alternative_in_tile_dependencies() {
+        let ctx = EncodingContext::default();
+        let plan = |y| {
+            let mut sp = QuantizedSpline {
+                points: vec![Point::new(1, y), Point::new(63, y + 3)],
+                dct: [[0; 32]; 4],
+            };
+            sp.dct[1][0] = 10;
+            sp.dct[3][0] = 4;
+            RenderPlan::new(&ctx, &sp, QUANT_ADJUST, 64, 128).tiled()
+        };
+        // Only the second alternative of 1 conflicts with 3. Candidate 2
+        // can be evaluated with 0 even though 1 must wait for 0.
+        let plans = [
+            vec![plan(4)],
+            vec![plan(4), plan(56)],
+            vec![plan(116)],
+            vec![plan(56)],
+        ];
+        assert_eq!(
+            schedule_splines(&plans, 8 * 16),
+            [vec![0, 2], vec![1], vec![3]]
+        );
+    }
+
+    #[test]
+    fn spline_repricing_matches_full_trials_at_partial_and_protected_tiles() {
+        let ctx = EncodingContext::default();
+        let model = BlockModel::new(&ctx, 2.0);
+        let (w, h) = (81usize, 53usize);
+        let stride = w.div_ceil(8);
+        let mut image = Image3F::new(w, h);
+        let mut sp = QuantizedSpline {
+            points: vec![Point::new(0, 1), Point::new(32, 45), Point::new(80, 52)],
+            dct: [[0; 32]; 4],
+        };
+        sp.dct[0][1] = 4;
+        sp.dct[1][0] = 8;
+        sp.dct[3][0] = 4;
+        let plan = RenderPlan::new(&ctx, &sp, QUANT_ADJUST, w, h).tiled();
+        let quant = vec![7.0; stride * h.div_ceil(8)];
+        let edge = quant.len() - 1;
+        let mut forbidden = vec![false; quant.len()];
+        forbidden[edge] = true;
+        // The rightmost partial tile initially rounds away the entire splat.
+        for c in 0..3 {
+            for y in 48..h {
+                image.plane_row_mut(c, y)[80] = 1e12;
+            }
+        }
+        for mask in [None, Some(forbidden.as_slice())] {
+            let mut terms = Vec::new();
+            let mut trial = Trial::drawn(&image, &plan);
+            let mut cache = vec![OnceLock::new(); quant.len()];
+            let delta = trial
+                .delta_with(
+                    &model,
+                    &image,
+                    &quant,
+                    BlockCosts::Shared(&cache),
+                    mask,
+                    |term| terms.push(term),
+                )
+                .unwrap();
+            let score = SplineScore { delta, terms };
+            let mut changed = vec![false; quant.len()];
+            let mut current = image.clone();
+            for cell in [0, 4 * stride + 3, edge] {
+                changed[cell] = true;
+                cache[cell] = OnceLock::new();
+                for c in 0..3 {
+                    for y in 8 * (cell / stride)..h.min(8 * (cell / stride + 1)) {
+                        let x = 8 * (cell % stride);
+                        current.plane_row_mut(c, y)[x..w.min(x + 8)].fill(0.17);
+                    }
+                }
+                let expected =
+                    Trial::drawn(&current, &plan).delta(&model, &current, &quant, &[], mask);
+                let actual = score.rescore(&plan, &model, &current, &quant, &cache, mask, &changed);
+                assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+                assert_eq!(actual.is_none(), mask.is_some() && cell == edge);
+            }
+        }
     }
 
     #[test]

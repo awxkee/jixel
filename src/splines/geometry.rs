@@ -103,6 +103,22 @@ impl Polyline {
             block.dy[lane] = dy;
             block.len2[lane] = dx * dx + dy * dy;
         }
+        // Repeat a real segment so whole-line queries can include the last
+        // block without checking a scalar tail for every sample.
+        let tail = len % 4;
+        if tail != 0 {
+            let last = blocks.last_mut().unwrap();
+            for values in [
+                &mut last.x,
+                &mut last.y,
+                &mut last.dx,
+                &mut last.dy,
+                &mut last.len2,
+            ] {
+                let value = values[tail - 1];
+                values[tail..].fill(value);
+            }
+        }
         let bounds = if blocks.len() >= 3 * BOUNDS_BLOCKS {
             blocks
                 .as_chunks::<BOUNDS_BLOCKS>()
@@ -122,7 +138,11 @@ impl Polyline {
     }
 
     pub(super) fn distance(&self, p: Point<f32>) -> f32 {
-        self.distance_range(p, 0..self.len)
+        if self.bounds.is_empty() {
+            (self.distance_blocks)(p, &self.blocks)
+        } else {
+            self.distance_block_range(p, 0..self.blocks.len(), f32::INFINITY)
+        }
     }
 
     /// `segments` indexes edges, so points[a..b] corresponds to a..b-1.
@@ -283,6 +303,33 @@ mod tests {
             Polyline::new(&kernels, &[]).distance(points[0]),
             f32::INFINITY
         );
+    }
+
+    #[test]
+    fn padded_polylines_match_unpadded_ranges() {
+        let ctx = EncodingContext::default();
+        let points: Vec<_> = (0..131)
+            .map(|i| Point::new(50.0 + i as f32 * 1.2, (i % 17) as f32 * 0.4))
+            .collect();
+        let full = Polyline::new(&ctx, &points);
+        for start in 0..4 {
+            for len in [0, 1, 2, 3, 4, 5, 17, 46, 93, 94, 95, 96, 125] {
+                let end = start + len;
+                let window = Polyline::new(&ctx, &points[start..=end]);
+                for p in [
+                    Point::new(0.0, 0.0),
+                    points[start],
+                    points[end],
+                    Point::new(225.0, 6.3),
+                ] {
+                    assert_eq!(
+                        window.distance(p).to_bits(),
+                        full.distance_range(p, start..end).to_bits(),
+                        "point {p:?}, range {start}..{end}",
+                    );
+                }
+            }
+        }
     }
 
     #[test]

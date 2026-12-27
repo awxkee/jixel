@@ -29,6 +29,7 @@
 
 //! Single-group palette encoding and palette transform serialization.
 
+mod bands;
 mod global;
 mod local;
 
@@ -68,10 +69,10 @@ pub(crate) fn palette_row_scalar(above: &[i32], row: &[i32], out: &mut [[i32; 4]
 mod tests;
 
 pub(super) use global::{
-    GlobalPalette, LARGE_PALETTE_COARSE_MARGIN, LEVELS_ALONE_COARSE_LEAD, OrderRace,
-    PALETTE_COARSE_MARGIN, PALETTE_FINAL_MARGIN, PackedPalette, SCREEN_MIN_SHARE,
-    TENTATIVE_PALETTE_COARSE_LEAD, bilevel_screen_share, build_global_palettes, is_bilevel_image,
-    screen_share,
+    BLOCKS_MIN_SHARE, GlobalPalette, LARGE_PALETTE_COARSE_MARGIN, LEVELS_ALONE_COARSE_LEAD,
+    OrderRace, PALETTE_COARSE_MARGIN, PALETTE_FINAL_MARGIN, PackedPalette, RGB_COARSE_MARGIN,
+    SCREEN_MIN_SHARE, TENTATIVE_PALETTE_COARSE_LEAD, bilevel_screen_share, build_global_palettes,
+    is_bilevel_image, screen_share,
 };
 pub(super) use local::{
     LOCAL_PALETTE_MAX_COLORS, LocalPaletteGroup, build_local_palette_group_limited,

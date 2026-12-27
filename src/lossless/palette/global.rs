@@ -45,7 +45,7 @@ use crate::thread_pool::ThreadPool;
 use crate::weighted_predictor::WpParams;
 
 /// Largest global palette the learned-tree path tries (libjxl's default).
-const GLOBAL_PALETTE_MAX_COLORS: usize = 4096;
+pub(super) const GLOBAL_PALETTE_MAX_COLORS: usize = 4096;
 
 /// Largest one when the frame races its palette orders. Past
 /// [`GLOBAL_PALETTE_MAX_COLORS`] only the ramp order makes one index plane
@@ -139,6 +139,16 @@ const _: () = assert!(GLOBAL_PALETTE_MAX_COLORS <= u16::MAX as usize + 1);
 /// estimate is within this factor of the RGB candidate's.
 pub(in crate::lossless) const PALETTE_COARSE_MARGIN: f64 = 1.10;
 
+/// The RGB candidate is deepened and written while its first-stage estimate
+/// is within this factor of the palette's. The estimates miss what a frame
+/// gains when it is written (a soft gray gradient of 3550 colors: RGB
+/// estimated 0.81 behind the palette at the first stage and 0.92 at the
+/// last, and written 19 % smaller). Of 68 palette images the palette led by
+/// more on every one of the 15 it then won alone. Over 136 images at `Slow`
+/// two code smaller (19 % and 1.4 %), none larger, for 2.5 % of the encode
+/// time, most of it on four images that keep their palette.
+pub(in crate::lossless) const RGB_COARSE_MARGIN: f64 = 1.33;
+
 /// The same bar for a palette of more than 4096 colors, which is learned
 /// beside the RGB tree. Of 21 such frames the 13 whose palette frame came out
 /// smaller ranked at 0.45-0.92 of the RGB tree, and five of the eight others
@@ -158,6 +168,8 @@ pub(in crate::lossless) struct GlobalPalette {
     // At most 1024 colors: retain two bytes per pixel instead of four.
     pub(super) indices: Vec<u16>,
     pub(super) nb_colors: usize,
+    /// Index-plane estimate already computed for the winning order.
+    pub(super) index_cost: Option<f32>,
     pub(super) num_c: usize,
     /// A gray plane's levels in the order of their values, the histogram
     /// only mildly jagged (`GRAY_VALUE_PALETTE_SURE_JAGGEDNESS`).
@@ -189,6 +201,12 @@ impl GlobalPalette {
     /// Two colors: a bi-level image.
     pub(in crate::lossless) fn is_bilevel(&self) -> bool {
         self.nb_colors == 2
+    }
+
+    /// Bits of the index image under the order that was chosen for it, where
+    /// the order search estimated them.
+    pub(in crate::lossless) fn index_bits(&self) -> Option<f64> {
+        self.index_cost.map(f64::from)
     }
 
     /// [`screen_share`] of a bi-level palette's index image.
@@ -232,6 +250,13 @@ impl GlobalPalette {
 /// A bi-level frame runs its Zero-predictor arms when at least this share
 /// of its busy 64-pixel spans is a repeated screen ([`screen_share`]).
 pub(in crate::lossless) const SCREEN_MIN_SHARE: f64 = 0.2;
+
+/// A bi-level frame also codes its index image by 2x2 blocks
+/// ([`PackedPalette::blocks`]) from this [`screen_share`]: of 69 bi-level
+/// pages it passes 17, among them 10 of the 12 the blocks code smaller
+/// (halftones, ordered dithers; by 1 to 15 %). From 0.05 five more pages
+/// pay for the frame and one keeps it, by 1.5 %.
+pub(in crate::lossless) const BLOCKS_MIN_SHARE: f64 = 0.06;
 
 /// Rows above that a repeated span is looked for in.
 const SCREEN_REACH: usize = 16;
@@ -339,8 +364,11 @@ pub(in crate::lossless) struct PackedPalette<'a> {
     pub(super) packed_colors: usize,
     /// Pairs lie along rows; otherwise along columns.
     pub(super) horizontal: bool,
+    /// A second Squeeze over both channels of the first, along rows when
+    /// true: the index image then holds one sample per 2x2 block.
+    second_axis: Option<bool>,
     /// The size of the frame that holds the packed index image: the image's,
-    /// or one column wider.
+    /// or one column wider (and, packed by blocks, one row taller).
     xsize: usize,
     ysize: usize,
     padded: bool,
@@ -351,9 +379,9 @@ impl<'a> PackedPalette<'a> {
     /// and the samples pair up along a row or, failing that, along a column:
     /// the average channel of an odd size is one sample longer than the
     /// residual channel, and a Palette needs equal channels. An image odd
-    /// both ways pairs up along rows in a frame one column wider, its last
-    /// column repeated, when `may_pad` says the frame may differ from the
-    /// image in size.
+    /// both ways, or a bi-level one of odd width, pairs up along rows in a
+    /// frame one column wider, its last column repeated, when `may_pad`
+    /// says the frame may differ from the image in size.
     pub(in crate::lossless) fn new(
         base: &'a GlobalPalette,
         xsize: usize,
@@ -364,7 +392,11 @@ impl<'a> PackedPalette<'a> {
         if !(2..=PACKED_PALETTE_MAX_COLORS).contains(&colors) || xsize == 0 || ysize == 0 {
             return None;
         }
-        let padded = !xsize.is_multiple_of(2) && !ysize.is_multiple_of(2);
+        let bilevel = colors == 2;
+        // A bi-level page of odd width pairs along rows in the wider frame
+        // even where its height would let it pair along columns: two such
+        // book pages code 2.1 and 4.3 % smaller, five pages 1 % together.
+        let padded = !xsize.is_multiple_of(2) && (!ysize.is_multiple_of(2) || (bilevel && may_pad));
         if padded && !may_pad {
             return None;
         }
@@ -407,11 +439,18 @@ impl<'a> PackedPalette<'a> {
             .collect();
         // Index order: the pair a tuple decodes to under a zero smoothing
         // term (the decoder's inverse Squeeze), first pixel major. A bi-level
-        // palette's tuples are exactly its four pairs in `2 * first + second`
-        // order.
+        // palette's tuples are exactly its four pairs, and take the order
+        // `first + 2 * second`: the index to the left (above, for column
+        // pairs) then splits first on the pixel that touches this pair.
+        // 69 bi-level pages code 0.46 % smaller at Slow (36 smaller, 13
+        // larger); with more colors the order moves 4 pages of 49.
         tuples.sort_by_key(|&(a, r)| {
             let first = a + r / 2;
-            (first, first - r)
+            if bilevel {
+                (first - r, first)
+            } else {
+                (first, first - r)
+            }
         });
         for (index, &(a, r)) in tuples.iter().enumerate() {
             index_of[slot(a, r)] = index as u16;
@@ -429,13 +468,121 @@ impl<'a> PackedPalette<'a> {
             indices,
             packed_colors,
             horizontal,
+            second_axis: None,
             xsize: plane_xsize,
             ysize,
             padded,
         })
     }
 
+    /// A bi-level palette's index image packed four pixels to a sample: a
+    /// Squeeze along columns, one along rows over both of its channels, and
+    /// a Palette over the four channels, one entry per tuple that occurs. A
+    /// 2x2 block pattern can take several: the second Squeeze's smoothing
+    /// term reads the neighboring blocks. A halftone screen or an ordered
+    /// dither repeats few patterns in a regular order, and the quarter-size
+    /// index image gives the tree four times the neighborhood. A size odd
+    /// either way takes a frame one column wider or one row taller, its
+    /// edge repeated, when `may_pad` allows; `None` otherwise, or past 256
+    /// tuples.
+    pub(in crate::lossless) fn blocks(
+        base: &'a GlobalPalette,
+        xsize: usize,
+        ysize: usize,
+        may_pad: bool,
+    ) -> Option<Self> {
+        use crate::squeeze::{Channel, SqueezeStep, apply_step_forward};
+        if base.nb_colors != 2 || xsize < 2 || ysize < 2 {
+            return None;
+        }
+        let (w, h) = (xsize.next_multiple_of(2), ysize.next_multiple_of(2));
+        let padded = (w, h) != (xsize, ysize);
+        if padded && !may_pad {
+            return None;
+        }
+        let mut plane = Channel::new(w, h);
+        for (y, row) in plane.data.chunks_exact_mut(w).enumerate() {
+            let src = &base.indices[y.min(ysize - 1) * xsize..][..xsize];
+            for (x, out) in row.iter_mut().enumerate() {
+                *out = i32::from(src[x.min(xsize - 1)]);
+            }
+        }
+        // The second Squeeze also filters the first one's residuals, where
+        // its smoothing term need not be zero: the transform itself gives
+        // the tuples, as the decoder inverts it.
+        let mut channels = vec![plane];
+        for horizontal in [false, true] {
+            let num_c = channels.len();
+            apply_step_forward(
+                &mut channels,
+                &SqueezeStep {
+                    horizontal,
+                    begin_c: 0,
+                    num_c,
+                    in_place: true,
+                },
+            );
+        }
+        debug_assert_eq!(channels.len(), 4);
+        let blocks = channels[0].data.len();
+        let block_w = w / 2;
+        // The block a tuple was first seen in orders it: its four pixels,
+        // the last one major (see the pair order in `new`).
+        let pattern = |block: usize| {
+            let (x, y) = (2 * (block % block_w), 2 * (block / block_w));
+            let at = |dx: usize, dy: usize| {
+                base.indices[(y + dy).min(ysize - 1) * xsize + (x + dx).min(xsize - 1)]
+            };
+            [at(1, 1), at(0, 1), at(1, 0), at(0, 0)]
+        };
+        let mut seen = std::collections::BTreeMap::new();
+        let mut entries: Vec<([u16; 4], [i32; 4])> = Vec::new();
+        let mut indices = Vec::with_capacity(blocks);
+        for block in 0..blocks {
+            let key = [0, 1, 2, 3].map(|c| channels[c].data[block]);
+            let index = *seen.entry(key).or_insert_with(|| {
+                entries.push((pattern(block), key));
+                entries.len() - 1
+            });
+            if index >= 256 {
+                return None;
+            }
+            indices.push(index as u16);
+        }
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_unstable_by_key(|&i| entries[i]);
+        let mut rank = vec![0u16; entries.len()];
+        for (new, &old) in order.iter().enumerate() {
+            rank[old] = new as u16;
+        }
+        for index in &mut indices {
+            *index = rank[usize::from(*index)];
+        }
+        let packed_colors = entries.len();
+        let mut tuples = Vec::with_capacity(4 * packed_colors);
+        for c in 0..4 {
+            tuples.extend(order.iter().map(|&i| entries[i].1[c]));
+        }
+        Some(Self {
+            base,
+            tuples,
+            indices,
+            packed_colors,
+            horizontal: false,
+            second_axis: Some(true),
+            xsize: w,
+            ysize: h,
+            padded,
+        })
+    }
+
+    /// The size of the frame when it is larger than the image.
+    pub(in crate::lossless) fn padded_size(&self) -> Option<(usize, usize)> {
+        self.padded.then_some((self.xsize, self.ysize))
+    }
+
     /// The width of the frame when it is one column wider than the image.
+    #[cfg(test)]
     pub(in crate::lossless) fn padded_xsize(&self) -> Option<usize> {
         self.padded.then_some(self.xsize)
     }
@@ -448,12 +595,13 @@ impl<'a> PackedPalette<'a> {
 
     pub(in crate::lossless) fn source(&self) -> MaSource<'_> {
         let (xsize, ysize) = (self.xsize, self.ysize);
-        let (hshift, vshift) = (u32::from(self.horizontal), u32::from(!self.horizontal));
+        let hshift = u32::from(self.horizontal) + u32::from(self.second_axis == Some(true));
+        let vshift = u32::from(!self.horizontal) + u32::from(self.second_axis == Some(false));
         MaSource {
             channels: vec![
                 MaChannel {
                     w: self.packed_colors,
-                    h: 2,
+                    h: if self.second_axis.is_some() { 4 } else { 2 },
                     meta: true,
                     pixels: MaPixels::I32(&self.tuples),
                     constant: None,
@@ -478,6 +626,7 @@ impl<'a> PackedPalette<'a> {
                 nb_colors: self.base.nb_colors as u32,
                 packed_colors: self.packed_colors as u32,
                 horizontal: self.horizontal,
+                second_axis: self.second_axis,
             },
             hshift,
             vshift,
@@ -1305,9 +1454,12 @@ pub(super) fn estimate_index_plane_cost(
             nb_colors,
         )
     });
-    let mut hist = IndexCostHist::new(nb_colors);
-    for part in &parts {
-        hist.add(part);
+    let mut parts = parts.into_iter();
+    let Some(mut hist) = parts.next() else {
+        return 0.0;
+    };
+    for part in parts {
+        hist.add(&part);
     }
     hist.cost(entropy_of_hist)
 }
@@ -1340,20 +1492,53 @@ pub(super) fn index_cost_rows(
     if y_begin > 0 {
         remap(y_begin - 1, &mut above);
     }
-    for y in y_begin..y_end {
+    let mut y = y_begin;
+    while y < y_end {
+        // Once a row equals its northern neighbor, further copies have
+        // exactly the same predictor inputs. Count only this worker's rows.
+        let src = &indices[y * xsize..][..xsize];
+        let mut end = y + 1;
+        if y > 0 && &indices[(y - 1) * xsize..][..xsize] == src {
+            while end < y_end && &indices[end * xsize..][..xsize] == src {
+                end += 1;
+            }
+        }
+        let repeats = (end - y) as u64;
         remap(y, &mut row);
         price_row(&above, &row, &mut samples);
-        for (&[ctx, left, top, gradient], &v) in samples.iter().zip(&row[2..2 + xsize]) {
+        let mut x = 0;
+        while x < xsize {
+            let [ctx, left, top, gradient] = samples[x];
+            let v = row[x + 2];
             let ctx = ctx as usize;
+            x += 1;
+            // All four signs are neutral in context 40. With zero Left
+            // residual the sample and all neighbors are the same, so a
+            // whole run contributes one index and three zero tokens per pixel.
+            const FLAT: usize = 27 + 9 + 3 + 1;
+            if ctx == FLAT && left == 0 {
+                let start = x - 1;
+                while x < xsize && samples[x][0] == FLAT as i32 && samples[x][1] == 0 {
+                    x += 1;
+                }
+                let count = (x - start) as u64 * repeats;
+                for pred in 0..INDEX_COST_PREDS {
+                    hist.tokens[(ctx * INDEX_COST_PREDS + pred) * INDEX_COST_ALPHABET] += count;
+                }
+                hist.values[ctx * nb_colors + v as usize] += count;
+                continue;
+            }
             for (pred, residual) in [left, top, gradient].into_iter().enumerate() {
                 let slot = ctx * INDEX_COST_PREDS + pred;
                 let (tok, nb, _) = uint_encode(pack_signed(residual));
                 hist.tokens
-                    [slot * INDEX_COST_ALPHABET + (tok as usize).min(INDEX_COST_ALPHABET - 1)] += 1;
-                hist.raw_bits[slot] += nb as u64;
+                    [slot * INDEX_COST_ALPHABET + (tok as usize).min(INDEX_COST_ALPHABET - 1)] +=
+                    repeats;
+                hist.raw_bits[slot] += nb as u64 * repeats;
             }
-            hist.values[ctx * nb_colors + v as usize] += 1;
+            hist.values[ctx * nb_colors + v as usize] += repeats;
         }
+        y = end;
         std::mem::swap(&mut above, &mut row);
     }
     hist
@@ -1592,6 +1777,7 @@ pub(in crate::lossless) fn build_global_palettes(
             palette,
             indices,
             nb_colors,
+            index_cost: None,
             num_c,
             tentative,
             value_order,
@@ -1646,7 +1832,9 @@ pub(in crate::lossless) fn build_global_palettes(
         for index in &mut indices {
             *index = order[usize::from(*index)] as u16;
         }
-        return Some((make_palette(order, indices), None));
+        let mut first = make_palette(order, indices);
+        first.index_cost = best_cost.is_finite().then_some(best_cost);
+        return Some((first, None));
     };
     let under = |order: &[i32]| {
         make_palette(
@@ -1724,7 +1912,8 @@ pub(in crate::lossless) fn build_global_palettes(
         Some(scores) => scores[k].take(),
         None => score(k, pool, scratch),
     };
-    let (first_bits, first) = take(best_order).expect("the estimated order is always scored");
+    let (first_bits, mut first) = take(best_order).expect("the estimated order is always scored");
+    first.index_cost = best_cost.is_finite().then_some(best_cost);
     let mut second: Option<(f64, GlobalPalette)> = None;
     for k in 0..orders.len() {
         if k == best_order {

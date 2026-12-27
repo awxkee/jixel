@@ -384,12 +384,15 @@ pub(crate) enum MaTransform {
     /// vertical), then a Palette of `packed_colors` entries over the average
     /// and residual channels. Channel 0 is the second palette's meta-channel
     /// (`packed_colors` x 2), channel 1 the first one's, channel 2 the
-    /// half-size index image.
+    /// half-size index image. In the page lab an optional second squeeze
+    /// covers both first-pass channels, leaving a four-row second palette
+    /// and a quarter-size index image.
     PackedPalette {
         num_c: u32,
         nb_colors: u32,
         packed_colors: u32,
         horizontal: bool,
+        second_axis: Option<bool>,
     },
 }
 
@@ -585,21 +588,30 @@ impl MaSource<'_> {
                 nb_colors,
                 packed_colors,
                 horizontal,
+                second_axis,
             } => {
                 // transforms count U32(Val(0), Val(1), BitsOffset(4, 2), ..) = 3.
                 w.write(2, 0b10);
                 w.write(4, 1);
                 palette::write_palette_transform_entry(0, num_c, nb_colors, w);
-                super::squeeze::write_squeeze_transform_entry(
-                    &[crate::squeeze::SqueezeStep {
-                        horizontal,
-                        in_place: true,
-                        begin_c: 1,
-                        num_c: 1,
-                    }],
-                    w,
-                );
-                palette::write_palette_transform_entry(1, 2, packed_colors, w);
+                let first = crate::squeeze::SqueezeStep {
+                    horizontal,
+                    in_place: true,
+                    begin_c: 1,
+                    num_c: 1,
+                };
+                if let Some(axis) = second_axis {
+                    let second = crate::squeeze::SqueezeStep {
+                        horizontal: axis,
+                        num_c: 2,
+                        ..first
+                    };
+                    super::squeeze::write_squeeze_transform_entry(&[first, second], w);
+                    palette::write_palette_transform_entry(1, 4, packed_colors, w);
+                } else {
+                    super::squeeze::write_squeeze_transform_entry(&[first], w);
+                    palette::write_palette_transform_entry(1, 2, packed_colors, w);
+                }
             }
         }
     }

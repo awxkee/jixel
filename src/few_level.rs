@@ -33,6 +33,8 @@
 //! Such a page is quantized to a handful of gray levels and handed to the
 //! lossless coder.
 
+use crate::shared_sort::SharedSort;
+
 /// Gray values this close to black or white count as the page's ink and
 /// paper; the rest is "mid" gray.
 const END_MARGIN: u8 = 24;
@@ -162,6 +164,165 @@ pub(crate) fn quantize(gray: &[u8], width: usize, height: usize, distance: f32) 
     )
 }
 
+/// A page takes the shaded path when at least this share of its sampled
+/// 3x3 neighborhoods is one mid-gray value throughout: digital art with
+/// flat fills.
+const MIN_FLAT_SHARE: f64 = 0.05;
+/// Mid gray for [`MIN_FLAT_SHARE`]: darker and lighter fills are ink and
+/// paper.
+const FLAT_RANGE: std::ops::RangeInclusive<u8> = 25..=230;
+/// A flat value covering more than one pixel in this many keeps its exact
+/// level in the finer grids.
+const FILL_PIXELS: usize = 5000;
+/// The shaded quantizer works at this share of the distance.
+const SHADED_DISTANCE_SHARE: f32 = 0.75;
+/// 3x3 ranges under these take the finest and the middle grid.
+const QUIET_RANGE: u8 = 24;
+const SOFT_RANGE: u8 = 56;
+
+/// Whether `gray` holds enough flat mid-gray fills for [`quantize_shaded`].
+fn has_flat_fills(gray: &[u8], width: usize, height: usize) -> bool {
+    if width < 64 || height < 64 {
+        return false;
+    }
+    let (mut samples, mut flat) = (0usize, 0usize);
+    for y in (1..height - 1).step_by(SAMPLE_STEP) {
+        for x in (1..width - 1).step_by(SAMPLE_STEP) {
+            samples += 1;
+            let value = gray[y * width + x];
+            if FLAT_RANGE.contains(&value)
+                && (y - 1..=y + 1)
+                    .all(|row| gray[row * width + x - 1..=row * width + x + 1] == [value; 3])
+            {
+                flat += 1;
+            }
+        }
+    }
+    flat as f64 >= MIN_FLAT_SHARE * samples as f64
+}
+
+/// Lossy coding of shaded gray art (flat fills, soft shading, inked edges):
+/// `gray` quantized for the lossless coder with a precision that follows
+/// each pixel's 3x3 range. Quiet neighborhoods keep the finest grid, where
+/// banding would show; soft ones a grid of half as many levels; edges and
+/// texture an eighth, as the few-level path gives line art. The values of
+/// large flat fills join the two finer grids, so a fill stays one exact
+/// level. Every sample stays on its side of mid gray, and black and white
+/// stay. `None` when the page has too few flat fills.
+pub(crate) fn quantize_shaded(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+    distance: f32,
+) -> Option<Vec<u8>> {
+    debug_assert_eq!(gray.len(), width * height);
+    if !has_flat_fills(gray, width, height) {
+        return None;
+    }
+    // The range of each sample's 3x3 neighborhood, and the pixels of each
+    // value whose neighborhood is that value alone.
+    let mut range = vec![0u8; gray.len()];
+    let mut flat = [0usize; 256];
+    for y in 0..height {
+        let rows = y.saturating_sub(1)..=(y + 1).min(height - 1);
+        for x in 0..width {
+            let value = gray[y * width + x];
+            if value == 0 || value == 255 {
+                continue;
+            }
+            let (mut low, mut high) = (value, value);
+            for row in rows.clone() {
+                for &near in
+                    &gray[row * width + x.saturating_sub(1)..=row * width + (x + 1).min(width - 1)]
+                {
+                    low = low.min(near);
+                    high = high.max(near);
+                }
+            }
+            range[y * width + x] = high - low;
+            flat[usize::from(value)] += usize::from(high == low);
+        }
+    }
+    let step = (7.0 / (distance * SHADED_DISTANCE_SHARE))
+        .round()
+        .clamp(2.0, 64.0) as usize;
+    let mut fills = vec![0u8, 255];
+    fills.extend((1..255u8).filter(|&value| flat[usize::from(value)] * FILL_PIXELS > gray.len()));
+    let table = |levels: usize, keep_fills: bool| -> [u8; 256] {
+        let mut grid: Vec<u8> = (0..levels)
+            .map(|i| ((i * 255 + (levels - 1) / 2) / (levels - 1)) as u8)
+            .collect();
+        if keep_fills {
+            // A grid level next to a fill would split the fill's edges
+            // between two near values.
+            grid.retain(|&level| {
+                fills
+                    .iter()
+                    .all(|&fill| usize::from(fill.abs_diff(level)) * levels > 128)
+            });
+            grid.extend_from_slice(&fills);
+            grid.shared_sort();
+        }
+        std::array::from_fn(|value| {
+            let value = value as u8;
+            grid.iter()
+                .copied()
+                .filter(|&level| (level < 128) == (value < 128))
+                .min_by_key(|&level| level.abs_diff(value))
+                .unwrap_or(value)
+        })
+    };
+    let (busy, soft, quiet) = (
+        table(2 * step, false),
+        table(8 * step, true),
+        table(16 * step, true),
+    );
+    Some(
+        gray.iter()
+            .zip(&range)
+            .map(|(&value, &range)| {
+                let table = if range < QUIET_RANGE {
+                    &quiet
+                } else if range < SOFT_RANGE {
+                    &soft
+                } else {
+                    &busy
+                };
+                table[usize::from(value)]
+            })
+            .collect(),
+    )
+}
+
+/// The shaded page is coded only while [`difference_bytes`] of it is within
+/// this many times the lossy file it races. Over 132 encodes of 33 pages
+/// (four distances, `Slow`) the 21 wins measured up to 5.0: under 5.0 lie 20
+/// of them and 63 pages to code, under 4.0 17 of them and 38 pages. At
+/// `Medium`, where the second encode costs as much as the lossy one, all 13
+/// wins are under 3.8.
+pub(crate) fn shaded_max_difference_share(slow: bool) -> f64 {
+    if slow { 5.0 } else { 4.0 }
+}
+
+/// Bytes of the horizontal differences of `page` under one histogram of
+/// their values: a quick stand-in for its lossless size, which runs several
+/// times below it.
+pub(crate) fn difference_bytes(page: &[u8], width: usize) -> f64 {
+    let mut counts = [0usize; 511];
+    for row in page.chunks_exact(width) {
+        for pair in row.windows(2) {
+            counts[255 + usize::from(pair[1]) - usize::from(pair[0])] += 1;
+        }
+    }
+    let total = counts.iter().sum::<usize>() as f64;
+    let bits: f64 = counts
+        .iter()
+        .filter(|&&count| count != 0)
+        .map(|&count| count as f64 * (total / count as f64).log2())
+        .sum();
+    bits / 8.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +351,64 @@ mod tests {
         levels.shared_sort();
         levels.dedup();
         levels
+    }
+
+    #[test]
+    fn shaded_art_keeps_fills_and_sides_and_coarsens_edges() {
+        let (w, h) = (96usize, 96usize);
+        // Two flat fills, a soft ramp between them and a noisy strip.
+        let page: Vec<u8> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                match x {
+                    0..=39 => 137,
+                    40..=55 => (137 + (x - 39) * 4) as u8,
+                    56..=79 => 201,
+                    _ => ((x * 37 + y * 91) % 256) as u8,
+                }
+            })
+            .collect();
+        let out = quantize_shaded(&page, w, h, 1.2).unwrap();
+        for (i, (&value, &coded)) in page.iter().zip(&out).enumerate() {
+            assert_eq!(coded < 128, value < 128, "{i}");
+            if value == 0 || value == 255 {
+                assert_eq!(coded, value);
+            }
+            // The fills keep their value, and the ramp its fine steps.
+            if i % w < 39 || (57..79).contains(&(i % w)) {
+                assert_eq!(coded, value);
+            } else if (41..55).contains(&(i % w)) {
+                assert!(coded.abs_diff(value) <= 2);
+            } else {
+                assert!(coded.abs_diff(value) <= 9);
+            }
+        }
+        // The noisy strip folds onto the coarse grid.
+        let mut busy: Vec<u8> = out
+            .chunks_exact(w)
+            .flat_map(|row| &row[82..95])
+            .copied()
+            .collect();
+        busy.shared_sort();
+        busy.dedup();
+        assert!(busy.len() <= 16 + 2, "{}", busy.len());
+        // Coarser with the distance, exact near zero distance.
+        let far = quantize_shaded(&page, w, h, 4.0).unwrap();
+        assert!(levels_of(&far).len() < levels_of(&out).len());
+        // Differences under one histogram: a flat page costs nothing, a
+        // page of two equally likely differences one bit a sample.
+        assert_eq!(difference_bytes(&[7; 64], 8), 0.0);
+        let halves: Vec<u8> = (0..64).map(|i| (i % 8 / 2 % 2 * 9 + i % 2) as u8).collect();
+        let (differences, bytes) = (56.0, difference_bytes(&halves, 8));
+        assert!(bytes > 0.0 && bytes <= differences * 3.0 / 8.0);
+        // A page without flat mid-gray fills is left to the other paths.
+        let ramp: Vec<u8> = (0..w * h).map(|i| (i % w * 255 / (w - 1)) as u8).collect();
+        assert!(quantize_shaded(&ramp, w, h, 1.2).is_none());
+        let ink: Vec<u8> = (0..w * h)
+            .map(|i| if i % 9 < 2 { 0 } else { 255 })
+            .collect();
+        assert!(quantize_shaded(&ink, w, h, 1.2).is_none());
+        assert!(quantize_shaded(&page[..32 * 32], 32, 32, 1.2).is_none());
     }
 
     #[test]

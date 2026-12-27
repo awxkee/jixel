@@ -186,6 +186,20 @@ impl RenderPlan {
                 h,
             );
         }
+        Self::from_curve(ctx, sp, adjust, w, h, &sample_curve(&sp.points))
+    }
+
+    /// Color and width alternatives on identical control points share the
+    /// decoder's arc samples. Their DCTs and clipping windows remain separate.
+    pub(super) fn from_curve(
+        ctx: &EncodingContext,
+        sp: &QuantizedSpline,
+        adjust: i32,
+        w: usize,
+        h: usize,
+        curve: &(Vec<super::ArcSample>, f32),
+    ) -> Self {
+        let (samples, arc) = (&curve.0, curve.1);
         let inv_quant = 1.0 / adjusted_quant(adjust);
         let mut dct = [[0f32; 4]; 32];
         for (i, row) in dct.iter_mut().enumerate() {
@@ -203,7 +217,6 @@ impl RenderPlan {
                 *v *= std::f32::consts::SQRT_2;
             }
         }
-        let (samples, arc) = sample_curve(&sp.points);
         let mut plan = Self {
             samples: Vec::new(),
             dot: None,
@@ -377,24 +390,29 @@ impl RenderPlan {
                 sample_indices: Vec::new(),
             };
         }
-        let mut coverage = Vec::new();
-        for (index, sample) in self.samples.iter().enumerate() {
-            let (x0, x1, y0, y1) = sample.window;
-            for by in y0 / 8..=(y1 - 1) / 8 {
-                coverage.extend((x0 / 8..=(x1 - 1) / 8).map(|bx| (by * blocks_w + bx, index)));
-            }
-        }
         if let Some((x0, y0, x1, y1)) = self.bounds {
             let bx0 = x0 / 8;
             let by0 = y0 / 8;
             let bw = x1 / 8 - bx0 + 1;
             let bh = y1 / 8 - by0 + 1;
-            // Bound the dense counters by the existing coverage allocation.
-            if bw * bh <= coverage.len() && coverage.len() >= 256 {
+            // Count directly into local rows for compact curves. Every sample
+            // covers at least one cell, so the counter array stays bounded
+            // even for long diagonals with mostly empty bounding boxes.
+            if bw * bh <= self.samples.len() * 4 {
+                let visit_rows = || {
+                    self.samples.iter().enumerate().flat_map(|(index, sample)| {
+                        let (x0, x1, y0, y1) = sample.window;
+                        (y0 / 8..=(y1 - 1) / 8).map(move |by| {
+                            let row = (by - by0) * bw;
+                            (index, row + x0 / 8 - bx0..=row + (x1 - 1) / 8 - bx0)
+                        })
+                    })
+                };
                 let mut offsets = vec![0usize; bw * bh];
-                for &(cell, _) in &coverage {
-                    let local = (cell / blocks_w - by0) * bw + cell % blocks_w - bx0;
-                    offsets[local] += 1;
+                for (_, range) in visit_rows() {
+                    for count in &mut offsets[range] {
+                        *count += 1;
+                    }
                 }
                 let mut tiles = Vec::new();
                 let mut end = 0;
@@ -410,19 +428,27 @@ impl RenderPlan {
                     }
                     *count = start;
                 }
-                let mut sample_indices = vec![0usize; coverage.len()];
-                // Coverage was emitted in sample order: stable scatter keeps
-                // exactly the original sample order within every tile.
-                for (cell, index) in coverage {
-                    let local = (cell / blocks_w - by0) * bw + cell % blocks_w - bx0;
-                    sample_indices[offsets[local]] = index;
-                    offsets[local] += 1;
+                let mut sample_indices = vec![0usize; end];
+                // Replay the windows in decoder order instead of storing and
+                // sorting an intermediate (cell, sample) pair for every hit.
+                for (index, range) in visit_rows() {
+                    for slot in &mut offsets[range] {
+                        sample_indices[*slot] = index;
+                        *slot += 1;
+                    }
                 }
                 return TiledSpline {
                     plan: self,
                     tiles,
                     sample_indices,
                 };
+            }
+        }
+        let mut coverage = Vec::new();
+        for (index, sample) in self.samples.iter().enumerate() {
+            let (x0, x1, y0, y1) = sample.window;
+            for by in y0 / 8..=(y1 - 1) / 8 {
+                coverage.extend((x0 / 8..=(x1 - 1) / 8).map(|bx| (by * blocks_w + bx, index)));
             }
         }
         // The sample index is a secondary key: each pixel sees additions in
@@ -641,13 +667,7 @@ mod tests {
         let ctx = EncodingContext::default();
         // Exercise the threshold, a nonzero tile origin, clipped edge tiles,
         // empty cells inside dense bins, and a large sparse bounding rectangle.
-        for (count, sparse) in [
-            (0, false),
-            (255, false),
-            (256, false),
-            (257, false),
-            (257, true),
-        ] {
+        for (count, sparse) in [(0, false), (2, false), (3, false), (4, false), (257, true)] {
             let width = 263usize;
             let blocks_w = width.div_ceil(8);
             let mut plan = RenderPlan {
@@ -666,7 +686,7 @@ mod tests {
                 } else {
                     (256, 48)
                 };
-                let (x1, y1) = ((x + 8).min(width), y + 1);
+                let (x1, y1) = ((x + 11).min(width), y + 11);
                 plan.samples.push(Sample {
                     position: Point::new(x as f32, y as f32),
                     color: [1.0; 3],
@@ -692,7 +712,7 @@ mod tests {
             expected.shared_sort();
             if let Some((x0, y0, x1, y1)) = plan.bounds {
                 let cells = (x1 / 8 - x0 / 8 + 1) * (y1 / 8 - y0 / 8 + 1);
-                assert_eq!(cells > expected.len(), sparse);
+                assert_eq!(cells > count * 4, sparse || count == 2);
             }
             let tiled = plan.tiled();
             let mut actual = Vec::new();
