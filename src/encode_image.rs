@@ -1682,6 +1682,9 @@ pub fn encode_image(
     {
         return encode_image_gray(&gray_plane(input), width, height, config);
     }
+    if let Some(shifted) = jpeg_grid_frame(input, width, height, config) {
+        return shifted;
+    }
     let coded = encode_rgb_templates(input, width, height, config)?;
     // Once, against the finished file: the lossy arms code the image
     // several times over on their way to it.
@@ -1693,6 +1696,40 @@ pub fn encode_image(
     }
     Ok(coded)
 }
+
+/// A crop of a coarse JPEG that starts off its 8x8 grid codes as one plain
+/// frame moved back onto it: up to seven repeated columns and rows before the
+/// canvas, which the frame's negative origin hides again. Aligned, each
+/// source block's near-zero coefficients stay near zero.
+fn jpeg_grid_frame(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    config: &EncodeConfig,
+) -> Option<Result<Vec<u8>, EncodeError>> {
+    if config.lossless
+        || config.near_lossless != 0
+        || config.gray
+        || config.progressive_dc
+        || config.lossy_modular == LossyModular::Force
+        || !(config.distance <= JPEG_GRID_MAX_DISTANCE)
+        || width + 7 > MAX_DIMENSION
+        || height + 7 > MAX_DIMENSION
+    {
+        return None;
+    }
+    let (x, y) = crate::jpeg_grid::detect_shift(input, width, height)?;
+    let (px, py) = (usize::from(x), usize::from(y));
+    let padded = crate::jpeg_grid::pad_left_top(input, width, height, px, py);
+    Some(encode_rgb_frame_at(&padded, width + px, height + py, config, (x, y)))
+}
+
+/// Coarsest distance at which a detected JPEG grid moves the frame. Up to
+/// here crops of quality 30-70 JPEGs gain on every metric (Medium, distance
+/// 1: 7-35% smaller and 3-5 dB closer). Past it the frame quantizes more
+/// coarsely than the source did: PSNR still gains, Butteraugli is level and
+/// SSIMULACRA2 loses 1-7%.
+const JPEG_GRID_MAX_DISTANCE: f32 = 1.5;
 
 /// [`encode_image`] of a prepared config without the palette arm: what the
 /// arms that code the image or its crops again call.
@@ -2953,6 +2990,18 @@ fn encode_rgb_frame(
     height: usize,
     config: &EncodeConfig,
 ) -> Result<Vec<u8>, EncodeError> {
+    encode_rgb_frame_at(input, width, height, config, (0, 0))
+}
+
+/// [`encode_rgb_frame`] of samples whose first `origin` columns and rows lie
+/// outside the canvas.
+fn encode_rgb_frame_at(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    config: &EncodeConfig,
+    origin: (u8, u8),
+) -> Result<Vec<u8>, EncodeError> {
     let distance = config.distance.max(MIN_DISTANCE);
     let transform = ColorTransform::for_integer(
         8,
@@ -2963,6 +3012,7 @@ fn encode_rgb_frame(
     let mut ctx = lossy_context(config, distance, XybMatrix::SPEC, width * height);
     let mut scratch = Box::<CoderScratch>::default();
     ctx.set_coding(config.coding_transform, distance);
+    ctx.frame_origin = origin;
     let cfg = EncodeConfigImpl::with_distance(distance)
         .with_progressive_from(config)
         .with_grayscale(config.gray)
@@ -5497,7 +5547,12 @@ pub(crate) fn encode_with_coded_planes(
     let mut w = BitWriter::new();
     w.write(8, 0xFF);
     w.write(8, CODESTREAM_MARKER as u64);
-    write_size_header(width, height, &mut w);
+    // The canvas: a frame aligned to a source JPEG grid starts before it.
+    write_size_header(
+        width - usize::from(ctx.frame_origin.0),
+        height - usize::from(ctx.frame_origin.1),
+        &mut w,
+    );
     let coeff_shifts = progressive_schedule(
         config.progressive,
         config.progressive_passes,

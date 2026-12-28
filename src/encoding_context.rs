@@ -72,6 +72,10 @@ pub(crate) struct EncodingContext {
     pub(crate) thread_pool: ThreadPool,
     pub(crate) speed: Speed,
     pub(crate) frame_role: FrameRole,
+    /// Columns and rows of the coded frame that lie left of and above the
+    /// canvas (see `jpeg_grid`): the frame header carries the negative origin
+    /// and the image header the canvas size.
+    pub(crate) frame_origin: (u8, u8),
     /// The saved first frame is the base of a crop stack: a whole image
     /// with some rectangles filled flat, not an ink stack's base.
     pub(crate) crop_base: bool,
@@ -639,6 +643,7 @@ impl EncodingContext {
             thread_pool: ThreadPool::new(num_threads),
             speed,
             frame_role: FrameRole::Last,
+            frame_origin: (0, 0),
             crop_base: false,
             lossy_modular: crate::LossyModular::Off,
             modular_vertical_first: false,

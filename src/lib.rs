@@ -88,6 +88,7 @@ mod idct_sr;
 mod image;
 mod inflated_cost;
 mod ink_layer;
+mod jpeg_grid;
 mod invisible;
 mod iso_gain_map;
 mod jpeg;

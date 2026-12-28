@@ -2536,6 +2536,12 @@ fn encode_frame_core_inner(
         ctx.coding,
         ctx.epf_channel_scale,
         role,
+        (ctx.frame_origin != (0, 0)).then(|| crate::frame::header::FrameOriginSize {
+            left: ctx.frame_origin.0,
+            top: ctx.frame_origin.1,
+            width: dim.xsize,
+            height: dim.ysize,
+        }),
         writer,
     );
     let payload_bits = dc_frame_bits
