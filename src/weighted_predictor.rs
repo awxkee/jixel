@@ -92,6 +92,10 @@ static WP_DIV: [u32; 64] = [
     289262, 284359, 279620, 275036, 270600, 266305, 262144,
 ];
 
+// One row for each maximum weight used by the four built-in presets.
+const WP_TABLE_SIZE: usize = 512;
+type WeightTables = [&'static [u32; WP_TABLE_SIZE]; 4];
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct WpState {
     xsize: usize,
@@ -103,6 +107,7 @@ pub(crate) struct WpState {
     /// largest absolute value among {W, N, NW, NE}. Set on each prediction.
     pub(crate) wp_prop: i64,
     params: WpParams,
+    weight_tables: Option<WeightTables>,
 }
 
 #[derive(Clone, Copy)]
@@ -143,6 +148,7 @@ impl WpState {
         let n = (xsize + 2) * 2;
         Self {
             xsize,
+            weight_tables: Self::weight_tables(params.w),
             pred_errors: [vec![0u32; n], vec![0u32; n], vec![0u32; n], vec![0u32; n]],
             error: vec![0i64; n],
             prediction: [0; 4],
@@ -162,6 +168,7 @@ impl WpState {
         self.error.fill(0);
         self.xsize = xsize;
         self.params = params;
+        self.weight_tables = Self::weight_tables(params.w);
         self.prediction = [0; 4];
         self.pred = 0;
         self.wp_prop = 0;
@@ -188,29 +195,34 @@ impl WpState {
         4 + (((maxweight as u64 * WP_DIV[(x >> shift) as usize & 63] as u64) >> shift) as u32)
     }
 
-    // The default predictor has just two distinct maximum weights.
-    // One combined range check covers all four small error sums.
-    #[inline(always)]
-    fn weights(sums: [u64; 4], w: [u32; 4]) -> [u32; 4] {
-        const N: usize = 512;
-        const {
-            let [_, b, c, d] = WpParams::DEFAULT.w;
-            assert!(b == c && b == d && N.is_power_of_two());
-        }
-        static TABLE: [[u32; N]; 2] = {
-            let mut table = [[0; N]; 2];
+    // Resolve the four lookups once per parameter set. Custom weights
+    // outside the table and large sums use the original calculation.
+    fn weight_tables(w: [u32; 4]) -> Option<WeightTables> {
+        const { assert!(WP_TABLE_SIZE.is_power_of_two()) };
+        static TABLE: [[u32; WP_TABLE_SIZE]; 3] = {
+            let mut table = [[0; WP_TABLE_SIZE]; 3];
             let mut i = 0;
-            while i < N {
-                table[0][i] = WpState::error_weight(i as u64, WpParams::DEFAULT.w[0]);
-                table[1][i] = WpState::error_weight(i as u64, WpParams::DEFAULT.w[1]);
+            while i < WP_TABLE_SIZE {
+                table[0][i] = WpState::error_weight(i as u64, 11);
+                table[1][i] = WpState::error_weight(i as u64, 12);
+                table[2][i] = WpState::error_weight(i as u64, 13);
                 i += 1;
             }
             table
         };
-        if w == WpParams::DEFAULT.w && (sums[0] | sums[1] | sums[2] | sums[3]) < N as u64 {
-            std::array::from_fn(|i| TABLE[usize::from(i != 0)][sums[i] as usize & (N - 1)])
+        w.iter()
+            .all(|v| (11..=13).contains(v))
+            .then(|| w.map(|v| &TABLE[v as usize - 11]))
+    }
+
+    #[inline(always)]
+    fn weights(&self, sums: [u64; 4]) -> [u32; 4] {
+        if let Some(tables) = &self.weight_tables
+            && (sums[0] | sums[1] | sums[2] | sums[3]) < WP_TABLE_SIZE as u64
+        {
+            std::array::from_fn(|i| tables[i][sums[i] as usize & (WP_TABLE_SIZE - 1)])
         } else {
-            std::array::from_fn(|i| WpState::error_weight(sums[i], w[i]))
+            std::array::from_fn(|i| Self::error_weight(sums[i], self.params.w[i]))
         }
     }
 
@@ -263,23 +275,28 @@ impl WpState {
         let pos_n = row.previous + x;
         let pos_ne = if x < self.xsize - 1 { pos_n + 1 } else { pos_n };
         let pos_nw = if x > 0 { pos_n - 1 } else { pos_n };
+        let te_w = if x == 0 {
+            0
+        } else {
+            error(row.current + x - 1)
+        };
+        let te_n = error(pos_n);
+        let te_nw = error(pos_nw);
+        let te_ne = error(pos_ne);
         // Equal neighbors and zero WP errors make every subprediction equal.
         // Normalized weights total 13..=31; within +/-65536 fixed-point units
         // the reciprocal's truncation error stays below its rounding bias, so
         // the weighted average and clamped prediction equal `common` exactly.
         // Use this shortcut for MA and palette traversals: checking it in general
         // prediction loops costs more than it saves on photographic inputs.
-        if FLAT_SHORTCUT
-            && n.north == n.west
-            && n.north == n.north_east
-            && n.north == n.north_west
-            && n.north == n.north_north
-            && (-8192..=8192).contains(&n.north)
-            && (x == 0 || error(row.current + x - 1) == 0)
-            && error(pos_n) == 0
-            && error(pos_nw) == 0
-            && error(pos_ne) == 0
-        {
+        // Combine the four neighbor comparisons and four error checks
+        // into one zero test. XOR also handles negative samples exactly.
+        let errors = te_w | te_n | te_nw | te_ne;
+        let differences = (n.north ^ n.west)
+            | (n.north ^ n.north_east)
+            | (n.north ^ n.north_west)
+            | (n.north ^ n.north_north);
+        if FLAT_SHORTCUT && (errors | differences) == 0 && (-8192..=8192).contains(&n.north) {
             let common = Self::add_bits(n.north);
             self.prediction = [common; 4];
             self.pred = common;
@@ -291,31 +308,16 @@ impl WpState {
                 + pred_error(i, pos_ne) as u64
                 + pred_error(i, pos_nw) as u64
         });
-        let weights = Self::weights(sums, self.params.w);
+        let weights = self.weights(sums);
         let an = Self::add_bits(n.north);
         let aw = Self::add_bits(n.west);
         let ane = Self::add_bits(n.north_east);
         let anw = Self::add_bits(n.north_west);
         let ann = Self::add_bits(n.north_north);
-        let te_w = if x == 0 {
-            0
-        } else {
-            error(row.current + x - 1)
-        };
-        let te_n = error(pos_n);
-        let te_nw = error(pos_nw);
-        let te_ne = error(pos_ne);
-        let mut wp_prop = te_w;
-        if te_n.abs() > wp_prop.abs() {
-            wp_prop = te_n;
-        }
-        if te_nw.abs() > wp_prop.abs() {
-            wp_prop = te_nw;
-        }
-        if te_ne.abs() > wp_prop.abs() {
-            wp_prop = te_ne;
-        }
-        self.wp_prop = wp_prop;
+        // Compare independent pairs first, keeping the earlier neighbor
+        // on ties in the original W, N, NW, NE order.
+        let larger = |a: i64, b: i64| if a.abs() >= b.abs() { a } else { b };
+        self.wp_prop = larger(larger(te_w, te_n), larger(te_nw, te_ne));
         let s_wn = te_n + te_w;
         self.prediction[0] = aw + ane - an;
         self.prediction[1] = an - (((s_wn + te_ne) * self.params.p[0]) >> 5);
@@ -505,8 +507,23 @@ impl WpState {
         row: WpRowOffsets,
         neighbors: WpNeighbors,
     ) -> i64 {
+        self.predict_and_update_detect_flat(val, x, row, neighbors)
+            .0
+    }
+
+    /// The flag certifies that every subprediction equals the sample,
+    /// all five neighbors equal it and all four incoming errors are zero.
+    #[inline(always)]
+    pub(crate) fn predict_and_update_detect_flat(
+        &mut self,
+        val: i64,
+        x: usize,
+        row: WpRowOffsets,
+        neighbors: WpNeighbors,
+    ) -> (i64, bool) {
         let (prediction, flat) = self.predict_with_row::<true>(x, row, neighbors);
-        if flat && prediction == val {
+        let exact = flat && prediction == val;
+        if exact {
             // The shortcut makes all four predictions exactly val << 3.
             // Clear the current errors; adding zero to the north-east
             // subpredictor errors would leave that state unchanged.
@@ -520,7 +537,62 @@ impl WpState {
         } else {
             self.update_with_row(val, x, row);
         }
-        prediction
+        (prediction, exact)
+    }
+
+    /// Advance to the exclusive end of a flat run on this row. The pixel
+    /// at `start - 1` must have returned true from `predict_and_update_detect_flat`.
+    /// MA also needs the north neighbor two columns ahead, so leave
+    /// the last two pixels to the ordinary loop.
+    pub(crate) fn extend_flat_run<T: Copy>(
+        &mut self,
+        start: usize,
+        row: WpRowOffsets,
+        value: i64,
+        current: &[T],
+        north: &[T],
+        north_north: &[T],
+    ) -> usize
+    where
+        i64: From<T>,
+    {
+        // Reject short patches before setting up the scan.
+        if start + 2 >= current.len()
+            || i64::from(north[start + 1]) != value
+            || i64::from(current[start]) != value
+            || i64::from(current[start + 2]) != value
+        {
+            return start;
+        }
+        // The previous pixel certifies W, NW and N and their errors.
+        // The guard established the first NE. Check NE's error, NN,
+        // the sample, and the next NE to preserve the invariant.
+        let incoming = &self.error[row.previous + start + 1..row.previous + current.len() - 1];
+        let mut end = start;
+        for (((&sample, &nn), &nee), &error) in current[start..]
+            .iter()
+            .zip(&north_north[start..])
+            .zip(&north[start + 2..])
+            .zip(incoming)
+        {
+            if (i64::from(sample) ^ value)
+                | (i64::from(nn) ^ value)
+                | (i64::from(nee) ^ value)
+                | error
+                != 0
+            {
+                break;
+            }
+            end += 1;
+        }
+        // Each ordinary update would store zero and add zero to the
+        // previous row. The predictions and WP property stay unchanged.
+        let range = row.current + start..row.current + end;
+        self.error[range.clone()].fill(0);
+        for errors in &mut self.pred_errors {
+            errors[range.clone()].fill(0);
+        }
+        end
     }
 
     /// Compatibility API for callers that perform work between prediction and
@@ -562,16 +634,26 @@ mod tests {
 
     #[test]
     fn small_error_weights_match_direct_calculation() {
-        for params in WpParams::PRESETS {
-            for i in 0..=512u64 {
+        for w in WpParams::PRESETS
+            .map(|p| p.w)
+            .into_iter()
+            .chain([[0, 11, 14, 15]])
+        {
+            let wp = WpState::with_params(
+                1,
+                WpParams {
+                    w,
+                    ..WpParams::DEFAULT
+                },
+            );
+            for i in 0..=WP_TABLE_SIZE as u64 {
                 for sums in [
                     [i, i, i, i],
                     [1, 4, 511, i],
                     [i, 1 << 24, u32::MAX as u64 * 3, 0],
                 ] {
-                    let expected =
-                        std::array::from_fn(|j| WpState::error_weight(sums[j], params.w[j]));
-                    assert_eq!(WpState::weights(sums, params.w), expected);
+                    let expected = std::array::from_fn(|j| WpState::error_weight(sums[j], w[j]));
+                    assert_eq!(wp.weights(sums), expected);
                 }
             }
         }
@@ -604,6 +686,56 @@ mod tests {
                     prediction
                 );
             }
+        }
+    }
+
+    #[test]
+    fn flat_detection_requires_matching_neighbors_and_zero_errors() {
+        let mut wp = WpState::new(3);
+        let row = wp.row_offsets(1);
+        for value in [-8193i64, -8192, -1, 0, 8192, 8193] {
+            for mask in 0..256 {
+                let diff = |bit: u32| if mask & (1 << bit) == 0 { 0 } else { -1 };
+                let neighbors = WpNeighbors {
+                    north: value,
+                    west: value ^ diff(0),
+                    north_east: value ^ diff(1),
+                    north_west: value ^ diff(2),
+                    north_north: value ^ diff(3),
+                };
+                wp.error[row.current] = diff(4);
+                wp.error[row.previous + 1] = diff(5);
+                wp.error[row.previous] = diff(6);
+                wp.error[row.previous + 2] = diff(7);
+                let (_, flat) = wp.predict_with_row::<true>(1, row, neighbors);
+                assert_eq!(flat, mask == 0 && (-8192..=8192).contains(&value));
+            }
+        }
+    }
+
+    #[test]
+    fn signed_wp_property_keeps_the_first_maximum() {
+        let mut wp = WpState::new(3);
+        let row = wp.row_offsets(1);
+        let neighbors = WpNeighbors {
+            north: 0,
+            west: 0,
+            north_east: 0,
+            north_west: 0,
+            north_north: 0,
+        };
+        for (errors, expected) in [
+            ([5, -5, -5, 5], 5),
+            ([1, -5, 5, 5], -5),
+            ([1, -2, 5, -5], 5),
+            ([1, -2, 3, -5], -5),
+        ] {
+            wp.error[row.current] = errors[0];
+            wp.error[row.previous + 1] = errors[1];
+            wp.error[row.previous] = errors[2];
+            wp.error[row.previous + 2] = errors[3];
+            wp.predict_with_row::<true>(1, row, neighbors);
+            assert_eq!(wp.wp_prop, expected);
         }
     }
 
@@ -655,6 +787,47 @@ mod tests {
                             assert_eq!(ma.pred_errors, general.pred_errors);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_run_matches_individual_updates_and_stops_at_incoming_error() {
+        const WIDTH: usize = 25;
+        for params in WpParams::PRESETS {
+            for value in [-8192, -17, 0, 8192] {
+                let samples = [value; WIDTH];
+                let neighbors = WpNeighbors {
+                    north: value,
+                    west: value,
+                    north_east: value,
+                    north_west: value,
+                    north_north: value,
+                };
+                for stop in [2, 15, WIDTH - 2] {
+                    let mut bulk = WpState::with_params(WIDTH, params);
+                    let row = bulk.row_offsets(2);
+                    // Simulate stale slots from two rows ago and nonzero
+                    // subpredictor errors even where WP was exact.
+                    bulk.error[row.current + 2..row.current + WIDTH].fill(55);
+                    for errors in &mut bulk.pred_errors {
+                        errors.fill(123);
+                    }
+                    if stop < WIDTH - 2 {
+                        bulk.error[row.previous + stop + 1] = 71;
+                    }
+                    let mut individual = bulk.clone();
+                    assert_eq!(
+                        bulk.predict_and_update_detect_flat(value, 1, row, neighbors),
+                        (value, true)
+                    );
+                    let end = bulk.extend_flat_run(2, row, value, &samples, &samples, &samples);
+                    assert_eq!(end, stop);
+                    for x in 1..end {
+                        individual.predict_and_update(value, x, row, neighbors);
+                    }
+                    assert!(bulk == individual);
                 }
             }
         }

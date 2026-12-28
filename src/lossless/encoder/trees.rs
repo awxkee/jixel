@@ -799,9 +799,6 @@ impl SourcePlan {
         let rank_layout = layouts.rank_layout();
         let header_bits = |params: WpParams| frame.wp_header_bits(params);
         let rank_presets_deep = effort.tree_rank_deep();
-        // When ranking a single preset, the final learn can start from
-        // the coarse tree even if the ranking discarded its samples.
-        let keep_stages = !effort.tree_fresh_final_samples || !rank_presets_deep;
         // An ink frame is a palette image by construction: its color planes
         // hold one value per ink, so only the palette source is learned. A
         // two-color palette also stands alone: the RGB source never came
@@ -988,7 +985,7 @@ impl SourcePlan {
                     rank_presets_deep,
                     rank_layout,
                     self.rank_sampling,
-                    keep_stages,
+                    true,
                     pool,
                     scratch,
                 )
@@ -1002,13 +999,19 @@ impl SourcePlan {
             self.wp_params = params;
             rgb_stage = stage;
         }
+        if self.rgb {
+            // The RGB stage was learned under the winning preset. Even a
+            // compact trial can supply the coarse tree for the final learn.
+            self.rgb_stage = rgb_stage;
+        }
         if self.palette
             && rank_more
             && rank_presets_deep
             && let Some(p) = palette
         {
-            // The palette source's WP presets.
-            let (_, _, params, stage) = rank_presets(
+            // The first palette stage predates the RGB preset search, so
+            // its rows may not match the starting preset passed here.
+            let (_, _, params, _) = rank_presets(
                 &p.source(xsize, ysize),
                 xsize,
                 ysize,
@@ -1020,15 +1023,14 @@ impl SourcePlan {
                 true,
                 rank_layout,
                 self.rank_sampling,
-                keep_stages,
+                false,
                 pool,
                 scratch,
             );
             self.palette_wp = params;
-            palette_stage = stage;
         }
-        if keep_stages {
-            (self.rgb_stage, self.palette_stage) = (rgb_stage, palette_stage);
+        if !rank_presets_deep {
+            self.palette_stage = palette_stage;
         }
     }
 

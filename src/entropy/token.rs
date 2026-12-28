@@ -155,7 +155,7 @@ pub(crate) fn uint_encode_with_config(value: u32, config: HybridUintConfig) -> (
 /// naive form for all values that don't overflow, so 8/16-bit output is
 /// unchanged. Matches libjxl's PackSigned (which uses int64 internally).
 #[inline]
-pub(crate) fn pack_signed(value: i32) -> u32 {
+pub(crate) const fn pack_signed(value: i32) -> u32 {
     let v = value as i64;
     ((v << 1) ^ (v >> 63)) as u32
 }

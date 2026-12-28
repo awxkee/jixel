@@ -139,7 +139,7 @@ fn compiled_ma_tokenization_matches_full_tree_with_and_without_wp() {
             MaNode::Split {
                 prop: 0,
                 val: 0,
-                gt: 1,
+                gt: 7,
                 le: 4,
             },
             MaNode::Split {
@@ -158,6 +158,18 @@ fn compiled_ma_tokenization_matches_full_tree_with_and_without_wp() {
             },
             MaNode::Leaf { pred: 5, offset: 0 },
             MaNode::Leaf { pred: 1, offset: 0 },
+            // Channel 7 folds to one fixed predictor, including when WP
+            // is enabled and the leaf's residuals have a nonzero offset.
+            MaNode::Split {
+                prop: 0,
+                val: 1,
+                gt: 8,
+                le: 1,
+            },
+            MaNode::Leaf {
+                pred: 13,
+                offset: 0,
+            },
         ],
         est_bits: 0.,
         flat_bits: 0.,
@@ -165,7 +177,8 @@ fn compiled_ma_tokenization_matches_full_tree_with_and_without_wp() {
     let (_, contexts, _) = emit_learned_tree(&tree);
     for channel in [0, 1, 7, u32::MAX] {
         let lookup = MaLookup::new(&tree, &contexts, channel, 0);
-        assert_eq!(lookup.needs_wp(), (channel as i32) > 0);
+        assert_eq!(lookup.needs_wp(), channel == 1);
+        assert_eq!(lookup.single_leaf().is_some(), channel == 7);
         for width in [0, 1, 2, 3, 4, 5, 9, 257] {
             for height in [0, 1, 2, 3, 17] {
                 let values: Vec<i32> = (0..width * height)

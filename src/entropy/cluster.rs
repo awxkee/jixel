@@ -1306,7 +1306,7 @@ pub(crate) fn cluster_histograms_ans(
     refinement_passes: usize,
 ) -> usize {
     assert!((1..=ANS_CLUSTERS_LIMIT).contains(&max_clusters));
-    use super::ans::{AnsCostScratch, fast_ans_population_cost_scratch};
+    use super::ans::{AnsCostScratch, AnsPopulation, fast_ans_population_cost_scratch};
     use crate::coder_scratch::CoderScratch;
     use crate::thread_pool::ThreadPool;
     let n = histograms.len();
@@ -1392,13 +1392,14 @@ pub(crate) fn cluster_histograms_ans(
     // it for the assignment below, and the refinement passes keep every entry
     // whose cluster no move touched, so a pass prices only changed clusters.
     // Each reused value is the evaluation the pass would otherwise repeat.
+    let inputs: Vec<_> = histograms.iter().map(AnsPopulation::new).collect();
     let mut merge = vec![f64::NAN; n * max_clusters];
     while clusters.len() < max_clusters {
         clusters.push(histograms[seed].clone());
         cluster_costs.push(in_costs[seed]);
         dists[seed] = 0.0;
         let column = clusters.len() - 1;
-        let last = &clusters[column];
+        let last = &inputs[seed];
         let last_cost = cluster_costs[column];
         let updated: Vec<(f64, f64)> = {
             let dists = &dists;
@@ -1407,7 +1408,7 @@ pub(crate) fn cluster_histograms_ans(
                 if h.total_count == 0 || dists[i] == 0.0 {
                     return (0.0, f64::NAN);
                 }
-                let merged = merge_cost(h, last, s);
+                let merged = inputs[i].merge_cost(last, s);
                 let d = merged - in_costs[i] - last_cost;
                 (dists[i].min(d), merged)
             })
@@ -1495,6 +1496,7 @@ pub(crate) fn cluster_histograms_ans(
         };
         let proposals: Vec<(Option<u8>, Option<f64>, Vec<f64>)> = {
             let clusters = &clusters;
+            let snapshot: Vec<_> = clusters.iter().map(AnsPopulation::new).collect();
             let cluster_costs = &cluster_costs;
             let assignment = &assignment;
             let merge = &merge;
@@ -1516,7 +1518,7 @@ pub(crate) fn cluster_histograms_ans(
                         if c == old {
                             f64::NAN
                         } else {
-                            merge_cost(h, &clusters[c], s)
+                            inputs[i].merge_cost(&snapshot[c], s)
                         }
                     })
                     .collect();
