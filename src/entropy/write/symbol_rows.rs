@@ -435,6 +435,8 @@ pub(crate) fn finalize_hybrid_ac(
     } else {
         let mut map = Vec::new();
         let clustered = super::super::cluster::cluster_histograms_with_pool(
+            matches!(refinement, AnsRefinement::Fast { recluster: false })
+                && streams.iter().map(|s| s.len() as u64).sum::<u64>() >= 16_384,
             &contexts,
             &mut map,
             &mut scratch.huffman_pool,
