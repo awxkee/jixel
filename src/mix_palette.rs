@@ -43,8 +43,8 @@
 
 use crate::Speed;
 use crate::entropy::f_log2;
-use std::collections::HashMap;
 use crate::shared_sort::SharedSort;
+use std::collections::HashMap;
 
 /// The tolerance of a palette per unit of distance: the largest distance
 /// (per channel, in 8-bit levels) between a pixel and the color that

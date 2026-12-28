@@ -226,6 +226,36 @@ fn priced_hash<T: LiteralToken>(tokens: &[T], pos: usize) -> usize {
     (hash.wrapping_mul(0xc2b2_ae35) >> (32 - PRICED_HASH_BITS)) as usize
 }
 
+/// Every position enters the chain in order, even inside a copy. Each link
+/// therefore records exactly the head a search at that position would see,
+/// regardless of how far ahead we build the chain.
+#[inline]
+fn priced_predecessor<T: LiteralToken>(
+    tokens: &[T],
+    heads: &mut [u32],
+    chain: &mut [u32],
+    indexed: &mut usize,
+    pos: usize,
+) -> u32 {
+    if pos >= *indexed {
+        // Limit lookahead since the saving probe can abandon the parse.
+        const BATCH: usize = 1024;
+        let start = *indexed;
+        let end = (pos + BATCH).min(tokens.len() - (PRICED_GRAM - 1));
+        let block = &mut chain[start..end];
+        // Compute independent hashes together, then replace them in place
+        // with predecessor links in insertion order.
+        for (offset, slot) in block.iter_mut().enumerate() {
+            *slot = priced_hash(tokens, start + offset) as u32;
+        }
+        for (offset, slot) in block.iter_mut().enumerate() {
+            *slot = std::mem::replace(&mut heads[*slot as usize], (start + offset) as u32);
+        }
+        *indexed = end;
+    }
+    chain[pos]
+}
+
 /// A probe is skipped while the stream has spent less than this share of
 /// its literal bits: a stream whose first channels cost nothing (an RGBA
 /// frame with flat RGB planes: 27 of its 480 818 literal bits in the first
@@ -271,13 +301,7 @@ pub(in crate::lossless) fn lz77_compress_priced<T: LiteralToken>(
     let prefix = literal_price_prefix(tokens, prices);
     let span = |from: usize, len: usize| -> f32 { prefix[from + len] - prefix[from] };
     let cheapest_match = match_prices.of(LZ77_MIN_LENGTH as usize, 1);
-    let insert = |heads: &mut [u32], chain: &mut [u32], pos: usize| {
-        if pos + PRICED_GRAM <= n {
-            let h = priced_hash(tokens, pos);
-            chain[pos] = heads[h];
-            heads[h] = pos as u32;
-        }
-    };
+    let mut indexed = 0;
     let mut recent = [0usize; PRICED_RECENT_DISTANCES];
     // A long match that does not pay leaves its tail, a shorter match over
     // fewer literals, unpaid as well.
@@ -322,7 +346,7 @@ pub(in crate::lossless) fn lz77_compress_priced<T: LiteralToken>(
                 }
             }
             if i + PRICED_GRAM <= n {
-                let mut candidate = heads[priced_hash(tokens, i)];
+                let mut candidate = priced_predecessor(tokens, heads, chain, &mut indexed, i);
                 for _ in 0..max_probes {
                     if candidate == PRICED_NONE {
                         break;
@@ -353,9 +377,6 @@ pub(in crate::lossless) fn lz77_compress_priced<T: LiteralToken>(
                 recent.rotate_right(1);
                 recent[0] = distance;
             }
-            for pos in i..i + len {
-                insert(heads, chain, pos);
-            }
             saved_bits += gain as f64;
             i += len;
         } else {
@@ -365,7 +386,6 @@ pub(in crate::lossless) fn lz77_compress_priced<T: LiteralToken>(
             let token = tokens[i].as_token();
             literal_bits += prices.of(token) as f64;
             out.push(LzToken::pixel(token.context, token.value));
-            insert(heads, chain, i);
             i += 1;
         }
     }
@@ -435,13 +455,7 @@ pub(in crate::lossless) fn lz77_compress_optimal<T: LiteralToken>(
     let mut cost = vec![f64::INFINITY; n + 1];
     cost[0] = 0.0;
     let cheapest_match = match_prices.of(LZ77_MIN_LENGTH as usize, 1);
-    let insert = |heads: &mut [u32], chain: &mut [u32], pos: usize| {
-        if pos + PRICED_GRAM <= n {
-            let h = priced_hash(tokens, pos);
-            chain[pos] = heads[h];
-            heads[h] = pos as u32;
-        }
-    };
+    let mut indexed = 0;
     let mut recent = [0usize; PRICED_RECENT_DISTANCES];
     let mut no_search_until = 0usize;
     let probe_floor = probe_price_floor(&prefix);
@@ -451,7 +465,6 @@ pub(in crate::lossless) fn lz77_compress_optimal<T: LiteralToken>(
         let here = cost[i];
         // Inside a match taken whole: no path continues from here.
         if here.is_infinite() {
-            insert(heads, chain, i);
             i += 1;
             continue;
         }
@@ -514,7 +527,7 @@ pub(in crate::lossless) fn lz77_compress_optimal<T: LiteralToken>(
                 }
             }
             if i + PRICED_GRAM <= n {
-                let mut candidate = heads[priced_hash(tokens, i)];
+                let mut candidate = priced_predecessor(tokens, heads, chain, &mut indexed, i);
                 // Nearest first: a farther candidate pays more for its
                 // distance, so it matters only where it is longer.
                 let mut chain_longest = 0usize;
@@ -568,16 +581,12 @@ pub(in crate::lossless) fn lz77_compress_optimal<T: LiteralToken>(
                         }
                     }
                 }
-                for pos in i..end {
-                    insert(heads, chain, pos);
-                }
                 i = end;
                 continue;
             }
         } else if longest >= PRICED_SKIP_MIN_LENGTH {
             no_search_until = i + longest / 2;
         }
-        insert(heads, chain, i);
         i += 1;
     }
     if cost[n] >= prefix[n] as f64 {
@@ -614,4 +623,35 @@ pub(in crate::lossless) fn lz77_compress_optimal<T: LiteralToken>(
         }
     }
     Some(out)
+}
+
+#[test]
+fn batched_predecessors_match_sequential_insertion() {
+    use crate::entropy::CompactToken;
+
+    fn check<T: LiteralToken>(tokens: &[T]) {
+        let mut heads = vec![PRICED_NONE; 1 << PRICED_HASH_BITS];
+        let mut chain = vec![PRICED_NONE; tokens.len()];
+        let mut indexed = 0;
+        let mut sequential = heads.clone();
+        let mut expected = chain.clone();
+        for pos in 0..=tokens.len() - PRICED_GRAM {
+            let head = &mut sequential[priced_hash(tokens, pos)];
+            expected[pos] = *head;
+            *head = pos as u32;
+            // Skip a full-length copy across several batches. Its interior
+            // must still be reachable by every subsequent search.
+            if !(17..17 + PRICED_MAX_LENGTH).contains(&pos) {
+                let prev = priced_predecessor(tokens, &mut heads, &mut chain, &mut indexed, pos);
+                assert_eq!(prev, expected[pos]);
+            }
+        }
+        assert_eq!(chain, expected);
+    }
+
+    let wide: Vec<_> = (0..6500).map(|i| Token::new(i % 3, i % 113)).collect();
+    let mut compact = Vec::new();
+    assert!(CompactToken::extend_from_tokens(&mut compact, &wide));
+    check(&wide);
+    check(&compact);
 }

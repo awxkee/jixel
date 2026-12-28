@@ -1422,6 +1422,15 @@ fn reassign_contexts(
     // No matrix of all context/cluster pairs is needed.
     let mut proposals = vec![[(0u8, 0.0f64); CHUNK]; chunks];
     let mut dirty = vec![true; num_clusters];
+    // Read each destination's bound and configuration together in the
+    // proposal scan. Only surviving candidates need the full counts.
+    #[derive(Clone, Copy)]
+    struct Target {
+        shape: Shape,
+        id: usize,
+        config: usize,
+        total: u64,
+    }
     let mut changed = Vec::with_capacity(num_clusters);
     let mut targets = Vec::with_capacity(num_clusters);
     let mut best_seeds = Vec::new();
@@ -1429,6 +1438,8 @@ fn reassign_contexts(
     let mut seedings = REASSIGN_SEEDINGS;
     let (mut gain_sum, mut start_bits) = (0.0f64, 0.0f64);
     let mut moved = false;
+    let mut coded: Vec<Vec<Coded>> = (0..num_contexts).map(|_| Vec::new()).collect();
+    let mut previous_configs = Vec::new();
     for round in 0..rounds {
         // Distinct configurations among the clusters.
         let mut distinct: Vec<HybridUintConfig> = Vec::new();
@@ -1448,13 +1459,30 @@ fn reassign_contexts(
                 }
             })
             .collect();
-        let code_context = |context: usize| -> Vec<Coded> {
+        // Refit changes cluster membership and may reorder configurations.
+        // A context's projection depends only on its original population and
+        // the configuration. Plan the same swap-removals for every row so
+        // the new order (including seed and refit ties) stays unchanged.
+        let reuse: Vec<_> = distinct
+            .iter()
+            .map(|config| {
+                let i = previous_configs.iter().position(|c| c == config)?;
+                previous_configs.swap_remove(i);
+                Some(i)
+            })
+            .collect();
+        let code_context = |context: usize, row: &mut Vec<Coded>| {
             if frozen[context_map[context] as usize] {
-                return Vec::new();
+                return;
             }
-            distinct
+            let mut old = std::mem::take(row);
+            *row = distinct
                 .iter()
-                .map(|&config| {
+                .zip(&reuse)
+                .map(|(&config, &slot)| {
+                    if let Some(i) = slot {
+                        return old.swap_remove(i);
+                    }
                     let mut counts = [0u32; WIDE_TABLE_ENTRIES];
                     let (raw, total, valid) =
                         population.project(context, config, lz_min_symbol, &mut counts);
@@ -1486,18 +1514,21 @@ fn reassign_contexts(
                 })
                 .collect()
         };
-        let coded: Vec<Vec<Coded>> = match pool {
-            Some(pool) if pool.num_threads() > 1 && chunks > 1 => pool
-                .steal_map(&mut CoderScratch::lossless(), chunks, |chunk, _| {
-                    (chunk * CHUNK..((chunk + 1) * CHUNK).min(num_contexts))
-                        .map(code_context)
-                        .collect::<Vec<_>>()
-                })
-                .into_iter()
-                .flatten()
-                .collect(),
-            _ => (0..num_contexts).map(code_context).collect(),
-        };
+        match pool {
+            Some(pool) if pool.num_threads() > 1 && chunks > 1 => {
+                let mut blocks: Vec<_> = coded.chunks_mut(CHUNK).collect();
+                pool.for_each_mut(&mut blocks, |chunk, rows| {
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        code_context(chunk * CHUNK + i, row);
+                    }
+                });
+            }
+            _ => {
+                for (context, row) in coded.iter_mut().enumerate() {
+                    code_context(context, row);
+                }
+            }
+        }
         let mut counts = vec![[0u32; WIDE_TABLE_ENTRIES]; num_clusters];
         let mut totals = vec![0u64; num_clusters];
         let mut raw_bits = 0u64;
@@ -1551,6 +1582,7 @@ fn reassign_contexts(
         let mut shapes = vec![Shape::default(); num_clusters];
         // A new set of fitted configurations invalidates every proposal.
         dirty.fill(true);
+
         let mut round_moved = false;
         let mut seed_costs = Vec::new();
         // Unlike the proposal cache, the refit tracks membership changes
@@ -1611,18 +1643,31 @@ fn reassign_contexts(
                 // Every context's best move against this pass's starting state,
                 // then applied in order, each rechecked against the live one.
                 targets.clear();
-                targets.extend((0..active).filter(|&to| !frozen[to] && totals[to] != 0));
                 changed.clear();
-                changed.extend(targets.iter().copied().filter(|&to| dirty[to]));
-                // Unchanged destinations also retain their normalized histograms.
-                for &to in &changed {
-                    let mut shape = ShapeCounts::default();
-                    for (s, &c) in counts[to].iter().enumerate() {
-                        if c != 0 {
-                            shape.add(s, c);
-                        }
+                for to in 0..active {
+                    if frozen[to] || totals[to] == 0 {
+                        continue;
                     }
-                    shapes[to] = shape.normalize(totals[to]);
+                    // Unchanged destinations retain their normalized histograms.
+                    if dirty[to] {
+                        let mut shape = ShapeCounts::default();
+                        for (s, &c) in counts[to].iter().enumerate() {
+                            if c != 0 {
+                                shape.add(s, c);
+                            }
+                        }
+                        shapes[to] = shape.normalize(totals[to]);
+                    }
+                    let t = Target {
+                        shape: shapes[to],
+                        id: to,
+                        config: config_id[to],
+                        total: totals[to],
+                    };
+                    targets.push(t);
+                    if dirty[to] {
+                        changed.push(t);
+                    }
                 }
                 let map_ref: &[u8] = context_map;
                 let propose = |chunk: usize, destinations: &mut [(u8, f64); CHUNK]| {
@@ -1648,8 +1693,17 @@ fn reassign_contexts(
                         // now eligible as a destination.
                         let search = if dirty[*destination as usize] {
                             *destination = from as u8;
+                            // Even a stale winner bounds every unchanged
+                            // destination from below. If staying is now at
+                            // least as cheap, only changed clusters can win.
+                            // The first pass of a round marks all as changed.
+                            let previous = *cost;
                             *cost = leave_bits(own, &counts[from], totals[from]);
-                            &targets
+                            if *cost <= previous {
+                                &changed
+                            } else {
+                                &targets
+                            }
                         } else {
                             if dirty[from] {
                                 let leave = leave_bits(own, &counts[from], totals[from]);
@@ -1660,27 +1714,28 @@ fn reassign_contexts(
                             }
                             &changed
                         };
-                        for &to in search {
+                        for entry in search {
+                            let to = entry.id;
                             if to == from {
                                 continue;
                             }
-                            let other = &codes[config_id[to]];
+                            let other = &codes[entry.config];
                             if !other.valid {
                                 continue;
                             }
-                            let target = &shapes[to];
+                            let target = &entry.shape;
                             let floor = other.floor
                                 + SYMBOL_HEADER_BITS * f64::from(other.shape.missing(target));
                             // Compare after scaling by 1/n + 1/m to avoid division.
                             // Leave close calls to join_bits, including numerical
                             // ties from subtracting large c*log2(c) values.
-                            let guard = 1e-8 * (totals[to] + u64::from(other.total)) as f64 + 1e-6;
+                            let guard = 1e-8 * (entry.total + u64::from(other.total)) as f64 + 1e-6;
                             let slack = (*cost - floor) + guard;
                             if other.shape.gap(target) > slack * (target.inv + other.shape.inv) {
-                                debug_assert!(join_bits(other, &counts[to], totals[to]) > *cost);
+                                debug_assert!(join_bits(other, &counts[to], entry.total) > *cost);
                                 continue;
                             }
-                            let join = join_bits(other, &counts[to], totals[to]);
+                            let join = join_bits(other, &counts[to], entry.total);
                             // The full search prefers staying, then the lowest
                             // cluster id when two destinations tie.
                             if join < *cost
@@ -1844,7 +1899,7 @@ fn reassign_contexts(
             break;
         }
         // Fit each cluster's configuration to its new members.
-        drop(coded);
+        previous_configs = distinct;
         let mut members = vec![Vec::new(); active];
         for (context, &cluster) in context_map.iter().enumerate() {
             let cluster = cluster as usize;
@@ -2452,6 +2507,49 @@ mod tests {
             assert_eq!(configs[2], HybridUintConfig::DEFAULT);
             assert_eq!(configs[3], sign);
         }
+    }
+
+    #[test]
+    fn reassignment_reuses_projections_in_refitted_order() {
+        // Refit moves the zero-split configuration from third to first,
+        // introduces a new configuration and retains the distance config.
+        // Reusing projections by their old positions changes the final map.
+        let mut tokens = Vec::new();
+        for (ctx, (value, count)) in [(2, 64), (1, 64), (2, 128), (18, 128), (0, 32)]
+            .into_iter()
+            .enumerate()
+        {
+            tokens.extend(std::iter::repeat_n(
+                LzToken::pixel(ctx as u32, value),
+                count,
+            ));
+        }
+        let raw = ContextCounts::gather::<false, _>(&[&tokens], 6, None);
+        let config = |split_exponent, msb_in_token| HybridUintConfig {
+            split_exponent,
+            msb_in_token,
+            lsb_in_token: 0,
+        };
+        let mut configs = [config(2, 0), config(4, 2), config(0, 0), config(4, 2)];
+        let mut map = [0, 0, 1, 1, 2, 3];
+        let kept = reassign_contexts(
+            &raw,
+            &mut map,
+            &mut configs,
+            4,
+            LZ77_MIN_SYMBOL,
+            false,
+            2,
+            false,
+            &[],
+            None,
+        );
+        assert_eq!(kept, Some(4));
+        assert_eq!(map, [0, 1, 0, 0, 2, 3]);
+        assert_eq!(
+            configs,
+            [config(4, 4), config(0, 0), config(0, 0), config(4, 2)]
+        );
     }
 
     #[test]

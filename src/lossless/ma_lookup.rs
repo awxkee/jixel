@@ -30,22 +30,44 @@ use crate::coder_scratch::LZ77_MAX_CONTEXTS;
 use crate::ma_tree::{LearnedTree, MaNode, NUM_MA_PREDS, NUM_MA_PROPS};
 
 // The learner reserves one context for distance symbols, so its split count
-// is below this power-of-two capacity. Masked fixed-array indices let the hot
-// walk stay bounds-check-free in safe Rust. Construction validates each field.
+// is below this power-of-two capacity. The low bits index the split table
+// even for lanes that have already reached a leaf.
 const SPLIT_CAPACITY: usize = LZ77_MAX_CONTEXTS;
 const SPLIT_MASK: u32 = SPLIT_CAPACITY as u32 - 1;
 const LEAF: u32 = 1 << 31;
 const PREDICTOR_BITS: u32 = 4;
+// A split target holds the slot and its property. A leaf holds the predictor
+// and context below that property field, so settled lanes read property zero.
+const PROPERTY_SHIFT: u32 = SPLIT_CAPACITY.ilog2() + PREDICTOR_BITS;
+const PROPERTY_MASK: u32 = (NUM_MA_PROPS.next_power_of_two() - 1) as u32;
 const _: () = assert!(SPLIT_CAPACITY.is_power_of_two());
 const _: () = assert!(NUM_MA_PREDS <= 1 << PREDICTOR_BITS);
-const _: () = assert!((SPLIT_CAPACITY as u64) << PREDICTOR_BITS < LEAF as u64);
+const _: () = assert!((PROPERTY_MASK as u64) << PROPERTY_SHIFT < LEAF as u64);
 
 #[derive(Clone, Copy, Default)]
 struct Split {
-    property: u32,
     value: i32,
     // Both targets share one load: low word for <=, high word for >.
     children: u64,
+}
+
+impl Split {
+    #[inline]
+    fn select(&self, value: i32) -> u32 {
+        if value > self.value {
+            (self.children >> u32::BITS) as u32
+        } else {
+            self.children as u32
+        }
+    }
+}
+
+#[inline]
+fn leaf(target: u32) -> (u32, u32) {
+    (
+        (target & !LEAF) >> PREDICTOR_BITS,
+        target & ((1 << PREDICTOR_BITS) - 1),
+    )
 }
 
 /// An execution form of the emitted tree for one fixed channel and stream id. The
@@ -107,13 +129,17 @@ impl MaLookup {
                 let le = self.add_node(tree, contexts, fixed, le);
                 let gt = self.add_node(tree, contexts, fixed, gt);
                 self.splits[slot] = Split {
-                    property: prop as u32,
                     value: val,
                     children: u64::from(le) | (u64::from(gt) << u32::BITS),
                 };
-                slot as u32
+                slot as u32 | (u32::from(prop) << PROPERTY_SHIFT)
             }
         }
+    }
+
+    /// With no remaining splits, every pixel uses the same context and predictor.
+    pub(super) fn single_leaf(&self) -> Option<(u32, u32)> {
+        (self.root & LEAF != 0).then(|| leaf(self.root))
     }
 
     pub(super) fn needs_wp(&self) -> bool {
@@ -131,17 +157,32 @@ impl MaLookup {
         let mut target = self.root;
         while target & LEAF == 0 {
             let split = &self.splits[(target & SPLIT_MASK) as usize];
-            // `property < NUM_MA_PROPS` is asserted at construction.
-            let value = properties[split.property as usize];
-            // Selecting a word from one loaded value avoids a child load
-            // whose address depends on the comparison result.
-            let shift = u32::from(value > split.value) * u32::BITS;
-            target = (split.children >> shift) as u32;
+            target = split.select(properties[(target >> PROPERTY_SHIFT) as usize]);
         }
-        (
-            (target & !LEAF) >> PREDICTOR_BITS,
-            target & ((1 << PREDICTOR_BITS) - 1),
-        )
+        leaf(target)
+    }
+
+    /// For a flat span, only X and reference properties can vary. Reject
+    /// any X split that changes branch before the last pixel. The caller
+    /// must check the reference planes used along the remaining path.
+    pub(super) fn flat_leaf(
+        &self,
+        properties: &[i32; NUM_MA_PROPS],
+        last_x: i32,
+    ) -> Option<((u32, u32), usize)> {
+        let mut target = self.root;
+        let mut refs = 0;
+        while target & LEAF == 0 {
+            let split = &self.splits[(target & SPLIT_MASK) as usize];
+            let prop = (target >> PROPERTY_SHIFT) as usize;
+            if prop >= 16 {
+                refs |= 1 << ((prop - 16) / 4);
+            } else if prop == 3 && properties[3] <= split.value && last_x > split.value {
+                return None;
+            }
+            target = split.select(properties[prop]);
+        }
+        Some((leaf(target), refs))
     }
 
     /// [`Self::lookup`] for a batch of pixels walked in step. One pixel's
@@ -152,28 +193,25 @@ impl MaLookup {
         &self,
         properties: &[[i32; NUM_MA_PROPS]; N],
     ) -> [(u32, u32); N] {
-        let mut targets = [self.root; N];
-        loop {
-            let mut leaves = LEAF;
+        if let Some(result) = self.single_leaf() {
+            return [result; N];
+        }
+        // The first non-constant split always occupies slot zero. All lanes
+        // use its property and none has settled yet.
+        let root = &self.splits[0];
+        let property = (self.root >> PROPERTY_SHIFT) as usize;
+        let mut targets: [u32; N] = std::array::from_fn(|i| root.select(properties[i][property]));
+        while targets.iter().any(|target| target & LEAF == 0) {
             for (target, properties) in targets.iter_mut().zip(properties) {
-                // A settled walker reads some split and keeps its leaf.
+                // Both loads depend only on the target, so the pixel property
+                // can be read in parallel with the split's threshold and children.
                 let split = &self.splits[(*target & SPLIT_MASK) as usize];
-                let value = properties[split.property as usize];
-                let shift = u32::from(value > split.value) * u32::BITS;
-                let next = (split.children >> shift) as u32;
+                let property = (*target >> PROPERTY_SHIFT) & PROPERTY_MASK;
+                let next = split.select(properties[property as usize]);
                 *target = if *target & LEAF == 0 { next } else { *target };
-                leaves &= *target;
-            }
-            if leaves != 0 {
-                break;
             }
         }
-        targets.map(|target| {
-            (
-                (target & !LEAF) >> PREDICTOR_BITS,
-                target & ((1 << PREDICTOR_BITS) - 1),
-            )
-        })
+        targets.map(leaf)
     }
 }
 
@@ -238,6 +276,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn batch_keeps_early_leaves_while_other_pixels_follow_reference_splits() {
+        let last = NUM_MA_PROPS - 1;
+        let tree = LearnedTree {
+            nodes: vec![
+                MaNode::Split {
+                    prop: 3,
+                    val: 1,
+                    gt: 2,
+                    le: 1,
+                },
+                MaNode::Leaf {
+                    pred: 13,
+                    offset: 0,
+                },
+                MaNode::Split {
+                    prop: last as u8,
+                    val: -1,
+                    gt: 3,
+                    le: 4,
+                },
+                MaNode::Leaf { pred: 6, offset: 0 },
+                MaNode::Leaf { pred: 0, offset: 0 },
+            ],
+            est_bits: 0.,
+            flat_bits: 0.,
+        };
+        let contexts = [u32::MAX, LZ77_MAX_CONTEXTS as u32 - 1, u32::MAX, 1, 0];
+        let lookup = MaLookup::new(&tree, &contexts, 0, 0);
+        let batch = std::array::from_fn::<_, 8, _>(|x| {
+            let mut props = [0; NUM_MA_PROPS];
+            props[3] = x as i32;
+            props[last] = (x % 2) as i32 - 1;
+            props
+        });
+        let expected = batch.map(|props| {
+            let (node, pred) = tree.lookup(&props);
+            (contexts[node as usize], pred)
+        });
+        assert_eq!(lookup.lookup_batch(&batch), expected);
     }
 
     #[test]

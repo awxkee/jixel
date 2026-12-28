@@ -621,17 +621,30 @@ pub(super) fn rank_presets(
         }
     }
     let mut first = first;
+    // Once the WP gate has read the rows, avoid holding a full sample
+    // buffer across competing trials. A winning tree can still be reused.
+    if order.len() > 1
+        && let Some(stage) = &mut first
+    {
+        stage.samples = MaSamples::with_capacity(0);
+    }
     for preset in order {
         let stage = if preset == first_params {
             first.take()
         } else {
-            let mode = if keep_stage {
-                LearnMode::RankAndKeep
-            } else {
-                LearnMode::RankOnly
-            };
+            // Only the first preset needs rows for wp_matters. Later
+            // trials keep just the tree, even when the winner is reused.
             learn_ma_candidate(
-                source, xsize, ysize, layout, min_symbol, preset, use_wp, mode, sampling, pool,
+                source,
+                xsize,
+                ysize,
+                layout,
+                min_symbol,
+                preset,
+                use_wp,
+                LearnMode::RankOnly,
+                sampling,
+                pool,
                 scratch,
             )
         };
@@ -1112,9 +1125,15 @@ pub(super) fn learn_best_layout(
 fn assert_same_stage(a: &CoarseLearn, b: &CoarseLearn) {
     assert_eq!(a.total_samples, b.total_samples);
     assert_eq!(a.stride, b.stride);
+    assert_eq!(a.max_candidates, b.max_candidates);
+    assert_eq!(a.leaf_offsets, b.leaf_offsets);
+    assert_eq!(a.value_tree, b.value_tree);
+    assert_eq!(a.index_first_depth, b.index_first_depth);
     assert_eq!(a.deepen, b.deepen);
     let (a, b) = (&a.candidate, &b.candidate);
     assert_eq!(a.tree.nodes, b.tree.nodes);
+    assert_eq!(a.leaf_ctx, b.leaf_ctx);
+    assert_eq!(a.leaf_offset, b.leaf_offset);
     assert_eq!(a.tree.est_bits.to_bits(), b.tree.est_bits.to_bits());
     assert_eq!(a.tree.flat_bits.to_bits(), b.tree.flat_bits.to_bits());
     assert_eq!(a.est_real.to_bits(), b.est_real.to_bits());
@@ -1236,6 +1255,71 @@ fn ranked_rows_match_fresh_coarse_learning_with_and_without_wp() {
     let reused = learn(ranked.samples, false, LearnMode::CompareWp);
     let fresh = learn(samples(false), false, LearnMode::Full);
     assert_same_stage(&reused, &fresh);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn winning_wp_stage_matches_fresh_learn() {
+    let (w, h) = (320, 224);
+    let mut image = crate::image::Image3Si::new(w, h);
+    let mut state = 17u32;
+    for y in 0..h {
+        for (x, v) in image.plane_row_mut(0, y).iter_mut().enumerate() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = if x < w / 2 { 0 } else { (state >> 24) as i32 };
+        }
+    }
+    let source = super::ma_source::rgb_ma_source(&image, None, w, 0, None, 1, None);
+    let pool = ThreadPool::new_lossless(1);
+    let mut scratch = CoderScratch::lossless();
+    let learn = |params, mode, scratch: &mut CoderScratch| {
+        learn_ma_candidate(
+            &source,
+            w,
+            h,
+            GroupLayout::DEFAULT,
+            64,
+            params,
+            true,
+            mode,
+            MA_LITE_SAMPLING,
+            &pool,
+            scratch,
+        )
+        .unwrap()
+    };
+    // With no first stage (the flat path won), the search must choose
+    // among the compact trials. Otherwise let the first preset stand.
+    for keep_first in [true, false] {
+        let first =
+            keep_first.then(|| learn(WpParams::DEFAULT, LearnMode::RankAndKeep, &mut scratch));
+        let (_, _, params, stage) = rank_presets(
+            &source,
+            w,
+            h,
+            64,
+            true,
+            first,
+            WpParams::DEFAULT,
+            &|_| 0.0,
+            !keep_first,
+            GroupLayout::DEFAULT,
+            MA_LITE_SAMPLING,
+            true,
+            &pool,
+            &mut scratch,
+        );
+        assert_eq!(params == WpParams::DEFAULT, keep_first);
+        let stage = stage.unwrap();
+        let fresh = learn(params, LearnMode::Full, &mut scratch);
+        assert_same_stage(&stage, &fresh);
+        if keep_first {
+            assert_eq!(stage.samples.props, fresh.samples.props);
+            assert_eq!(stage.samples.tok, fresh.samples.tok);
+        } else {
+            assert_eq!(stage.samples.len(), 0);
+        }
+    }
 }
 
 #[cfg(target_pointer_width = "64")]

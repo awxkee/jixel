@@ -98,8 +98,12 @@ pub(crate) fn normalize_counts_into(counts: &[u32], freqs: &mut [u16]) {
 /// Normalize and return the position of the first maximum frequency, which
 /// the deficit branch already knows without another scan.
 pub(crate) fn normalize_counts_first_maximum(counts: &[u32], freqs: &mut [u16]) -> usize {
-    debug_assert_eq!(counts.len(), freqs.len());
     let total: u64 = counts.iter().map(|&c| c as u64).sum();
+    normalize_counts_with_total(counts, freqs, total)
+}
+
+fn normalize_counts_with_total(counts: &[u32], freqs: &mut [u16], total: u64) -> usize {
+    debug_assert_eq!(counts.len(), freqs.len());
     if total == 0 {
         freqs.fill(0);
         return 0;
@@ -1378,6 +1382,37 @@ impl AnsCostScratch {
     }
 }
 
+/// During seeding and each refinement snapshot, one histogram participates
+/// in many merges. Its populated prefix and total are invariant for that
+/// snapshot. Borrow the counts so a move cannot leave stale metadata.
+pub(super) struct AnsPopulation<'a> {
+    counts: &'a [u32; TABLE_ENTRIES],
+    len: usize,
+    total: u64,
+}
+
+impl<'a> AnsPopulation<'a> {
+    pub(super) fn new(h: &'a Histogram) -> Self {
+        let len = populated_alphabet_size(&h.counts);
+        Self {
+            counts: &h.counts,
+            len,
+            total: h.counts[..len].iter().map(|&c| u64::from(c)).sum(),
+        }
+    }
+
+    pub(super) fn merge_cost(&self, other: &Self, scratch: &mut AnsCostScratch) -> f64 {
+        let merged: [u32; TABLE_ENTRIES] =
+            std::array::from_fn(|i| self.counts[i] + other.counts[i]);
+        let total = self.total + other.total;
+        // The longer prefix stays populated unless an addition wraps.
+        if total > u64::from(u32::MAX) {
+            return fast_ans_population_cost_scratch(&merged, 1, scratch);
+        }
+        population_cost(&merged[..self.len.max(other.len)], total, 1, scratch)
+    }
+}
+
 struct FlatPopulationCost {
     symbol_bits: Box<[f64]>,
     table_bits: f64,
@@ -1416,14 +1451,25 @@ pub(crate) fn fast_ans_population_cost_scratch(
 ) -> f64 {
     debug_assert_eq!(counts.len(), TABLE_ENTRIES);
     let alphabet_size = populated_alphabet_size(counts);
+    let counts = &counts[..alphabet_size];
+    let total = counts.iter().map(|&c| u64::from(c)).sum();
+    population_cost(counts, total, data_scale, scratch)
+}
+
+fn population_cost(
+    counts: &[u32],
+    total: u64,
+    data_scale: usize,
+    scratch: &mut AnsCostScratch,
+) -> f64 {
+    let alphabet_size = counts.len();
     if alphabet_size == 0 {
         return 3.0;
     }
     // Normalization preserves zero counts. Keep the reusable buffers at the
     // active alphabet length so cost/table scans do not revisit zero tails.
-    let counts = &counts[..alphabet_size];
     let freqs = &mut scratch.freqs[..alphabet_size];
-    let omit_pos = normalize_counts_first_maximum(counts, freqs);
+    let omit_pos = normalize_counts_with_total(counts, freqs, total);
     // The flat distribution depends only on alphabet length: its symbol
     // prices and serialized table size are cached.
     let flat = &flat_population_costs()[alphabet_size - 1];
@@ -1453,8 +1499,9 @@ pub(crate) fn fast_ans_population_cost_scratch(
 const COARSE_SHIFT: i32 = 3;
 
 /// Per normalized count: its nearest `COARSE_SHIFT` value and that value's
-/// width code plus mantissa bits.
+/// width code plus mantissa bits, and its payload price in bits.
 struct CoarseEntry {
+    price: f64,
     value: u16,
     entry_bits: u8,
 }
@@ -1462,7 +1509,10 @@ struct CoarseEntry {
 fn coarse_entries() -> &'static [CoarseEntry] {
     static TABLE: OnceLock<Box<[CoarseEntry]>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        (0..ANS_TAB_SIZE)
+        // The omitted frequency is a maximum. Every other frequency
+        // is at most half the table, including a tie for first place.
+        let logs = count_log2();
+        (0..=ANS_TAB_SIZE / 2)
             .map(|f| {
                 let value = if f <= 1 {
                     f
@@ -1479,6 +1529,7 @@ fn coarse_entries() -> &'static [CoarseEntry] {
                     0
                 };
                 CoarseEntry {
+                    price: ANS_LOG_TAB_SIZE as f64 - logs[value as usize],
                     value: value as u16,
                     entry_bits: (K_BIT_WIDTH_LENGTHS[width] as usize + mantissa) as u8,
                 }
@@ -1516,6 +1567,72 @@ fn varlen_bits(v: usize) -> usize {
     }
 }
 
+// Keep both payload sums in symbol order across the two sides. Only the
+// run length and maximum rounded frequency restart at the omitted symbol.
+#[derive(Default)]
+struct CoarseTotals {
+    flat_bits: f64,
+    data_bits: f64,
+    header_bits: usize,
+    sum: u32,
+    used: usize,
+}
+
+impl CoarseTotals {
+    #[inline(always)]
+    fn scan(
+        &mut self,
+        range: std::ops::Range<usize>,
+        counts: &[u32],
+        freqs: &[u16],
+        flat_prices: &[f64],
+        entries: &[CoarseEntry],
+        emit: &mut impl FnMut(usize, u16),
+    ) -> u16 {
+        let mut maximum = 0u16;
+        let (mut previous, mut run) = (0u16, 0usize);
+        let mut i = range.start;
+        while i < range.end {
+            let count = counts[i] as f64;
+            let freq = freqs[i];
+            let entry = &entries[freq as usize];
+            let value = entry.value;
+            emit(i, value);
+            self.used += usize::from(freq != 0);
+            self.sum += u32::from(value);
+            maximum = maximum.max(value);
+            // Both prices are finite even at a zero count.
+            self.flat_bits = f_fmla(count, flat_prices[i], self.flat_bits);
+            self.data_bits = f_fmla(count, entry.price, self.data_bits);
+
+            // Short runs cost one literal per entry. At five repetitions
+            // switch to the run code, then charge only changes in its length.
+            run = if value == previous { run + 1 } else { 1 };
+            previous = value;
+            let bits = usize::from(entry.entry_bits);
+            i += 1;
+            if run < 5 {
+                self.header_bits += bits;
+            } else if value == 0 {
+                // Normalization preserves zeros. The rest of this run adds
+                // no data bits, and its header can be charged in one step.
+                while i < range.end && freqs[i] == 0 {
+                    emit(i, 0);
+                    i += 1;
+                    run += 1;
+                }
+                self.header_bits -= 4 * bits;
+                self.header_bits += run_header_bits(bits, run);
+                run = 0;
+            } else {
+                self.header_bits += run_header_bits(bits, run);
+                self.header_bits -= run_header_bits(bits, run - 1);
+            }
+        }
+        maximum
+    }
+}
+
 /// One pass over the normalized `freqs` of `counts`, returning the data bits
 /// under `flat_prices` and the `COARSE_SHIFT` table: every count but the
 /// omitted one rounds to its nearest representable value, which `emit`
@@ -1531,66 +1648,46 @@ fn coarse_scan(
     mut emit: impl FnMut(usize, u16),
 ) -> (f64, Option<CoarseScan>) {
     let n = freqs.len();
-    debug_assert!(counts.len() == n && flat_prices.len() >= n && omit_pos < n);
+    assert!(counts.len() == n && flat_prices.len() >= n && omit_pos < n);
     let entries = coarse_entries();
-    let logs = count_log2();
-    let mut flat_bits = 0.0;
-    let mut data = 0.0;
-    let mut header = 0;
-    let mut sum = 0u32;
-    let mut used = usize::from(freqs[omit_pos] != 0);
-    let (mut before, mut after) = (0u16, 0u16);
-    // Runs cannot cross the omitted symbol. Its flat price belongs
-    // between the two sides to preserve the original accumulation order.
-    for (range, maximum) in [(0..omit_pos, &mut before), (omit_pos + 1..n, &mut after)] {
-        if range.start != 0 {
-            flat_bits = f_fmla(counts[omit_pos] as f64, flat_prices[omit_pos], flat_bits);
-        }
-        let (mut previous, mut run) = (0u16, 0usize);
-        for i in range {
-            let count = counts[i] as f64;
-            let freq = freqs[i];
-            let entry = &entries[freq as usize];
-            let value = entry.value;
-            emit(i, value);
-            used += usize::from(freq != 0);
-            sum += u32::from(value);
-            *maximum = (*maximum).max(value);
-            // Both prices are finite even at a zero count (logs[0] = 0).
-            flat_bits = f_fmla(count, flat_prices[i], flat_bits);
-            data = f_fmla(count, ANS_LOG_TAB_SIZE as f64 - logs[value as usize], data);
-
-            // Short runs cost one literal per entry. At five repetitions
-            // switch to the run code, then charge only changes in its length.
-            run = if value == previous { run + 1 } else { 1 };
-            previous = value;
-            let bits = usize::from(entry.entry_bits);
-            if run < 5 {
-                header += bits;
-            } else {
-                header += run_header_bits(bits, run);
-                header -= run_header_bits(bits, run - 1);
-            }
-        }
-    }
-    if used < 3 || sum >= ANS_TAB_SIZE || before >= 2048 {
-        return (flat_bits, None);
+    let mut totals = CoarseTotals {
+        used: usize::from(freqs[omit_pos] != 0),
+        ..Default::default()
+    };
+    let before = totals.scan(0..omit_pos, counts, freqs, flat_prices, entries, &mut emit);
+    // The flat price of the omitted symbol still belongs between the two sides.
+    totals.flat_bits = f_fmla(
+        counts[omit_pos] as f64,
+        flat_prices[omit_pos],
+        totals.flat_bits,
+    );
+    let after = totals.scan(
+        omit_pos + 1..n,
+        counts,
+        freqs,
+        flat_prices,
+        entries,
+        &mut emit,
+    );
+    if totals.used < 3 || totals.sum >= ANS_TAB_SIZE || before >= 2048 {
+        return (totals.flat_bits, None);
     }
     let width = |f: u16| (u16::BITS - f.leading_zeros()) as usize;
-    header += method_prefix_bits(COARSE_SHIFT as u32 + 1)
+    let header = totals.header_bits
+        + method_prefix_bits(COARSE_SHIFT as u32 + 1)
         + varlen_bits(n - 3)
         + K_BIT_WIDTH_LENGTHS[10.max(width(before) + 1).max(width(after))] as usize;
-    let omitted = (ANS_TAB_SIZE - sum) as u16;
+    let omitted = (ANS_TAB_SIZE - totals.sum) as u16;
     let data = f_fmla(
         counts[omit_pos] as f64,
-        ANS_LOG_TAB_SIZE as f64 - logs[omitted as usize],
-        data,
+        ANS_LOG_TAB_SIZE as f64 - count_log2()[omitted as usize],
+        totals.data_bits,
     );
     let coarse = CoarseScan {
         header_bits: header,
         data_bits: data,
     };
-    (flat_bits, Some(coarse))
+    (totals.flat_bits, Some(coarse))
 }
 
 /// The rounded `COARSE_SHIFT` table and its header bits (for tests).
@@ -1892,6 +1989,39 @@ pub(crate) fn choose_use_prefix_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_merge_prices_match_materialized_histograms() {
+        let mut scratch = AnsCostScratch::new();
+        let mut cases = vec![Histogram::new()];
+        for (symbol, count) in [
+            (0, 1),
+            (7, 33),
+            (8, 11),
+            (63, 4096),
+            (96, 1 << 24),
+            (127, 7),
+        ] {
+            let mut h = Histogram::new();
+            h.counts[symbol] = count;
+            h.total_count = count;
+            cases.push(h);
+        }
+        let mut sparse = Histogram::new();
+        for symbol in [0, 1, 3, 27, 28, 107] {
+            sparse.add(symbol);
+        }
+        cases.push(sparse);
+        for a in &cases {
+            for b in &cases {
+                let merged: [u32; TABLE_ENTRIES] =
+                    std::array::from_fn(|i| a.counts[i] + b.counts[i]);
+                let expected = fast_ans_population_cost_scratch(&merged, 1, &mut scratch);
+                let actual = AnsPopulation::new(a).merge_cost(&AnsPopulation::new(b), &mut scratch);
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+    }
 
     #[test]
     fn population_prices_match_full_tables() {
@@ -2297,6 +2427,44 @@ mod tests {
     }
 
     #[test]
+    fn coarse_prices_preserve_omitted_symbol_order() {
+        // Two equal counts exercise the largest non-omitted frequency.
+        // The other cases place the maximum before, inside and after runs.
+        for counts in [
+            [7, 0, 0, 0, 0, 0, 0, 7],
+            [901, 13, 37, 5, 5, 5, 5, 5],
+            [29, 31, 901, 5, 5, 5, 5, 5],
+            [13, 0, 0, 0, 0, 0, 37, 901],
+        ] {
+            let mut freqs = [0u16; 8];
+            let omit = normalize_counts_first_maximum(&counts, &mut freqs);
+            let flat = &flat_population_costs()[counts.len() - 1].symbol_bits;
+            let mut grid = [0u16; 8];
+            let (flat_bits, coarse) = coarse_scan(&counts, &freqs, omit, flat, |i, f| grid[i] = f);
+            let expected = counts
+                .iter()
+                .zip(flat)
+                .fold(0.0, |bits, (&n, &price)| f_fmla(n as f64, price, bits));
+            assert_eq!(flat_bits.to_bits(), expected.to_bits());
+            if freqs[7] == ANS_TAB_SIZE as u16 / 2 && freqs[0] == freqs[7] {
+                assert_eq!(grid[7], freqs[7]);
+                assert!(coarse.is_none());
+                continue;
+            }
+            grid[omit] = ANS_TAB_SIZE as u16 - grid.iter().sum::<u16>();
+            let expected =
+                (0..counts.len())
+                    .filter(|&i| i != omit)
+                    .chain([omit])
+                    .fold(0.0, |bits, i| {
+                        let price = ANS_LOG_TAB_SIZE as f64 - count_log2()[grid[i] as usize];
+                        f_fmla(counts[i] as f64, price, bits)
+                    });
+            assert_eq!(coarse.unwrap().data_bits.to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
     fn coarse_runs_stop_at_the_omitted_symbol() {
         // Literal, first RLE and variable-length transitions on either side.
         for n in [4, 5, 6, 7, 8, 9, 13, 21, 37, 69] {
@@ -2314,6 +2482,28 @@ mod tests {
                 encode_histogram(&table, LOG_ALPHA_SIZE as u32, &mut counter);
                 assert_eq!(header, counter.0, "run={n} omit={omit}");
             }
+        }
+    }
+
+    #[test]
+    fn coarse_zero_runs_match_serialized_header() {
+        for gap in [4, 5, 6, 7, 9, 13, 21, 37, 62] {
+            let omit = gap + 1;
+            let mut freqs = vec![0; 2 * gap + 3];
+            freqs[0] = 8;
+            freqs[omit] = ANS_TAB_SIZE as u16 - 24;
+            freqs[2 * gap + 2] = 16;
+            let (grid, header) = coarse_table(&freqs, omit).unwrap();
+            assert_eq!(&grid[..freqs.len()], &freqs);
+            let table = AnsHistogram {
+                freqs,
+                method: COARSE_SHIFT as u8 + 1,
+                omit_pos: omit as u8,
+                cost: 0.0,
+            };
+            let mut counter = HistogramBitCounter::default();
+            encode_histogram(&table, LOG_ALPHA_SIZE as u32, &mut counter);
+            assert_eq!(header, counter.0, "gap={gap}");
         }
     }
 
