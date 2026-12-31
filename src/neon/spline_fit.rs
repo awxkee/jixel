@@ -29,8 +29,37 @@
 
 //! Double-precision NEON arithmetic for spline fitting.
 
+use super::fit::MAX_COEFFS;
 use super::{FitMatrix, FitTargets};
 use std::arch::aarch64::*;
+
+/// Accumulate four consecutive observations into a 4x4 or 3x4 tile.
+/// Each pair of columns stays in registers in the original pixel order.
+#[inline]
+#[target_feature(enable = "neon")]
+pub(super) fn update_fit_tile<const M: usize>(
+    output: &mut [[f64; MAX_COEFFS]; M],
+    column: usize,
+    rows: &[[f64; MAX_COEFFS]; 4],
+    scales: &[[f64; M]; 4],
+) {
+    // SAFETY: each selected chunk contains exactly four f64 values.
+    unsafe {
+        let mut acc = output
+            .each_ref()
+            .map(|line| vld1q_f64_x2(line.as_chunks::<4>().0[column].as_ptr()));
+        for (row, factors) in rows.iter().zip(scales) {
+            let v = vld1q_f64_x2(row.as_chunks::<4>().0[column].as_ptr());
+            for (d, &f) in acc.iter_mut().zip(factors) {
+                d.0 = vfmaq_n_f64(d.0, v.0, f);
+                d.1 = vfmaq_n_f64(d.1, v.1, f);
+            }
+        }
+        for (line, sum) in output.iter_mut().zip(acc) {
+            vst1q_f64_x2(line.as_chunks_mut::<4>().0[column].as_mut_ptr(), sum);
+        }
+    }
+}
 
 #[inline]
 #[target_feature(enable = "neon")]

@@ -35,7 +35,7 @@
 //! serialization and context overhead, or it collapses to one leaf.
 
 use super::cache::{CacheKey, TreeCache};
-use super::forest::{BUDGET_CAP, BUDGET_DIV, SAMPLE_TARGET};
+use super::forest::{BUDGET_CAP, BUDGET_DIV};
 use super::pyramid::Pyramid;
 use super::tags::{References, Tags};
 use crate::coder_scratch::{CoderScratch, LZ77_MAX_CONTEXTS};
@@ -60,8 +60,8 @@ const LEAF_BITS: f64 = 50.0;
 
 /// Odd sampling stride that keeps a channel of `px` samples near
 /// `SAMPLE_TARGET` samples.
-fn sample_stride(px: usize) -> usize {
-    let mut stride = px.div_ceil(SAMPLE_TARGET).max(1);
+fn sample_stride(px: usize, target: usize) -> usize {
+    let mut stride = px.div_ceil(target).max(1);
     if stride > 1 && stride.is_multiple_of(2) {
         stride += 1;
     }
@@ -80,6 +80,8 @@ fn learn_params(min_symbol: u32, stride: usize, max_leaves: usize) -> MaLearnPar
         side_preds: 1,
         max_candidates: MA_PHOTO_CANDIDATES,
         modal_offsets: false,
+        threshold_cost: false,
+        lookahead: 0,
         index_first_depth: 0,
         shared_tables: None,
         fine_candidates: 0,
@@ -96,7 +98,7 @@ fn learn_params(min_symbol: u32, stride: usize, max_leaves: usize) -> MaLearnPar
 fn sample(p: &Pyramid, tags: &Tags, refs: &References, t: usize) -> MaSamples {
     let ch = &p.channels[tags.channel[t]];
     let px = ch.w * ch.h;
-    let stride = sample_stride(px);
+    let stride = sample_stride(px, p.sample_target);
     let mut samples = MaSamples::with_capacity(px / stride + 1);
     let data = &ch.data;
     let w = ch.w;
@@ -188,7 +190,7 @@ pub(super) fn learn(
             learned.push(tree);
             continue;
         }
-        let stride = sample_stride(pixels(t));
+        let stride = sample_stride(pixels(t), p.sample_target);
         let samples = tag_samples[t].as_ref().expect("uncached tag was sampled");
         if samples.len() < 4 * MA_MIN_NODE_SAMPLES {
             learned.push(learn_ma_tree(
@@ -236,7 +238,7 @@ pub(super) fn learn(
             .max_by_key(|(_, t)| leaves_of(t))
             .unwrap();
         let target = (leaves_of(&learned[worst]) / 2).max(1);
-        let params = learn_params(min_symbol, sample_stride(pixels(worst)), target);
+        let params = learn_params(min_symbol, sample_stride(pixels(worst), p.sample_target), target);
         let samples = tag_samples[worst].get_or_insert_with(|| sample(p, tags, refs, worst));
         learned[worst] = learn_ma_tree(samples, params, pool, scratch);
         total_leaves = learned.iter().map(leaves_of).sum();

@@ -27,8 +27,33 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-use crate::splines::{FitMatrix, FitTargets};
+use crate::splines::{FitMatrix, FitRows, FitTargets};
 use std::arch::x86_64::*;
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn update_fit_tile_avx2<const M: usize>(
+    output: &mut FitRows<M>,
+    column: usize,
+    rows: &FitRows<4>,
+    scales: &[[f64; M]; 4],
+) {
+    // SAFETY: each selected chunk contains one complete vector.
+    unsafe {
+        let mut acc = output
+            .each_ref()
+            .map(|line| _mm256_loadu_pd(line.as_chunks::<4>().0[column].as_ptr()));
+        for (row, factors) in rows.iter().zip(scales) {
+            let v = _mm256_loadu_pd(row.as_chunks::<4>().0[column].as_ptr());
+            for (d, &f) in acc.iter_mut().zip(factors) {
+                *d = _mm256_fmadd_pd(v, _mm256_set1_pd(f), *d);
+            }
+        }
+        for (line, sum) in output.iter_mut().zip(acc) {
+            _mm256_storeu_pd(line.as_chunks_mut::<4>().0[column].as_mut_ptr(), sum);
+        }
+    }
+}
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]

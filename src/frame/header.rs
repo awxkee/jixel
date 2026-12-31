@@ -38,6 +38,17 @@ use crate::entropy::{EntropyCode, write_entropy_code};
 use crate::patches::{PATCH_REF_ID, VarDctFrameKind};
 use crate::quant_weights::quant_table_slot_of;
 
+/// A frame that starts left of or above the canvas and covers it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameOriginSize {
+    pub(crate) left: u8,
+    pub(crate) top: u8,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
+pub(crate) type FrameOrigin = Option<FrameOriginSize>;
+
 fn write_frame_dimension(value: usize, w: &mut BitWriter) {
     let value = value as u64;
     if value < 256 {
@@ -72,6 +83,7 @@ pub(super) fn write_frame_header_kind(
     coding: crate::coding::CodingTransform,
     epf_channel_scale: Option<[f32; 3]>,
     role: FrameRole,
+    origin: FrameOrigin,
     w: &mut BitWriter,
 ) {
     match kind {
@@ -92,6 +104,7 @@ pub(super) fn write_frame_header_kind(
             coding,
             epf_channel_scale,
             role,
+            origin,
             w,
         ),
         VarDctFrameKind::Patched(..) => write_frame_header(
@@ -111,6 +124,7 @@ pub(super) fn write_frame_header_kind(
             coding,
             epf_channel_scale,
             role,
+            origin,
             w,
         ),
         VarDctFrameKind::ReferenceOnly { width, height } => {
@@ -210,6 +224,7 @@ fn write_frame_header(
     coding: crate::coding::CodingTransform,
     epf_channel_scale: Option<[f32; 3]>,
     role: FrameRole,
+    origin: FrameOrigin,
     w: &mut BitWriter,
 ) {
     w.write(1, 0); // not all default
@@ -295,7 +310,17 @@ fn write_frame_header(
             w.write(2, s as u64); // shift[p] = coeff_shift of pass p (u(2))
         }
     }
-    w.write(1, 0); // no custom frame size or origin
+    w.write(1, u64::from(origin.is_some()));
+    if let Some(FrameOriginSize { left, top, width, height }) = origin {
+        debug_assert!(!has_alpha && !use_dc_frame && role == FrameRole::Last);
+        // x0 = -left and y0 = -top as packed signed values (0 stays 0,
+        // -k is 2k - 1), then the coded size. The frame covers the canvas,
+        // so the blending info below stays that of a full frame.
+        write_frame_dimension((2 * usize::from(left)).saturating_sub(1), w);
+        write_frame_dimension((2 * usize::from(top)).saturating_sub(1), w);
+        write_frame_dimension(width, w);
+        write_frame_dimension(height, w);
+    }
 
     // Color-channel BlendingInfo: mode=Replace, full_frame=true means
     // source/alpha_channel/clamp are all omitted. The two zero bits select

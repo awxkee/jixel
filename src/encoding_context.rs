@@ -68,16 +68,48 @@ pub(crate) enum FrameRole {
     LastExtraAdd,
 }
 
+/// Activated after selection so neither sampled rate probes nor reference
+/// atlases can change the displayed frame's original whole-file price.
+#[derive(Default)]
+pub(crate) struct SpatialPrice(std::sync::OnceLock<std::sync::atomic::AtomicUsize>);
+
+impl SpatialPrice {
+    pub(crate) fn activate(&self) {
+        self.0.get_or_init(Default::default);
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    pub(crate) fn record(&self, bytes: usize) {
+        if let Some(slot) = self.0.get() {
+            slot.store(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn saved(&self) -> usize {
+        self.0
+            .get()
+            .map_or(0, |slot| slot.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 pub(crate) struct EncodingContext {
     pub(crate) thread_pool: ThreadPool,
     pub(crate) speed: Speed,
     pub(crate) frame_role: FrameRole,
+    /// Columns and rows of the coded frame that lie left of and above the
+    /// canvas (see `jpeg_grid`): the frame header carries the negative origin
+    /// and the image header the canvas size.
+    pub(crate) frame_origin: (u8, u8),
     /// The saved first frame is the base of a crop stack: a whole image
     /// with some rectangles filled flat, not an ink stack's base.
     pub(crate) crop_base: bool,
     /// Lossy arm selection from the public config
     pub(crate) lossy_modular: crate::LossyModular,
     pub(crate) modular_vertical_first: bool,
+    pub(crate) modular_illustration: bool,
     /// Code VarDCT frames' DC as a separate DC frame (see
     /// `EncodeConfig::progressive_dc`).
     pub(crate) progressive_dc: bool,
@@ -157,6 +189,9 @@ pub(crate) struct EncodingContext {
     /// (`Effort::patches_lite_default`): no lattice search, and unrepeated
     /// glyphs race only in frames that have repeated ones.
     pub(crate) patch_lite: bool,
+    /// Only the selected RGBA frame can offer a spatial palette. Its
+    /// saving becomes available after the two aligned sizes are known.
+    pub(crate) spatial_alpha: Option<SpatialPrice>,
     /// Receives the most atlas area (pixels) any glyph search's templates
     /// would save over exact patches.
     pub(crate) template_probe: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
@@ -639,9 +674,11 @@ impl EncodingContext {
             thread_pool: ThreadPool::new(num_threads),
             speed,
             frame_role: FrameRole::Last,
+            frame_origin: (0, 0),
             crop_base: false,
             lossy_modular: crate::LossyModular::Off,
             modular_vertical_first: false,
+            modular_illustration: false,
             progressive_dc: false,
             progressive_dc_levels: None,
             group_order: crate::GroupOrder::Scanline,
@@ -684,6 +721,7 @@ impl EncodingContext {
             patch_page: None,
             glyph_templates: false,
             patch_lite: false,
+            spatial_alpha: None,
             template_probe: None,
             template_ground_only: false,
             smooth_ground: Default::default(),

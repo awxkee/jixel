@@ -322,10 +322,21 @@ effort_gates! {
     dc_wp_fit,
     /// Final RCT tree learns score more predictors on each side of a split.
     tree_wide_side_preds,
+    /// Frames of at most `SMALL_FRAME_MAX_PIXELS` take the largest group
+    /// layout whatever it leaves the decoder's threads.
+    layout_small_large_groups,
+    /// A dense RGB source (see `SourcePlan::photo`) writes its streams with
+    /// Slow's searches. A large one learns under a leaf budget and sample
+    /// budget that grow with the frame, in place of the deep preset ranking
+    /// and the wider side predictors.
+    tree_photo_plan,
     /// One EM step on the MA-learned DC tree: leaves re-pick their predictor
-    /// under the clustered histograms and the winning arm is priced again
-    /// (−0.012 % at Slow for +5..13 % time, so ExtraSlow only).
+    /// under the clustered histograms and the winning arm is priced again.
     ma_dc_repick,
+    /// Final tree learns of RCT sources look one split ahead: a node's best
+    /// split on a few other properties is tried too, each scored with the
+    /// best split of both children (`MaLearnParams::lookahead`).
+    tree_lookahead,
 }
 
 static ULTRAFAST: Effort = Effort {
@@ -455,7 +466,10 @@ static SLOW: Effort = Effort {
     tree_rank_deep: false,
     dc_wp_fit: false,
     tree_wide_side_preds: false,
+    layout_small_large_groups: false,
+    tree_photo_plan: false,
     ma_dc_repick: false,
+    tree_lookahead: false,
     ..Effort::ALL
 };
 

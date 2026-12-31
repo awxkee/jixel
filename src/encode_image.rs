@@ -513,6 +513,11 @@ pub struct EncodeConfig {
     /// with [LossyModular::Force]. This opt-in can change the decoded
     /// reconstruction. Defaults to false (start along the longer dimension).
     pub modular_vertical_first: bool,
+    /// Shared Squeeze schedule for high-quality illustrations, set by
+    /// `illustration_race` on its trial encode. Takes effect with forced
+    /// lossy Modular, YCbCr, Medium, color input, distance 0.1 to 3.0 and,
+    /// for RGBA, lossless alpha.
+    pub(crate) modular_illustration: bool,
     /// Experimental: lift line/text colors into one palette frame with
     /// coverage alpha, blended over a VarDCT base that is free under the ink.
     /// Source color and edge statistics select the decomposition before the
@@ -738,6 +743,7 @@ impl Default for EncodeConfig {
             near_lossless: 0,
             lossy_modular: LossyModular::Off,
             modular_vertical_first: false,
+            modular_illustration: false,
             ink_layer: false,
             vector_layers: false,
             crop_frames: false,
@@ -1457,6 +1463,7 @@ pub(crate) fn lossy_context(
     let mut ctx = EncodingContext::new(config.speed, config.arbiter, xyb, distance, num_threads);
     ctx.lossy_modular = config.lossy_modular;
     ctx.modular_vertical_first = config.modular_vertical_first;
+    ctx.modular_illustration = config.modular_illustration;
     ctx.progressive_dc = config.progressive_dc;
     ctx.progressive_dc_levels = config.progressive_dc_levels;
     ctx.group_order = config.group_order;
@@ -1671,6 +1678,79 @@ pub fn encode_image(
             encode_image(input, width, height, config)
         });
     }
+    let coded = encode_image_selected(input, width, height, config)?;
+    Ok(illustration_race::<3>(input, width, height, config, coded, |art| {
+        encode_image_selected(input, width, height, art)
+    }))
+}
+
+/// Fewest source colours the wide palette fallback takes at Medium.
+const WIDE_MIN_COLORS: usize = 512;
+/// Above Medium the encoder's own file is closer to exact on low-colour
+/// sources: at Slow a 777-colour heatmap lost 5 SSIMULACRA2 points to the
+/// fallback and a 3,195-colour screenshot 0.3-0.8, while its 11 clean wins
+/// had 6,177 colours or more.
+const WIDE_MIN_COLORS_SLOW: usize = 4096;
+/// An RGBA image races when at most one pixel in this many is not opaque.
+const ILLUSTRATION_MAX_CLEAR_SHARE: usize = 64;
+
+/// One shared-Squeeze YCbCr encode of a colour illustration from Medium up,
+/// d 0.5-1.25, opened by `squeeze_gate` and kept when it is smaller.
+fn illustration_race<const C: usize>(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    config: &EncodeConfig,
+    coded: Vec<u8>,
+    encode: impl FnOnce(&EncodeConfig) -> Result<Vec<u8>, EncodeError>,
+) -> Vec<u8> {
+    if config.lossless
+        || config.speed < Speed::Medium
+        || config.lossy_modular != LossyModular::Off
+        || config.coding_transform != CodingTransform::Xyb
+        || config.progressive
+        || config.progressive_dc
+        || config.near_lossless != 0
+        || config.icc_profile.is_some()
+        || config.gray
+        || !checked_buffer_size::<u8>(width, height, C).is_ok_and(|size| size == input.len())
+    {
+        return coded;
+    }
+    let sample = crate::squeeze_gate::Sample::read(input.as_chunks::<C>().0, width, height);
+    let Some((distance, max_ratio)) = sample.illustration(config.distance, coded.len()) else {
+        return coded;
+    };
+    // The profile codes alpha exactly, which pays only on a nearly opaque
+    // image: two RGBA wins had 0.2-0.3 % non-opaque pixels, and 15 images
+    // that lost 45 races had 15-100 %.
+    if C == 4 {
+        let clear = input.iter().skip(3).step_by(4).filter(|&&a| a != 255).count();
+        if clear * ILLUSTRATION_MAX_CLEAR_SHARE > width * height {
+            return coded;
+        }
+    }
+    let mut art = config.clone();
+    art.coding_transform = CodingTransform::YCbCr;
+    art.lossy_modular = LossyModular::Force;
+    art.modular_illustration = true;
+    // The profile needs exact alpha, which is never worse than the request.
+    if C == 4 {
+        art.alpha_distance = Some(0.0);
+    }
+    art.distance = distance;
+    match encode(&art) {
+        Ok(bytes) if (bytes.len() as f64) < max_ratio * coded.len() as f64 => bytes,
+        _ => coded,
+    }
+}
+
+fn encode_image_selected(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    config: &EncodeConfig,
+) -> Result<Vec<u8>, EncodeError> {
     // Lossy RGB samples that repeat one gray plane code as the gray image
     // (as lossless ones do, see `encode_gray_input`): its file declares one
     // color channel, and shaded art takes the gray path's quantized page
@@ -1682,17 +1762,82 @@ pub fn encode_image(
     {
         return encode_image_gray(&gray_plane(input), width, height, config);
     }
+    if let Some(shifted) = jpeg_grid_frame(input, width, height, config) {
+        return shifted;
+    }
     let coded = encode_rgb_templates(input, width, height, config)?;
     // Once, against the finished file: the lossy arms code the image
     // several times over on their way to it.
-    if let Some(mixed) = mix_palette_arm(input, width, height, config, coded.len())? {
+    let (mixed, priced) = mix_palette_arm(input, width, height, config, coded.len())?;
+    if let Some(mixed) = mixed {
         return Ok(mixed);
     }
     if let Some(page) = palette_page_arm(input, width, height, config, coded.len())? {
         return Ok(page);
     }
+    // One full RGB palette write from Medium up. Keep the file already
+    // selected by the encoder unless this new proposal saves at least 5%.
+    if !priced
+        && config.speed >= Speed::Medium
+        && mix_palette_codes(config)
+        && let Some(frame) = crate::mix_palette::extended_candidate(
+            input.as_chunks::<3>().0,
+            width,
+            height,
+            config.distance,
+            0.9 * page_error_limit(config.distance),
+            coded.len(),
+            if config.speed > Speed::Medium {
+                WIDE_MIN_COLORS_SLOW
+            } else {
+                WIDE_MIN_COLORS
+            },
+        )
+    {
+        let mut exact = config.clone();
+        exact.lossless = true;
+        exact.lossy_fallback = true;
+        if let Ok(bytes) = encode_image_rgb(frame.as_flattened(), width, height, &exact)
+            && (bytes.len() as f64) < PAGE_MARGIN * coded.len() as f64
+        {
+            return Ok(bytes);
+        }
+    }
     Ok(coded)
 }
+
+/// A crop of a coarse JPEG that starts off its 8x8 grid codes as one plain
+/// frame moved back onto it: up to seven repeated columns and rows before the
+/// canvas, which the frame's negative origin hides again. Aligned, each
+/// source block's near-zero coefficients stay near zero.
+fn jpeg_grid_frame(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    config: &EncodeConfig,
+) -> Option<Result<Vec<u8>, EncodeError>> {
+    if config.lossless
+        || config.near_lossless != 0
+        || config.gray
+        || config.progressive_dc
+        || config.lossy_modular == LossyModular::Force
+        || config.distance.is_nan()
+        || config.distance > JPEG_GRID_MAX_DISTANCE
+        || width + 7 > MAX_DIMENSION
+        || height + 7 > MAX_DIMENSION
+    {
+        return None;
+    }
+    let (x, y) = crate::jpeg_grid::detect_shift(input, width, height)?;
+    let (px, py) = (usize::from(x), usize::from(y));
+    let padded = crate::jpeg_grid::pad_left_top(input, width, height, px, py);
+    Some(encode_rgb_frame_at(&padded, width + px, height + py, config, (x, y)))
+}
+
+/// Coarsest distance at which a detected JPEG grid moves the frame. Up to
+/// here crops of quality 30-70 JPEGs gain on every metric (Medium, distance
+/// 1: 7-35% smaller and 3-5 dB closer).
+const JPEG_GRID_MAX_DISTANCE: f32 = 1.5;
 
 /// [`encode_image`] of a prepared config without the palette arm: what the
 /// arms that code the image or its crops again call.
@@ -1951,20 +2096,22 @@ fn mix_palette_codes(config: &EncodeConfig) -> bool {
 /// Flat-color art quantized to fills and their mixes and coded losslessly,
 /// when that is smaller than the `lossy` file (see
 /// [`crate::mix_palette::search`]); `None` for any other frame.
+/// The second result tracks full-frame writes, ignoring any crop probe.
 fn mix_palette_arm(
     input: &[u8],
     width: usize,
     height: usize,
     config: &EncodeConfig,
     lossy: usize,
-) -> Result<Option<Vec<u8>>, EncodeError> {
+) -> Result<(Option<Vec<u8>>, bool), EncodeError> {
     if !mix_palette_codes(config) {
-        return Ok(None);
+        return Ok((None, false));
     }
     let mut exact = config.clone();
     exact.lossless = true;
     exact.lossy_fallback = true;
-    crate::mix_palette::search(
+    let mut priced = false;
+    let chosen = crate::mix_palette::search(
         input.as_chunks::<3>().0,
         width,
         height,
@@ -1974,10 +2121,12 @@ fn mix_palette_arm(
         None,
         config.speed,
         |frame, _, width, height, speed| {
+            priced |= frame.as_flattened().len() == input.len();
             exact.speed = speed;
             encode_image_rgb(frame.as_flattened(), width, height, &exact)
         },
-    )
+    )?;
+    Ok((chosen, priced))
 }
 
 /// The share of [`crate::mix_palette::estimated_bytes`] of an alpha plane
@@ -2923,11 +3072,15 @@ fn ink_arm(
         modeled_bytes.unwrap_or_else(|| {
             crate::vector_layers::vardct_bytes(input, width, height, config.distance)
         }),
-        |_| match plain {
-            Some(plain) => Ok(plain),
-            None => encode_without_layers(input, width, height, config),
+        |_| {
+            match plain {
+                Some(plain) => Ok(plain),
+                None => encode_without_layers(input, width, height, config),
+            }
+            .map(PricedFile::plain)
         },
     )?;
+    let inked = inked.bytes;
     // Crop frames still race a marginal ink stack: one accepted on the
     // edge-cost budget can tie the plain encode while the page's flat
     // panels code far smaller as crops (a wiki main page: stack 183 KB,
@@ -2953,6 +3106,18 @@ fn encode_rgb_frame(
     height: usize,
     config: &EncodeConfig,
 ) -> Result<Vec<u8>, EncodeError> {
+    encode_rgb_frame_at(input, width, height, config, (0, 0))
+}
+
+/// [`encode_rgb_frame`] of samples whose first `origin` columns and rows lie
+/// outside the canvas.
+fn encode_rgb_frame_at(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    config: &EncodeConfig,
+    origin: (u8, u8),
+) -> Result<Vec<u8>, EncodeError> {
     let distance = config.distance.max(MIN_DISTANCE);
     let transform = ColorTransform::for_integer(
         8,
@@ -2963,6 +3128,7 @@ fn encode_rgb_frame(
     let mut ctx = lossy_context(config, distance, XybMatrix::SPEC, width * height);
     let mut scratch = Box::<CoderScratch>::default();
     ctx.set_coding(config.coding_transform, distance);
+    ctx.frame_origin = origin;
     let cfg = EncodeConfigImpl::with_distance(distance)
         .with_progressive_from(config)
         .with_grayscale(config.gray)
@@ -3014,6 +3180,21 @@ fn encode_rgb_frame(
     )
 }
 
+/// Preserve the original cost for selection even when emitting fewer bytes.
+struct PricedFile {
+    price: usize,
+    bytes: Vec<u8>,
+}
+
+impl PricedFile {
+    fn plain(bytes: Vec<u8>) -> Self {
+        Self {
+            price: bytes.len(),
+            bytes,
+        }
+    }
+}
+
 /// Which encode an ink selection kept.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum InkOutcome {
@@ -3034,9 +3215,9 @@ fn select_ink_layered_margin(
     config: &EncodeConfig,
     alpha: Option<AlphaPlane>,
     budget: f64,
-    ordinary: impl FnOnce(Option<AlphaPlane>) -> Result<Vec<u8>, EncodeError>,
-) -> Result<(Vec<u8>, InkOutcome), EncodeError> {
-    let ordinary_only = |bytes: Vec<u8>| (bytes, InkOutcome::Ordinary);
+    ordinary: impl FnOnce(Option<AlphaPlane>) -> Result<PricedFile, EncodeError>,
+) -> Result<(PricedFile, InkOutcome), EncodeError> {
+    let ordinary_only = |bytes: PricedFile| (bytes, InkOutcome::Ordinary);
     let stack_outcome = |stack: usize, replaced: f64| {
         if stack as f64 <= INK_DECISIVE_SHARE * replaced {
             InkOutcome::Decisive
@@ -3073,7 +3254,7 @@ fn select_ink_layered_margin(
     };
     if !glyph_text && !photographic && !gray && stack.len() as f64 <= budget {
         let outcome = stack_outcome(stack.len(), budget);
-        return Ok((stack, outcome));
+        return Ok((PricedFile::plain(stack), outcome));
     }
     // Past the modeled VarDCT size the plain encode decides: the stack, exact
     // on its strokes, may cost one quality step more than it.
@@ -3083,9 +3264,9 @@ fn select_ink_layered_margin(
     } else {
         INK_STACK_STEP
     };
-    Ok(if stack.len() as f64 <= plain.len() as f64 * step {
-        let outcome = stack_outcome(stack.len(), plain.len() as f64);
-        (stack, outcome)
+    Ok(if stack.len() as f64 <= plain.price as f64 * step {
+        let outcome = stack_outcome(stack.len(), plain.price as f64);
+        (PricedFile::plain(stack), outcome)
     } else {
         (plain, InkOutcome::Ordinary)
     })
@@ -4042,6 +4223,18 @@ pub fn encode_image_with_alpha(
             encode_image_with_alpha(input, width, height, config)
         });
     }
+    let coded = encode_rgba_selected(input, width, height, config)?;
+    Ok(illustration_race::<4>(input, width, height, config, coded, |art| {
+        encode_rgba_selected(input, width, height, art)
+    }))
+}
+
+fn encode_rgba_selected(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    config: &EncodeConfig,
+) -> Result<Vec<u8>, EncodeError> {
     if width == 0 || height == 0 {
         return Err(EncodeError::EmptyImage);
     }
@@ -4094,11 +4287,22 @@ pub fn encode_image_with_alpha(
                 .with_num_threads(config.num_threads),
         );
     }
-    let coded = encode_lossy_u8_alpha::<4>(input, width, height, config)?;
-    if let Some(mixed) = rgba_mix_palette_arm(input, width, height, config, coded.len())? {
+    // An exact-alpha mix palette also changes the RGB. Let it compete
+    // against the original whole-file price even when we found a cheaper
+    // lossy alpha representation. Vector layers only enter at Slow.
+    let coded = if config.speed == Speed::Medium
+        && !config.gray
+        && config.alpha_distance.is_none_or(|d| d > 0.0)
+        && config.coding_transform == CodingTransform::Xyb
+    {
+        encode_lossy_u8_alpha_arms::<4>(input, width, height, config, true)?
+    } else {
+        PricedFile::plain(encode_lossy_u8_alpha::<4>(input, width, height, config)?)
+    };
+    if let Some(mixed) = rgba_mix_palette_arm(input, width, height, config, coded.price)? {
         return Ok(mixed);
     }
-    Ok(coded)
+    Ok(coded.bytes)
 }
 
 /// Lossy 8-bit color with either interleaved alpha or synthetic opaque alpha
@@ -4110,7 +4314,8 @@ fn encode_lossy_u8_alpha<const CHANNELS: usize>(
     config: &EncodeConfig,
 ) -> Result<Vec<u8>, EncodeError> {
     let arms = |config: &EncodeConfig| {
-        encode_lossy_u8_alpha_arms::<CHANNELS>(input, width, height, config)
+        encode_lossy_u8_alpha_arms::<CHANNELS>(input, width, height, config, false)
+            .map(|file| file.bytes)
     };
     // Vector layers of flat art with transparency against the other arms,
     // smaller file standing: there is no size model for RGBA, and the layers
@@ -4205,7 +4410,8 @@ fn encode_lossy_u8_alpha_arms<const CHANNELS: usize>(
     width: usize,
     height: usize,
     config: &EncodeConfig,
-) -> Result<Vec<u8>, EncodeError> {
+    spatial: bool,
+) -> Result<PricedFile, EncodeError> {
     let pixels = input.as_chunks::<CHANNELS>().0;
     let lossy_alpha = config.alpha_distance.is_none_or(|d| d > 0.0);
     let make_alpha = || {
@@ -4227,6 +4433,7 @@ fn encode_lossy_u8_alpha_arms<const CHANNELS: usize>(
             height,
             config,
             alpha.unwrap_or_else(|| AlphaPlane::from_u8(make_alpha())),
+            spatial,
         )
     };
     if config.ink_layer
@@ -4273,7 +4480,8 @@ fn encode_lossy_u8_alpha_frame<const CHANNELS: usize>(
     height: usize,
     config: &EncodeConfig,
     alpha: AlphaPlane,
-) -> Result<Vec<u8>, EncodeError> {
+    spatial: bool,
+) -> Result<PricedFile, EncodeError> {
     let distance = config.distance.max(MIN_DISTANCE);
     let transform = ColorTransform::for_integer(
         8,
@@ -4301,7 +4509,10 @@ fn encode_lossy_u8_alpha_frame<const CHANNELS: usize>(
         .with_color_encoding(config.color_encoding)
         .with_intensity_target(config.intensity_target)
         .with_num_threads(config.num_threads);
-    encode_samples_lossy(
+    if spatial {
+        ctx.spatial_alpha = Some(Default::default());
+    }
+    let bytes = encode_samples_lossy(
         Samples::U8 {
             data: input,
             stride: CHANNELS,
@@ -4311,7 +4522,9 @@ fn encode_lossy_u8_alpha_frame<const CHANNELS: usize>(
         &cfg,
         &ctx,
         &mut scratch,
-    )
+    )?;
+    let price = bytes.len() + ctx.spatial_alpha.as_ref().map_or(0, |p| p.saved());
+    Ok(PricedFile { price, bytes })
 }
 
 pub fn encode_image_with_alpha_10bit(
@@ -4572,7 +4785,7 @@ fn encode_gray_impl<const CHANNELS: usize>(
         let mut config = config.clone();
         config.gray = true;
         let mut coded = encode_rgb_templates(&rgb, width, height, &config)?;
-        if let Some(mixed) = mix_palette_arm(&rgb, width, height, &config, coded.len())? {
+        if let (Some(mixed), _) = mix_palette_arm(&rgb, width, height, &config, coded.len())? {
             coded = mixed;
         } else if let Some(page) = palette_page_arm(&rgb, width, height, &config, coded.len())? {
             coded = page;
@@ -5497,7 +5710,12 @@ pub(crate) fn encode_with_coded_planes(
     let mut w = BitWriter::new();
     w.write(8, 0xFF);
     w.write(8, CODESTREAM_MARKER as u64);
-    write_size_header(width, height, &mut w);
+    // The canvas: a frame aligned to a source JPEG grid starts before it.
+    write_size_header(
+        width - usize::from(ctx.frame_origin.0),
+        height - usize::from(ctx.frame_origin.1),
+        &mut w,
+    );
     let coeff_shifts = progressive_schedule(
         config.progressive,
         config.progressive_passes,
@@ -5543,14 +5761,32 @@ pub(crate) fn encode_with_coded_planes(
     w.append(&frame);
     let codestream = w.into_bytes();
     let alpha_bits = config.alpha.as_ref().map(|a| a.bits() as u32).unwrap_or(0);
-    finalize_container(
+    let stream_len = codestream.len();
+    let bytes = finalize_container(
         codestream,
         config.exif.as_deref(),
         config.xmp.as_deref(),
         config.brotli_compression.as_deref(),
         needs_level_10(config.bits_per_sample.bits(), config.lossless, alpha_bits) || config.black,
         config.gain_map.as_ref(),
-    )
+    )?;
+    if bytes.len() > stream_len
+        && let Some(price) = &ctx.spatial_alpha
+    {
+        price.record(container_saving(stream_len, price.saved()));
+    }
+    Ok(bytes)
+}
+
+/// The metadata is unchanged. The ordinary jxlc box may have needed
+/// an extra eight length bytes at the short-to-extended size boundary.
+fn container_saving(stream_len: usize, saved: usize) -> usize {
+    let short_limit = u32::MAX as usize - 8;
+    if stream_len <= short_limit && stream_len + saved > short_limit {
+        saved + 8
+    } else {
+        saved
+    }
 }
 
 pub(crate) trait AsSignedInt {
@@ -7517,6 +7753,28 @@ mod encode_smoke_tests {
     }
 
     #[test]
+    fn spatial_price_accounts_for_extended_jxlc() {
+        let limit = u32::MAX as usize - 8;
+        assert_eq!(container_saving(limit - 12, 12), 12);
+        assert_eq!(container_saving(limit - 12, 13), 21);
+        assert_eq!(container_saving(limit, 1), 9);
+        assert_eq!(container_saving(limit + 1, 1), 1);
+        assert_eq!(container_saving(limit, 0), 0);
+    }
+
+    #[test]
+    fn spatial_price_ignores_probes_and_replaces_a_grain_trial() {
+        let price = crate::encoding_context::SpatialPrice::default();
+        price.record(600);
+        assert_eq!(price.saved(), 0);
+        price.activate();
+        price.record(34);
+        assert_eq!(price.saved(), 34);
+        price.record(0);
+        assert_eq!(price.saved(), 0);
+    }
+
+    #[test]
     fn rgba_mix_palette_arm_takes_flat_art_and_keeps_its_gates() {
         let (w, h) = (128, 128);
         let rgba = flat_rgba_fixture(w, h);
@@ -7657,6 +7915,33 @@ mod lossy_alpha_tests {
             assert_eq!(encode(&pixels, &fast().with_alpha_distance(odd)), lossless);
         }
         assert!(encode(&pixels, &fast().with_alpha_distance(4.0)).len() < lossless.len());
+    }
+
+    #[test]
+    fn illustration_requires_forced_ycbcr_with_exact_alpha() {
+        let (w, h) = (37, 29);
+        let pixels: Vec<u8> = (0..w * h)
+            .flat_map(|i| [i as u8, (i / w) as u8, 90, (i * 13) as u8])
+            .collect();
+        let differs = |mut config: EncodeConfig| {
+            let encode = |cfg: &EncodeConfig| encode_image_with_alpha(&pixels, w, h, cfg).unwrap();
+            let original = encode(&config);
+            config.modular_illustration = true;
+            original != encode(&config)
+        };
+        let config = EncodeConfig::default()
+            .with_num_threads(1)
+            .with_speed(Speed::Medium)
+            .with_distance(0.5)
+            .with_alpha_distance(0.0)
+            .with_coding_transform(crate::CodingTransform::YCbCr);
+        assert!(!differs(config.clone()));
+        let forced = config.with_lossy_modular(LossyModular::Force);
+        assert!(differs(forced.clone()));
+        assert!(!differs(forced.clone().with_alpha_distance(1.0)));
+        assert!(!differs(
+            forced.with_coding_transform(crate::CodingTransform::Rgb)
+        ));
     }
 
     #[test]

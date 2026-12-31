@@ -41,6 +41,9 @@
 //! Naming them as mixes of the two fills around them keeps more colors
 //! than the lattice does, for the same picture.
 
+mod expand;
+pub(crate) use expand::candidate as extended_candidate;
+
 use crate::Speed;
 use crate::entropy::f_log2;
 use crate::shared_sort::SharedSort;

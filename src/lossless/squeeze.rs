@@ -58,13 +58,14 @@ use crate::weighted_predictor::WpParams;
 /// Transform list for RCT + a Squeeze with the given step sequence.
 /// Byte-exact to libjxl Transform/SqueezeParams field encoding.
 pub(crate) fn write_modular_transforms_rct_squeeze(
+    rct_type: u32,
     steps: &[crate::squeeze::SqueezeStep],
     w: &mut BitWriter,
 ) {
     // transforms count = 2 -> selector 2 + Bits(4)=0.
     w.write(2, 0b10);
     w.write(4, 0);
-    write_rct_transform(0, 6, w);
+    write_rct_transform(0, rct_type, w);
     write_squeeze_transform_entry(steps, w);
 }
 
@@ -251,7 +252,7 @@ pub(crate) fn encode_squeeze_single_group(
     section.write(1, 0); // has_tree = 0 (local tree in GroupHeader)
     section.write(1, 0); // use_global_tree = 0
     section.write(1, 1); // wp_default = 1
-    write_modular_transforms_rct_squeeze(&steps, &mut section);
+    write_modular_transforms_rct_squeeze(6, &steps, &mut section);
 
     let distance_ctx = nb as u32;
     let lz_tokens = lz77_compress_for_speed(&tokens, distance_ctx, speed, scratch);
@@ -578,7 +579,7 @@ pub(super) fn encode_squeeze_multigroup(
     );
     sections[0].write(1, 1); // use_global_tree = 1
     sections[0].write(1, 1); // wp_default = 1
-    write_modular_transforms_rct_squeeze(&steps, &mut sections[0]);
+    write_modular_transforms_rct_squeeze(6, &steps, &mut sections[0]);
     write_lz_section(
         &global_lz,
         distance_ctx,

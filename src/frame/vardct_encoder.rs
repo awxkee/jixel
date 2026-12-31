@@ -2332,38 +2332,76 @@ fn encode_frame_core_inner(
         &mut sections[0],
     );
 
-    super::dc_entropy::write_dc_tree_and_code(
-        &dc_tree,
-        &mut dc_code_owned,
-        dc_tokens_per_group
-            .iter_mut()
-            .chain(&mut meta_tokens_per_group),
-        dim.num_dc_groups,
-        scratch,
-        &mut sections[0],
-    );
-    let dc_code = dc_code_owned.as_ref();
+    // The AC plan is independent of the extra channel. Only a changed
+    // shared tree needs its DC and metadata streams emitted separately.
+    let write_dc = |dc_tree: &super::dc_tokens::DcTreeChoice,
+                    dc_code_owned: &mut crate::entropy::OwnedEntropyCode,
+                    dc_tokens_per_group: &mut [Vec<crate::entropy::Token>],
+                    meta_tokens_per_group: &mut [Vec<crate::entropy::Token>],
+                    global: &mut BitWriter,
+                    scratch: &mut CoderScratch| {
+        super::dc_entropy::write_dc_tree_and_code(
+            dc_tree,
+            dc_code_owned,
+            dc_tokens_per_group
+                .iter_mut()
+                .chain(meta_tokens_per_group.iter_mut()),
+            dim.num_dc_groups,
+            scratch,
+            global,
+        );
+        let dc_code = dc_code_owned.as_ref();
 
-    // Each DC group is an independent entropy stream. Encode the
-    // streams in parallel, then place their writers back in raster order.
-    let dc_sections = ctx
-        .thread_pool
-        .steal_map(scratch, dc_datas.len(), |i, _scratch| {
-            let dc_data = &dc_datas[i];
-            let mut w = BitWriter::new();
-            // With a DC frame, the group carries no DC stream.
-            if !use_dc_frame {
-                w.write(2, 0); // extra_dc_precision
-                w.write(1, 1); // use_global_tree
-                crate::weighted_predictor::write_wp_header(dc_wp_params, &mut w);
-                w.write(2, 0); // no transforms
+        // Each DC group is an independent entropy stream. Encode the
+        // streams in parallel, then place their writers back in raster order.
+        ctx.thread_pool
+            .steal_map(scratch, dc_datas.len(), |i, _scratch| {
+                let dc_data = &dc_datas[i];
+                let mut w = BitWriter::new();
+                // With a DC frame, the group carries no DC stream.
+                if !use_dc_frame {
+                    w.write(2, 0); // extra_dc_precision
+                    w.write(1, 1); // use_global_tree
+                    crate::weighted_predictor::write_wp_header(dc_wp_params, &mut w);
+                    w.write(2, 0); // no transforms
+                    if dc_code.use_prefix_code {
+                        for t in &dc_tokens_per_group[i] {
+                            write_token(*t, &dc_code, &mut w);
+                        }
+                    } else {
+                        crate::entropy::write_ans_tokens(
+                            &dc_tokens_per_group[i],
+                            dc_code.context_map,
+                            dc_code.ans_symbols,
+                            dc_code.ans_reverse_maps,
+                            dc_code.hybrid_uint_configs,
+                            &mut w,
+                        );
+                    }
+                }
+                // Keep the metadata suffix separate until the extra-channel
+                // representation is selected using final section sizes.
+                let prefix = w;
+                let mut w = BitWriter::new();
+                let num_blocks = dc_data.ac_strategy.xsize() * dc_data.ac_strategy.ysize();
+                let num_ac_blocks = dc_data.ac_strategy.count_first_blocks();
+                let nb_bits = if num_blocks <= 1 {
+                    0
+                } else {
+                    32 - (num_blocks as u32).leading_zeros() as usize
+                        - if num_blocks.is_power_of_two() { 1 } else { 0 }
+                };
+                if nb_bits != 0 {
+                    w.write(nb_bits, (num_ac_blocks - 1) as u64);
+                }
+                w.write(4, 3);
                 if dc_code.use_prefix_code {
-                    for t in &dc_tokens_per_group[i] {
+                    for t in &meta_tokens_per_group[i] {
                         write_token(*t, &dc_code, &mut w);
                     }
                 } else {
                     crate::entropy::write_ans_tokens(
-                        &dc_tokens_per_group[i],
+                        &meta_tokens_per_group[i],
                         dc_code.context_map,
                         dc_code.ans_symbols,
                         dc_code.ans_reverse_maps,
@@ -2371,39 +2409,33 @@ fn encode_frame_core_inner(
                         &mut w,
                     );
                 }
-            }
-            // Keep the metadata suffix separate until the extra-channel
-            // representation is selected using final section sizes.
-            let prefix = w;
-            let mut w = BitWriter::new();
-            let num_blocks = dc_data.ac_strategy.xsize() * dc_data.ac_strategy.ysize();
-            let num_ac_blocks = dc_data.ac_strategy.count_first_blocks();
-            let nb_bits = if num_blocks <= 1 {
-                0
-            } else {
-                32 - (num_blocks as u32).leading_zeros() as usize
-                    - if num_blocks.is_power_of_two() { 1 } else { 0 }
-            };
-            if nb_bits != 0 {
-                w.write(nb_bits, (num_ac_blocks - 1) as u64);
-            }
-            w.write(4, 3);
-            if dc_code.use_prefix_code {
-                for t in &meta_tokens_per_group[i] {
-                    write_token(*t, &dc_code, &mut w);
-                }
-            } else {
-                crate::entropy::write_ans_tokens(
-                    &meta_tokens_per_group[i],
-                    dc_code.context_map,
-                    dc_code.ans_symbols,
-                    dc_code.ans_reverse_maps,
-                    dc_code.hybrid_uint_configs,
-                    &mut w,
-                );
-            }
-            (prefix, w)
+                (prefix, w)
+            })
+    };
+    let mut extra = extra;
+    let trial = extra
+        .as_mut()
+        .and_then(|p| p.spatial.take())
+        .map(|mut trial| {
+            let mut global = sections[0].clone();
+            let dc = write_dc(
+                &trial.tree,
+                &mut trial.code,
+                &mut trial.dc,
+                &mut trial.meta,
+                &mut global,
+                scratch,
+            );
+            (global, dc, trial.sections)
         });
+    let dc_sections = write_dc(
+        &dc_tree,
+        &mut dc_code_owned,
+        &mut dc_tokens_per_group,
+        &mut meta_tokens_per_group,
+        &mut sections[0],
+        scratch,
+    );
     let mut dc_suffixes = Vec::with_capacity(dc_sections.len());
     for (i, (prefix, suffix)) in dc_sections.into_iter().enumerate() {
         sections[1 + i] = prefix;
@@ -2441,19 +2473,41 @@ fn encode_frame_core_inner(
     drop(all_pending);
     // Color coding is complete. Compare exact section padding and TOC costs
     // before inserting the chosen extra channel at its three wire positions.
+    let mut saved = 0;
     let extra = extra.map(|prepared| {
         let mut color_bits: Vec<usize> = sections.iter().map(BitWriter::bits_written).collect();
         for (i, suffix) in dc_suffixes.iter().enumerate() {
             color_bits[1 + i] += suffix.bits_written();
         }
-        prepared.finish(
+        let ordinary = prepared.finish(
             ctx,
             &dim,
             &group_coords,
             num_passes - 1,
             &color_bits,
             scratch,
-        )
+        );
+        let Some((global, dc, candidate)) = trial else {
+            return ordinary;
+        };
+        // The frame header and TOC permutation are common. Measure both
+        // complete, aligned section sets but only assemble the smaller one.
+        let before = ordinary.serialized_size(&color_bits, &dim, num_passes - 1);
+        color_bits[0] = global.bits_written();
+        for (i, (prefix, suffix)) in dc.iter().enumerate() {
+            color_bits[1 + i] = prefix.bits_written() + suffix.bits_written();
+        }
+        let after = candidate.serialized_size(&color_bits, &dim, num_passes - 1);
+        if after >= before {
+            return ordinary;
+        }
+        saved = before - after;
+        sections[0] = global;
+        for (i, (prefix, suffix)) in dc.into_iter().enumerate() {
+            sections[1 + i] = prefix;
+            dc_suffixes[i] = suffix;
+        }
+        candidate
     });
     if let Some(extra) = &extra {
         sections[0].append(&extra.global);
@@ -2536,6 +2590,12 @@ fn encode_frame_core_inner(
         ctx.coding,
         ctx.epf_channel_scale,
         role,
+        (ctx.frame_origin != (0, 0)).then_some(crate::frame::header::FrameOriginSize {
+            left: ctx.frame_origin.0,
+            top: ctx.frame_origin.1,
+            width: dim.xsize,
+            height: dim.ysize,
+        }),
         writer,
     );
     let payload_bits = dc_frame_bits
@@ -2556,5 +2616,10 @@ fn encode_frame_core_inner(
         order.as_deref().map(|o| (o, &mut scratch.huffman_pool)),
         writer,
     );
+    // Auto grain may discard a full probe. The final pass must also
+    // publish zero when its own palette did not win.
+    if let Some(price) = &ctx.spatial_alpha {
+        price.record(saved);
+    }
     Ok((payload_bits, survival))
 }

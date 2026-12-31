@@ -35,7 +35,7 @@
 use super::dots;
 use super::fit::{Candidate, LineGroup};
 use super::lines::{LineIndex, curve_samples, unit_tangents};
-use super::render::{DotDraw, RenderPlan, TiledSpline};
+use super::render::{DotDraw, RenderPlan, RenderWeights, TiledSpline};
 #[cfg(test)]
 use super::render_spline;
 use super::{
@@ -62,10 +62,12 @@ const MARGIN_FAR: (f32, f32) = (8.0, 1.0);
 /// Below this modeled saving the section's fixed cost and the encoder's
 /// decision noise outweigh the gain.
 const MIN_TOTAL_GAIN_BITS: f32 = 256.0;
+/// Short strokes rarely repay another full render after control point pruning.
+const MIN_MEAN_WIDTH_ARC: f32 = 128.0;
 /// Bound the combined trial storage of independent candidates to about 12 MiB.
 /// A single larger candidate still uses the existing alternative-parallel path.
 const MAX_BATCH_TILES: usize = 16_384;
-const DOT_POSITION_BITS: f32 = 4.0;
+const SPARSE_DOT_OVERHEAD: f32 = 4.0;
 const DOT_FIRST_PASS_TEMPLATE_BITS: f32 = 12.0;
 const DOT_TEMPLATE_BITS: f32 = 300.0;
 
@@ -127,6 +129,8 @@ impl CostModel {
 
 pub(super) struct BlockModel<'a> {
     ctx: &'a EncodingContext,
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    score: fn(&Self, usize, DctInput<'_, 8, 8>, f32) -> (f32, f32),
     inv: [&'a [f32; 64]; 3],
     qm: [f32; 3],
     thresholds: [[f32; 4]; 3],
@@ -144,6 +148,14 @@ impl<'a> BlockModel<'a> {
         let qm = [1.0, 1.0, ctx.b_qm_mul()];
         BlockModel {
             ctx,
+            #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+            score: if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: both the transform and coefficient kernel require AVX2 and FMA.
+                |model, c, input, qac| unsafe { model.score_avx2(c, input, qac) }
+            } else {
+                Self::score_default
+            },
             inv: [
                 matrices.inv_matrix(0),
                 matrices.inv_matrix(1),
@@ -160,13 +172,56 @@ impl<'a> BlockModel<'a> {
         }
     }
 
+    // Select the transform and the fixed-size coefficient kernel together.
+    // Both strided source blocks and contiguous trials use the same arithmetic.
     #[inline]
-    fn coeff_cost(&self, c: usize, coeff: &[f32; 64], qac: f32) -> (f32, f32) {
-        // SAFETY: coefficients, quant matrix and scan order cover one 8×8 block.
+    fn input_cost(&self, c: usize, input: DctInput<'_, 8, 8>, qac: f32) -> (f32, f32) {
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        {
+            (self.score)(self, c, input, qac)
+        }
+        #[cfg(not(all(target_arch = "x86_64", feature = "avx")))]
+        {
+            self.score_default(c, input, qac)
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    #[target_feature(enable = "avx2,fma")]
+    fn score_avx2(&self, c: usize, input: DctInput<'_, 8, 8>, qac: f32) -> (f32, f32) {
+        let mut coeff = [0.0; 64];
+        crate::avx::dct8x8_avx2(input, &mut coeff);
+        let (sse, nonzeros, magnitude, last) =
+            crate::avx::sse_and_rate_avx2_impl::<true, false, 1, 1>(
+                &coeff,
+                self.inv[c],
+                qac * self.qm[c],
+                self.bias[c],
+                8,
+                8,
+                4,
+                1,
+                1,
+                self.ctx.rate_log2_lut,
+                &self.thresholds[c],
+                self.scan,
+                &mut [],
+            );
+        (
+            sse,
+            crate::inflated_cost::model_bits(nonzeros, magnitude, last, 1, 1),
+        )
+    }
+
+    #[inline]
+    fn score_default(&self, c: usize, input: DctInput<'_, 8, 8>, qac: f32) -> (f32, f32) {
+        let mut coeff = [0.0; 64];
         #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+        // SAFETY: NEON is baseline on AArch64. All inputs cover one 8×8 block.
         let (sse, nonzeros, magnitude, last) = unsafe {
+            crate::neon::dct8x8_neon(input, &mut coeff);
             crate::neon::spline_sse_and_rate_neon(
-                coeff,
+                &coeff,
                 self.inv[c],
                 qac * self.qm[c],
                 &self.bias[c],
@@ -174,10 +229,34 @@ impl<'a> BlockModel<'a> {
                 self.scan,
             )
         };
-        #[cfg(not(all(target_arch = "aarch64", feature = "neon")))]
+        #[cfg(all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128"))]
+        let (sse, nonzeros, magnitude, last) = {
+            crate::wasm::dct8x8_wasm(input, &mut coeff);
+            crate::wasm::sse_and_rate_wasm_impl::<true, false, true>(
+                &coeff,
+                self.inv[c],
+                qac * self.qm[c],
+                self.bias[c],
+                8,
+                8,
+                4,
+                1,
+                1,
+                self.ctx.rate_log2_lut,
+                &self.thresholds[c],
+                self.scan,
+                &mut [],
+            )
+        };
+        #[cfg(not(any(
+            all(target_arch = "aarch64", feature = "neon"),
+            all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128")
+        )))]
+        // SAFETY: the context selects a supported kernel and all slices cover the block.
         let (sse, nonzeros, magnitude, last) = unsafe {
+            (self.ctx.dct8x8)(input, &mut coeff);
             (self.ctx.sse_and_rate)(
-                coeff,
+                &coeff,
                 self.inv[c],
                 qac * self.qm[c],
                 self.bias[c],
@@ -208,11 +287,10 @@ impl<'a> BlockModel<'a> {
         let (w, h) = (img.xsize(), img.ysize());
         let (mut d_total, mut r_total) = (0f32, 0f32);
         for c in 0..3 {
-            let mut coef = [0f32; 64];
             let (x0, y0) = (bx * 8, by * 8);
-            if x0 + 8 <= w && y0 + 8 <= h {
+            let (d, r) = if x0 + 8 <= w && y0 + 8 <= h {
                 let input = DctInput::new(&img.plane_data(c)[y0 * w + x0..], w);
-                (self.ctx.dct8x8)(input, &mut coef);
+                self.input_cost(c, input, qac)
             } else {
                 let mut px = [0f32; 64];
                 for (y, out) in px.as_chunks_mut::<8>().0.iter_mut().enumerate() {
@@ -221,9 +299,8 @@ impl<'a> BlockModel<'a> {
                     out[..src.len()].copy_from_slice(src);
                     out[src.len()..].fill(*src.last().unwrap());
                 }
-                (self.ctx.dct8x8)(DctInput::from_flat(&px), &mut coef);
-            }
-            let (d, r) = self.coeff_cost(c, &coef, qac);
+                self.plane_cost(c, &px, qac)
+            };
             if c == 0 {
                 x = (d, r);
             }
@@ -236,10 +313,9 @@ impl<'a> BlockModel<'a> {
         }
     }
 
+    #[inline]
     fn plane_cost(&self, c: usize, pixels: &[f32; 64], qac: f32) -> (f32, f32) {
-        let mut coef = [0.0; 64];
-        (self.ctx.dct8x8)(DctInput::from_flat(pixels), &mut coef);
-        self.coeff_cost(c, &coef, qac)
+        self.input_cost(c, DctInput::from_flat(pixels), qac)
     }
 
     fn pixels_cost(&self, pixels: &[[f32; 64]; 3], qac: f32) -> (f32, f32) {
@@ -269,21 +345,40 @@ struct DotWindow {
     y0: usize,
     stride: usize,
     costs: Vec<DotBlockCost>,
+    // All alternatives read the same residual until the batch is drawn.
+    // Keep the 8x8 planes contiguous for the duration of this candidate.
+    pixels: Vec<TrialBlock>,
 }
 
 impl DotWindow {
-    fn fill(&mut self, bounds: PixelBox, mut cost: impl FnMut(usize, usize) -> DotBlockCost) {
+    fn fill(
+        &mut self,
+        image: &Image3F,
+        bounds: PixelBox,
+        mut cost: impl FnMut(usize, usize) -> DotBlockCost,
+    ) {
         let (x0, y0, x1, y1) = bounds;
         self.x0 = x0 / 8;
         self.y0 = y0 / 8;
         self.stride = x1 / 8 + 1 - self.x0;
+        let blocks_w = image.xsize().div_ceil(8);
+        let count = self.stride * (y1 / 8 + 1 - self.y0);
         self.costs.clear();
-        self.costs.reserve(self.stride * (y1 / 8 + 1 - self.y0));
+        self.costs.reserve(count);
+        self.pixels.clear();
+        self.pixels.reserve(count);
         for by in self.y0..=y1 / 8 {
             for bx in self.x0..=x1 / 8 {
                 self.costs.push(cost(bx, by));
+                self.pixels
+                    .push(TrialBlock::load(image, by * blocks_w + bx));
             }
         }
+    }
+
+    #[inline]
+    fn source(&self, bx: usize, by: usize) -> &TrialBlock {
+        &self.pixels[(by - self.y0) * self.stride + bx - self.x0]
     }
 
     #[inline]
@@ -291,7 +386,7 @@ impl DotWindow {
         &self,
         (x0, y0, x1, y1): PixelBox,
     ) -> impl Iterator<Item = (usize, usize, DotBlockCost)> {
-        (y0 / 8..=y1 / 8).flat_map(move |by| {
+        (y0 / 8..y1 / 8 + 1).flat_map(move |by| {
             let row = (by - self.y0) * self.stride;
             let slice = &self.costs[row + x0 / 8 - self.x0..=row + x1 / 8 - self.x0];
             (x0 / 8..).zip(slice).map(move |(bx, &cost)| (bx, by, cost))
@@ -363,16 +458,15 @@ struct DotTile<'a> {
 
 impl DotTile<'_> {
     /// Match the trial threshold on the actual rounded subtraction. A tile
-    /// covered only by the faint tail can skip all three block loads.
+    /// covered only by the faint tail can skip all three transforms.
     #[inline]
-    fn touched(&self, image: &Image3F) -> bool {
+    fn touched(&self, source: &TrialBlock) -> bool {
         let area = self.side * self.side;
         for c in [1, 0, 2] {
             let threshold = if c == 0 { 1e-6 } else { 1e-5 };
             let plane = &self.planes[c * area + self.start..];
             for j in 0..self.height {
-                let src = &image.plane_row(c, self.ty + self.top + j)[self.tx + self.left..]
-                    [..self.width];
+                let src = &source.pixels[c][(self.top + j) * 8 + self.left..][..self.width];
                 let sub = &plane[j * self.side..][..self.width];
                 if src
                     .iter()
@@ -386,11 +480,10 @@ impl DotTile<'_> {
         false
     }
 
-    /// A cache hit needs neither the pixel load nor the subtraction.
+    /// Make a private copy only for a channel whose cost is still needed.
     #[inline]
-    fn plane(&self, image: &Image3F, c: usize) -> [f32; 64] {
-        let mut pixels = [0.0; 64];
-        let (width, height) = TrialBlock::load_plane(image, c, self.tx, self.ty, &mut pixels);
+    fn plane(&self, image: &Image3F, source: &TrialBlock, c: usize) -> [f32; 64] {
+        let mut pixels = source.pixels[c];
         let plane = &self.planes[c * self.side * self.side + self.start..];
         for j in 0..self.height {
             let sub = &plane[j * self.side..][..self.width];
@@ -399,7 +492,15 @@ impl DotTile<'_> {
                 *v -= d;
             }
         }
-        TrialBlock::pad_plane(&mut pixels, width, height);
+        // Replicate the rendered edge after subtraction, even though the
+        // source tile already has padding for the unmodified image.
+        if self.tx + 8 > image.xsize() || self.ty + 8 > image.ysize() {
+            TrialBlock::pad_plane(
+                &mut pixels,
+                (image.xsize() - self.tx).min(8),
+                (image.ysize() - self.ty).min(8),
+            );
+        }
         pixels
     }
 }
@@ -552,12 +653,16 @@ impl Trial {
 
     /// Load and draw one alternative in block order.
     fn drawn(current: &Image3F, plan: &TiledSpline) -> Self {
+        Self::drawn_with(current, plan, None)
+    }
+
+    fn drawn_with(current: &Image3F, plan: &TiledSpline, weights: Option<&RenderWeights>) -> Self {
         let blocks = plan
             .tiles
             .iter()
             .map(|tile| {
                 let mut block = TrialBlock::load(current, tile.cell);
-                plan.draw_tile(tile, &mut block.pixels, -1.0);
+                plan.draw_weighted(tile, &mut block.pixels, -1.0, weights);
                 block
             })
             .collect();
@@ -593,10 +698,14 @@ impl Trial {
     }
 
     fn draw(&mut self, plan: &TiledSpline, sign: f32) {
+        self.draw_with(plan, sign, None);
+    }
+
+    fn draw_with(&mut self, plan: &TiledSpline, sign: f32, weights: Option<&RenderWeights>) {
         let mut blocks = self.blocks.iter_mut();
         for tile in &plan.tiles {
             let block = blocks.find(|block| block.cell == tile.cell).unwrap();
-            plan.draw_tile(tile, &mut block.pixels, sign);
+            plan.draw_weighted(tile, &mut block.pixels, sign, weights);
         }
     }
 
@@ -625,6 +734,50 @@ impl Trial {
                 plan.draw_tile(tile, &mut block.pixels, sign);
             }
         });
+    }
+
+    /// When proposals leave workers free, split a large replacement into
+    /// contiguous block ranges. Only the final addition runs in raster order.
+    #[allow(clippy::too_many_arguments)]
+    fn score_replacement(
+        &mut self,
+        model: &BlockModel,
+        scratch: &mut CoderScratch,
+        current: &Image3F,
+        plan: &TiledSpline,
+        quant_field: &[f32],
+        cache: &[OnceLock<(f32, f32)>],
+        forbidden: Option<&[bool]>,
+        weights: Option<&RenderWeights>,
+        proposals: usize,
+    ) -> Option<f32> {
+        let pool = &model.ctx.thread_pool;
+        let costs = BlockCosts::Shared(cache);
+        if pool.num_threads() <= proposals || self.blocks.len() < 64 {
+            self.draw_with(plan, -1.0, weights);
+            return self.delta_with(model, current, quant_field, costs, forbidden, |_| {});
+        }
+        const CHUNK: usize = 12;
+        let mut terms = vec![None; self.blocks.len()];
+        let mut chunks: Vec<_> = self
+            .blocks
+            .chunks_mut(CHUNK)
+            .zip(terms.chunks_mut(CHUNK))
+            .collect();
+        pool.steal_for_each_mut(scratch, &mut chunks, |_, (blocks, terms), _| {
+            // The trial includes restored cells absent from the replacement.
+            let first = plan.tiles.partition_point(|t| t.cell < blocks[0].cell);
+            let mut tiles = plan.tiles[first..].iter().peekable();
+            for (block, term) in blocks.iter_mut().zip(terms.iter_mut()) {
+                if let Some(tile) = tiles.next_if(|tile| tile.cell == block.cell) {
+                    plan.draw_weighted(tile, &mut block.pixels, -1.0, weights);
+                }
+                *term = block.delta(model, current, quant_field, costs, forbidden);
+            }
+        });
+        terms
+            .into_iter()
+            .try_fold(0.0, |sum, term| Some(sum + term?))
     }
 
     fn delta(
@@ -749,9 +902,9 @@ fn score_dot(
     let blocks_w = current.xsize().div_ceil(8);
     costs.prepare(center, template.key, bounds, dot_tile_count(bounds));
     let colors = [template.key.2, 0, template.key.3];
-    let ox = center.x - template.trial_radius;
-    let oy = center.y - template.trial_radius;
-    let side = template.trial_side;
+    let ox = center.x - template.radius;
+    let oy = center.y - template.radius;
+    let side = template.side;
     // The dense tiles have the same row-major order for every color
     // sharing this shape. The cache index is the tile ordinal.
     let mut delta = 0.0;
@@ -767,7 +920,7 @@ fn score_dot(
         let (tx, ty) = (bx * 8, by * 8);
         let (left, top) = (bounds.0.max(tx), bounds.1.max(ty));
         let block = DotTile {
-            planes: &template.trial_xyb,
+            planes: &template.xyb,
             side,
             start: (top as i32 - oy) as usize * side + (left as i32 - ox) as usize,
             tx,
@@ -777,7 +930,8 @@ fn score_dot(
             width: (bounds.2 + 1).min(tx + 8) - left,
             height: (bounds.3 + 1).min(ty + 8) - top,
         };
-        if !block.touched(current) {
+        let source = window.source(bx, by);
+        if !block.touched(source) {
             continue;
         }
         if forbidden.is_some_and(|mask| mask[cell]) {
@@ -787,7 +941,7 @@ fn score_dot(
         let (d0, r0) = base.total;
         let (mut d1, mut r1) = (0.0, 0.0);
         for (c, color) in colors.into_iter().enumerate() {
-            let compute = || model.plane_cost(c, &block.plane(current, c), qac);
+            let compute = || model.plane_cost(c, &block.plane(current, source, c), qac);
             let (d, r) = if c == 0 && color == 0 {
                 base.x
             } else {
@@ -893,63 +1047,102 @@ fn prune_selected(
 ) {
     let (w, h) = (current.xsize(), current.ysize());
     let blocks_w = w.div_ceil(8);
-    // Cap speculation at four proposals: larger batches waste too much work
-    // after early acceptances. One worker retains the serial schedule.
-    let batch_size = model.ctx.thread_pool.num_threads().min(4);
+    // Cap speculation so early acceptances discard at most two trials.
+    // Spare workers can render and score portions of each long curve.
+    let batch_size = model.ctx.thread_pool.num_threads().min(3);
+    enum Change {
+        Thin(usize),
+        Delete(usize),
+        Merge(usize),
+    }
     let mut cache = vec![OnceLock::new(); blocks_w * h.div_ceil(8)];
+    let mut weights = RenderWeights::default();
+    let mut cached = false;
     let mut try_points = |sp: &mut QuantizedSpline,
                           incumbent: &mut TiledSpline,
                           incumbent_bits: &mut f32,
                           restored: &mut Option<Trial>,
-                          points: Vec<Vec<Point<i32>>>|
+                          change: Change,
+                          count: usize|
      -> Option<usize> {
         incumbent.bounds()?;
         // Restore the incumbent once across consecutive rejected proposals.
         // Combining planning and scoring avoids a second pool dispatch.
         let restored_trial = restored.get_or_insert_with(|| {
             let mut trial = Trial::new(current, &[incumbent]);
-            trial.draw_pooled(&model.ctx.thread_pool, scratch, incumbent, 1.0);
+            // Short curves have little unchanged arc before a moved knot.
+            cached = batch_size == 1
+                && sp.points.len() >= 7
+                && weights.prepare(std::slice::from_ref(incumbent));
+            if cached {
+                trial.draw_with(incumbent, 1.0, Some(&weights));
+            } else {
+                trial.draw_pooled(&model.ctx.thread_pool, scratch, incumbent, 1.0);
+            }
             trial
         });
+        let evaluate = |points: Vec<Point<i32>>, scratch: &mut CoderScratch| {
+            if points.len() < 2
+                || points.len() >= sp.points.len()
+                || points.array_windows::<2>().any(|p| p[0] == p[1])
+                || points
+                    .iter()
+                    .any(|p| p.x < 0 || p.y < 0 || p.x >= w as i32 || p.y >= h as i32)
+            {
+                return None;
+            }
+            let simpler = QuantizedSpline {
+                points,
+                dct: sp.dct,
+            };
+            let bits = prices.spline_bits(&simpler);
+            let plan = RenderPlan::new(model.ctx, &simpler, QUANT_ADJUST, w, h).tiled();
+            plan.bounds()?;
+            let mut trial = Trial::replacement(current, restored_trial, &plan);
+            let delta = trial.score_replacement(
+                model,
+                scratch,
+                current,
+                &plan,
+                quant_field,
+                &cache,
+                forbidden,
+                cached.then_some(&weights),
+                count,
+            )?;
+            let extra = bits - *incumbent_bits;
+            (delta + crate::ac_strategy::RD_LAMBDA * margin(model.distance) * extra < 0.0)
+                .then_some((simpler, plan, bits, trial))
+        };
         let trials = model
             .ctx
             .thread_pool
-            .steal_map(scratch, points.len(), |index, scratch| {
-                let points = &points[index];
-                if points.len() < 2
-                    || points.len() >= sp.points.len()
-                    || points.array_windows::<2>().any(|p| p[0] == p[1])
-                    || points
+            .steal_map(scratch, count, |offset, scratch| {
+                let points = match change {
+                    Change::Thin(phase) => sp
+                        .points
                         .iter()
-                        .any(|p| p.x < 0 || p.y < 0 || p.x >= w as i32 || p.y >= h as i32)
-                {
-                    return None;
-                }
-                let simpler = QuantizedSpline {
-                    points: points.clone(),
-                    dct: sp.dct,
+                        .enumerate()
+                        .filter(|&(i, _)| i == 0 || i + 1 == sp.points.len() || i % 2 == phase)
+                        .map(|(_, &point)| point)
+                        .collect(),
+                    Change::Delete(start) => {
+                        let mut points = sp.points.clone();
+                        points.remove(start + offset);
+                        points
+                    }
+                    Change::Merge(start) => {
+                        super::fit::collapse_control_pair(model.ctx, &sp.points, start + offset)?
+                    }
                 };
-                let bits = prices.spline_bits(&simpler);
-                let plan = RenderPlan::new(model.ctx, &simpler, QUANT_ADJUST, w, h).tiled();
-                plan.bounds()?;
-                let mut trial = Trial::replacement(current, restored_trial, &plan);
-                trial.draw_pooled(&model.ctx.thread_pool, scratch, &plan, -1.0);
-                let delta = trial.delta_with(
-                    model,
-                    current,
-                    quant_field,
-                    BlockCosts::Shared(&cache),
-                    forbidden,
-                    |_| {},
-                )?;
-                let extra = bits - *incumbent_bits;
-                (delta + crate::ac_strategy::RD_LAMBDA * margin(model.distance) * extra < 0.0)
-                    .then_some((simpler, plan, bits, trial))
+                Some(evaluate(points, scratch))
             });
         // Greedy pruning accepts the first improving proposal, not the best
         // of the batch. Later trials used stale geometry after this commit.
         for (index, trial) in trials.into_iter().enumerate() {
-            let Some((simpler, proposal, bits, trial)) = trial else {
+            // A failed pair collapse ends this sweep at that position.
+            // Check for it only after giving earlier edits a chance to win.
+            let Some((simpler, proposal, bits, trial)) = trial? else {
                 continue;
             };
             trial.commit(current);
@@ -962,7 +1155,7 @@ fn prune_selected(
             *restored = None;
             return Some(index);
         }
-        None
+        Some(count)
     };
     for sp in kept {
         if sp.points.len() < 3 {
@@ -977,61 +1170,38 @@ fn prune_selected(
             if sp.points.len() < 5 {
                 break;
             }
-            let points = sp
-                .points
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| i == 0 || i + 1 == sp.points.len() || i % 2 == phase)
-                .map(|(_, &p)| p)
-                .collect();
             try_points(
                 sp,
                 &mut incumbent,
                 &mut incumbent_bits,
                 &mut restored,
-                vec![points],
+                Change::Thin(phase),
+                1,
             );
         }
         for merge in [false, true] {
             let mut i = 1;
-            while i + 1 < sp.points.len() {
-                let mut proposals = Vec::with_capacity(batch_size);
-                let mut stopped = false;
-                for index in i..(i + batch_size).min(sp.points.len() - 1) {
-                    let points = if merge {
-                        let Some(points) =
-                            super::fit::collapse_control_pair(model.ctx, &sp.points, index)
-                        else {
-                            stopped = true;
-                            break;
-                        };
-                        points
-                    } else {
-                        let mut points = sp.points.clone();
-                        points.remove(index);
-                        points
-                    };
-                    proposals.push(points);
-                }
-                let count = proposals.len();
-                if count == 0 {
-                    break;
-                }
-                if let Some(accepted) = try_points(
+            let tail = if merge { 2 } else { 1 };
+            while i + tail < sp.points.len() {
+                let count = batch_size.min(sp.points.len() - tail - i);
+                let change = if merge {
+                    Change::Merge(i)
+                } else {
+                    Change::Delete(i)
+                };
+                let Some(skipped) = try_points(
                     sp,
                     &mut incumbent,
                     &mut incumbent_bits,
                     &mut restored,
-                    proposals,
-                ) {
-                    // Earlier proposals failed; resume at the accepted index
-                    // because deletion shifted the following control into it.
-                    i += accepted;
-                } else if stopped {
+                    change,
+                    count,
+                ) else {
                     break;
-                } else {
-                    i += count;
-                }
+                };
+                // Resume at the accepted index, accounting for the shift
+                // of the next control, or skip the whole rejected batch.
+                i += skipped;
             }
         }
     }
@@ -1073,22 +1243,20 @@ fn encode_dot_plan(
     atlas
 }
 
-/// Draw the winning proposals, or replace each one with its quantized
-/// template. Each row band visits dots and signs in the supplied order.
+/// Subtract the winning lattice templates in order within each row band.
 fn draw_dots(
     ctx: &EncodingContext,
     scratch: &mut CoderScratch,
     image: &mut Image3F,
     dots: &[DotDraw<'_>],
-    replace: bool,
 ) {
     const BAND_ROWS: usize = 64;
-    const MIN_PARALLEL_DOTS: usize = 1024;
+    const MIN_PARALLEL_DOTS: usize = 384;
     let (w, h) = (image.xsize(), image.ysize());
     if ctx.thread_pool.num_threads() == 1 || dots.len() < MIN_PARALLEL_DOTS {
         let mut planes = image.all_planes_mut().map(|plane| plane.as_mut_slice());
         for dot in dots {
-            dot.draw_band(&mut planes, 0, w, ctx.add_scaled, replace);
+            dot.draw_band(&mut planes, 0, w, ctx.add_scaled);
         }
         return;
     }
@@ -1096,10 +1264,7 @@ fn draw_dots(
     let rows = bands[0][0].len() / w;
     let mut members = vec![Vec::new(); bands.len()];
     for (k, dot) in dots.iter().enumerate() {
-        let mut radius = dot.template.trial_radius;
-        if replace {
-            radius = radius.max(dot.template.radius);
-        }
+        let radius = dot.template.radius;
         let y0 = (dot.center.y - radius).max(0) as usize;
         let y1 = ((dot.center.y + radius) as usize).min(h - 1);
         for members in &mut members[y0 / rows..=y1 / rows] {
@@ -1110,36 +1275,33 @@ fn draw_dots(
     ctx.thread_pool
         .steal_for_each_mut(scratch, &mut jobs, |band, (planes, members), _| {
             for &k in members.iter() {
-                dots[k].draw_band(planes, band * rows, w, ctx.add_scaled, replace);
+                dots[k].draw_band(planes, band * rows, w, ctx.add_scaled);
             }
         });
 }
 
-/// Replace the trials with their quantized patches and price each affected
-/// block. Leave the final raster-order sum to the caller once it knows the
-/// actual cost of the winning atlas and dictionary.
-fn dot_residual_gains(
+/// Price the blocks covered by surviving templates in the committed residual.
+/// The caller sums in raster order once the atlas and dictionary costs are known.
+fn dot_residual_gains<'a>(
     model: &BlockModel,
     original: &Image3F,
-    current: &mut Image3F,
+    current: &Image3F,
     quant_field: &[f32],
     original_costs: &[Option<DotBlockCost>],
-    swaps: Vec<DotDraw<'_>>,
+    dots: impl Iterator<Item = DotDraw<'a>>,
 ) -> Vec<Vec<f32>> {
     let ctx = model.ctx;
     let (w, h) = (current.xsize(), current.ysize());
     let scratch = &mut CoderScratch::lossless();
     let blocks_w = w.div_ceil(8);
     let mut touched = vec![false; blocks_w * h.div_ceil(8)];
-    for &DotDraw { center, template } in &swaps {
+    for DotDraw { center, template } in dots {
         let x0 = (center.x - template.radius) as usize;
         let y0 = (center.y - template.radius) as usize;
         for by in y0 / 8..=(y0 + template.side - 1) / 8 {
             touched[by * blocks_w..][x0 / 8..=(x0 + template.side - 1) / 8].fill(true);
         }
     }
-    draw_dots(ctx, scratch, current, &swaps, true);
-    drop(swaps);
     const COST_BAND: usize = 64;
 
     ctx.thread_pool
@@ -1202,8 +1364,6 @@ fn prune_dot_templates(
         let groups =
             dots::group_positions(templates, idx.iter().map(|&i| (ids[i], kept[i].center)));
         let mut plan = dots::pack_dot_patches(templates, &groups, false);
-        let mut dictionary = encode_dot_dictionary(ctx, scratch, &plan.references);
-        let mut dictionary_bits = dictionary.bits_written() as f32;
         let mut atlas_bits = DOT_TEMPLATE_BITS * plan.references.len() as f32;
         // Preserve candidate order in both sums. Each template has the
         // same charge for all its placements, even when several are dropped.
@@ -1213,15 +1373,35 @@ fn prune_dot_templates(
             gains[ids[i]] += raw[i];
             total += raw[i];
         }
-        let per_dot = dictionary_bits / idx.len() as f32;
         let per_template = atlas_bits / plan.references.len() as f32;
-        let charge = |id: usize| groups[id].len() as f32 * per_dot + per_template;
+        let encode =
+            |scratch: &mut CoderScratch| encode_dot_dictionary(ctx, scratch, &plan.references);
+        let mut dictionary = None;
+        let count = idx.len() as f32;
+        // The raster-order prefix stream is an upper bound on the winning
+        // dictionary. If even free positions lose, or the upper bound pays,
+        // ordering the positions cannot change this template's fate.
+        let upper = crate::lossless::patch_dictionary_bound(&plan.references, scratch) as f32;
+        let charge_at =
+            |id: usize, bits: f32| groups[id].len() as f32 * (bits / count) + per_template;
+        let ambiguous = groups.iter().enumerate().any(|(id, group)| {
+            !group.is_empty() && gains[id] >= per_template && gains[id] < charge_at(id, upper)
+        });
+        let pruning_bits = if ambiguous || total < atlas_bits + upper {
+            dictionary
+                .get_or_insert_with(|| encode(scratch))
+                .bits_written() as f32
+        } else {
+            upper
+        };
+        let per_dot = pruning_bits / count;
+        let charge = |id: usize| charge_at(id, pruning_bits);
         let losing: Vec<usize> = idx
             .iter()
             .copied()
             .filter(|&i| gains[ids[i]] < charge(ids[i]))
             .collect();
-        let dropped = if losing.is_empty() && total < atlas_bits + dictionary_bits {
+        let dropped = if losing.is_empty() && total < atlas_bits + pruning_bits {
             &idx
         } else {
             &losing
@@ -1230,32 +1410,34 @@ fn prune_dot_templates(
             // Zero padding can help Modular prediction, so race the trimmed
             // layout only once for the final set instead of assuming it wins.
             let trimmed = dots::pack_dot_patches(templates, &groups, true);
-            // The retained dots render identically in either layout. Redraw
-            // and measure them while the two atlases and dictionary encode.
+            // Both layouts render identically. Measure the residual once
+            // while encoding the atlases and any outstanding dictionaries.
+            // Only actual bit counts enter the layout race and final gain.
+            let jobs = 3 + usize::from(dictionary.is_none());
             let (encodes, gains) = ctx.thread_pool.join(
                 || {
                     ctx.thread_pool
-                        .steal_map(scratch, 3, |job, scratch| match job {
+                        .steal_map(scratch, jobs, |job, scratch| match job {
                             0 => encode_dot_plan(ctx, scratch, &plan),
                             1 => encode_dot_plan(ctx, scratch, &trimmed),
-                            _ => encode_dot_dictionary(ctx, scratch, &trimmed.references),
+                            2 => encode_dot_dictionary(ctx, scratch, &trimmed.references),
+                            _ => encode(scratch),
                         })
                 },
                 || {
-                    let swaps = idx
-                        .iter()
-                        .map(|&i| DotDraw {
-                            center: kept[i].center,
-                            template: &templates.items[ids[i]],
-                        })
-                        .collect();
-                    dot_residual_gains(model, original, current, quant_field, original_costs, swaps)
+                    let dots = idx.iter().map(|&i| DotDraw {
+                        center: kept[i].center,
+                        template: &templates.items[ids[i]],
+                    });
+                    dot_residual_gains(model, original, current, quant_field, original_costs, dots)
                 },
             );
             let mut encodes = encodes.into_iter();
             let mut atlas = encodes.next().unwrap();
             let trimmed_atlas = encodes.next().unwrap();
             let trimmed_dictionary = encodes.next().unwrap();
+            let mut dictionary = dictionary.unwrap_or_else(|| encodes.next().unwrap());
+            let mut dictionary_bits = dictionary.bits_written() as f32;
             atlas_bits = atlas.bits_written() as f32;
             let trimmed_dictionary_bits = trimmed_dictionary.bits_written() as f32;
             let trimmed_bits = trimmed_atlas.bits_written() as f32;
@@ -1316,11 +1498,20 @@ fn prune_dot_templates(
                     continue;
                 };
                 let gain = raw[i] - delta / crate::ac_strategy::RD_LAMBDA;
-                if gain > per_dot && best.as_ref().is_none_or(|(best, _, _)| gain > *best) {
+                if gain > 0.0 && best.as_ref().is_none_or(|(best, _, _)| gain > *best) {
                     best = Some((gain, id, trial));
                 }
             }
-            let trial = if let Some((gain, id, trial)) = best {
+            // All replacements pay the same position price. Only a
+            // positive winner inside the bound needs the exact dictionary.
+            let trial = if let Some((gain, id, trial)) = best.filter(|&(gain, _, _)| {
+                gain > per_dot
+                    || gain
+                        > dictionary
+                            .get_or_insert_with(|| encode(scratch))
+                            .bits_written() as f32
+                            / count
+            }) {
                 raw[i] = gain;
                 ids[i] = id;
                 kept[i].key = templates.items[id].key;
@@ -1338,9 +1529,32 @@ fn prune_dot_templates(
     unreachable!()
 }
 
-/// Refine the first two width harmonics against the current residual. Keep
-/// the fitted mean width, color and geometry; every trial uses the decoder
-/// render and must pay for its extra coefficients in the residual RD model.
+/// Width refinement starts with a constant width. Its largest possible
+/// increase is one DC step plus two harmonics of amplitude sqrt(2) each.
+/// Five DC steps cover that sum with more than one step of rounding slack.
+/// The arc positions, sample multipliers and color channels never change.
+fn width_support(ctx: &EncodingContext, sp: &QuantizedSpline, w: usize, h: usize) -> Vec<usize> {
+    let mut wide = sp.clone();
+    wide.dct[3][0] += 5;
+    RenderPlan::new(ctx, &wide, QUANT_ADJUST, w, h)
+        .tiled()
+        .tiles
+        .into_iter()
+        .map(|tile| tile.cell)
+        .collect()
+}
+
+struct WidthSearch {
+    index: usize,
+    curve: (Vec<super::ArcSample>, f32),
+    incumbent: Option<TiledSpline>,
+    restored: Option<Trial>,
+    best: Option<(f32, QuantizedSpline, TiledSpline, Trial)>,
+}
+
+/// A pruned curve can leave a thin residual along its length. On long lines
+/// try one wider mean before fitting the first two width harmonics. Score
+/// each step with the decoder render and its token cost.
 fn refine_selected_widths(
     model: &BlockModel,
     scratch: &mut CoderScratch,
@@ -1351,72 +1565,122 @@ fn refine_selected_widths(
     forbidden: Option<&[bool]>,
 ) {
     let (w, h) = (current.xsize(), current.ysize());
-    let mut cache = vec![None; w.div_ceil(8) * h.div_ceil(8)];
-    for sp in kept {
-        if dots::is_dot(sp) {
-            continue;
-        }
-        let mut curve = None;
-        let mut incumbent = None;
-        let mut restored = None;
-        for i in 1..=2 {
-            let mut best: Option<(f32, QuantizedSpline, TiledSpline, Trial)> = None;
-            let incumbent_bits = prices.spline_bits(sp);
-            for step in [-1, 1] {
-                let mut proposal = sp.clone();
-                let Some(value) = proposal.dct[3][i].checked_add(step) else {
-                    continue;
-                };
-                proposal.dct[3][i] = value;
-                let dc = proposal.dct[3][0] as f32;
-                let swing = std::f32::consts::SQRT_2
-                    * proposal.dct[3][1..]
-                        .iter()
-                        .map(|x| x.unsigned_abs() as f32)
-                        .sum::<f32>();
-                // Bound every arc sample, including those between DCT knots.
-                // Units are the format's quantized sigma lattice.
-                if dc - swing < 0.5 || dc + swing > 12.0 {
-                    continue;
+    let pool = &model.ctx.thread_pool;
+    let mut cache = vec![OnceLock::new(); w.div_ceil(8) * h.div_ceil(8)];
+    let can_batch = pool.num_threads() > 1
+        && kept.len() >= 4
+        && kept.iter().all(|sp| {
+            !dots::is_dot(sp)
+                && (1..=12).contains(&sp.dct[3][0])
+                && sp.dct[3][1..].iter().all(|&v| v == 0)
+        });
+    let batches = if can_batch {
+        let cells = pool.steal_map(scratch, kept.len(), |i, _| {
+            width_support(model.ctx, &kept[i], w, h)
+        });
+        schedule_tiles(kept.len(), cache.len(), |i| cells[i].iter().copied())
+    } else {
+        (0..kept.len()).map(|i| vec![i]).collect()
+    };
+
+    let mut states = Vec::new();
+    for batch in batches {
+        states.clear();
+        states.extend(
+            batch
+                .into_iter()
+                .filter(|&index| !dots::is_dot(&kept[index]))
+                .map(|index| WidthSearch {
+                    index,
+                    curve: sample_curve(&kept[index].points),
+                    incumbent: None,
+                    restored: None,
+                    best: None,
+                }),
+        );
+        // Use the pool once per coefficient. A lone curve can still split a
+        // large render across workers, as in the serial sweep.
+        let parallel = states.len() > 1;
+        let draw =
+            |trial: &mut Trial, plan: &TiledSpline, sign: f32, scratch: &mut CoderScratch| {
+                if parallel {
+                    trial.draw(plan, sign);
+                } else {
+                    trial.draw_pooled(pool, scratch, plan, sign);
                 }
-                // Some widths admit no harmonic step. Build their geometry
-                // and restored pixels only after a proposal clears the bound.
-                let curve = curve.get_or_insert_with(|| sample_curve(&sp.points));
-                let plan =
-                    RenderPlan::from_curve(model.ctx, &proposal, QUANT_ADJUST, w, h, curve).tiled();
-                if plan.bounds().is_none() {
-                    continue;
+            };
+        for i in 0..=2 {
+            pool.steal_for_each_mut(scratch, &mut states, |_, state, scratch| {
+                let curve = &state.curve;
+                if i == 0 && curve.1 < MIN_MEAN_WIDTH_ARC {
+                    return;
                 }
-                let restored = restored.get_or_insert_with(|| {
-                    let plan = incumbent.get_or_insert_with(|| {
-                        RenderPlan::from_curve(model.ctx, sp, QUANT_ADJUST, w, h, curve).tiled()
+                let sp = &kept[state.index];
+                let mut best = None;
+                let incumbent_bits = prices.spline_bits(sp);
+                let steps: &[i32] = if i == 0 { &[1] } else { &[-1, 1] };
+                for &step in steps {
+                    let mut proposal = sp.clone();
+                    let Some(value) = proposal.dct[3][i].checked_add(step) else {
+                        continue;
+                    };
+                    proposal.dct[3][i] = value;
+                    let dc = proposal.dct[3][0] as f32;
+                    let swing = std::f32::consts::SQRT_2
+                        * proposal.dct[3][1..]
+                            .iter()
+                            .map(|x| x.unsigned_abs() as f32)
+                            .sum::<f32>();
+                    // Bound every arc sample, including those between DCT knots.
+                    // Units are the format's quantized sigma lattice.
+                    if dc - swing < 0.5 || dc + swing > 12.0 {
+                        continue;
+                    }
+                    let plan =
+                        RenderPlan::from_curve(model.ctx, &proposal, QUANT_ADJUST, w, h, curve)
+                            .tiled();
+                    if plan.bounds().is_none() {
+                        continue;
+                    }
+                    let restored = state.restored.get_or_insert_with(|| {
+                        let plan = state.incumbent.get_or_insert_with(|| {
+                            RenderPlan::from_curve(model.ctx, sp, QUANT_ADJUST, w, h, curve).tiled()
+                        });
+                        let mut trial = Trial::new(current, &[plan]);
+                        draw(&mut trial, plan, 1.0, scratch);
+                        trial
                     });
-                    cache_blocks(model, current, quant_field, &mut cache, plan);
-                    let mut trial = Trial::new(current, &[plan]);
-                    trial.draw_pooled(&model.ctx.thread_pool, scratch, plan, 1.0);
-                    trial
-                });
-                cache_blocks(model, current, quant_field, &mut cache, &plan);
-                let mut trial = Trial::replacement(current, restored, &plan);
-                trial.draw_pooled(&model.ctx.thread_pool, scratch, &plan, -1.0);
-                let Some(delta) = trial.delta(model, current, quant_field, &cache, forbidden)
-                else {
-                    continue;
-                };
-                let bits = prices.spline_bits(&proposal) - incumbent_bits;
-                let delta = delta + crate::ac_strategy::RD_LAMBDA * margin(model.distance) * bits;
-                if delta < -1e-6 && best.as_ref().is_none_or(|(d, _, _, _)| delta < *d) {
-                    best = Some((delta, proposal, plan, trial));
+                    let mut trial = Trial::replacement(current, restored, &plan);
+                    draw(&mut trial, &plan, -1.0, scratch);
+                    let Some(delta) = trial.delta_with(
+                        model,
+                        current,
+                        quant_field,
+                        BlockCosts::Shared(&cache),
+                        forbidden,
+                        |_| {},
+                    ) else {
+                        continue;
+                    };
+                    let bits = prices.spline_bits(&proposal) - incumbent_bits;
+                    let delta =
+                        delta + crate::ac_strategy::RD_LAMBDA * margin(model.distance) * bits;
+                    if delta < -1e-6 && best.as_ref().is_none_or(|(d, _, _, _)| delta < *d) {
+                        best = Some((delta, proposal, plan, trial));
+                    }
                 }
-            }
-            if let Some((_, proposal, plan, trial)) = best {
-                trial.commit(current);
-                for block in &trial.blocks {
-                    cache[block.cell] = None;
+                state.best = best;
+            });
+            for state in &mut states {
+                if let Some((_, proposal, plan, trial)) = state.best.take() {
+                    trial.commit(current);
+                    for block in &trial.blocks {
+                        cache[block.cell] = OnceLock::new();
+                    }
+                    kept[state.index] = proposal;
+                    state.incumbent = Some(plan);
+                    state.restored = None;
                 }
-                *sp = proposal;
-                incumbent = Some(plan);
-                restored = None;
             }
         }
     }
@@ -1737,8 +2001,9 @@ fn dot_blocks((x0, y0, x1, y1): PixelBox, stride: usize) -> impl Iterator<Item =
     (y0 / 8..y1 / 8 + 1).flat_map(move |by| by * stride + x0 / 8..by * stride + x1 / 8 + 1)
 }
 
+// Only the radius varies across concentric trials. Rebuild the rectangle
+// from the template instead of keeping four coordinates per alternative.
 struct DotAlternative {
-    bounds: PixelBox,
     template: usize,
     delta: Option<f32>,
 }
@@ -1752,6 +2017,15 @@ struct PreparedDot {
     winner: Option<(f32, usize)>,
 }
 
+fn dot_bounds(center: Point<i32>, radius: i32, w: usize, h: usize) -> PixelBox {
+    (
+        (center.x - radius).max(0) as usize,
+        (center.y - radius).max(0) as usize,
+        ((center.x + radius) as usize).min(w - 1),
+        ((center.y + radius) as usize).min(h - 1),
+    )
+}
+
 impl PreparedDot {
     fn new(
         index: usize,
@@ -1761,28 +2035,14 @@ impl PreparedDot {
         h: usize,
     ) -> Self {
         debug_assert!(!candidate.alts.is_empty());
-        let mut bounds = (w, h, 0, 0);
+        let mut radius = 0;
         let alts = candidate
             .alts
             .iter()
             .map(|&key| {
                 let template = dot_templates.index(key);
-                let radius = dot_templates.items[template].trial_radius;
-                let center = candidate.center;
-                let b = (
-                    (center.x - radius).max(0) as usize,
-                    (center.y - radius).max(0) as usize,
-                    ((center.x + radius) as usize).min(w - 1),
-                    ((center.y + radius) as usize).min(h - 1),
-                );
-                bounds = (
-                    bounds.0.min(b.0),
-                    bounds.1.min(b.1),
-                    bounds.2.max(b.2),
-                    bounds.3.max(b.3),
-                );
+                radius = radius.max(dot_templates.items[template].radius);
                 DotAlternative {
-                    bounds: b,
                     template,
                     delta: None,
                 }
@@ -1790,7 +2050,7 @@ impl PreparedDot {
             .collect();
         Self {
             index,
-            bounds,
+            bounds: dot_bounds(candidate.center, radius, w, h),
             alts,
             terms: Box::default(),
             first: None,
@@ -1853,17 +2113,21 @@ pub(super) fn select_dots(
     // Price each polarity's positions independently. Extra dark proposals
     // must not make existing bright dots look cheaper in the first pass.
     let dot_start = n_dots.map(|n| {
-        dirty_log2f((w * h) as f32 / n.max(1) as f32).clamp(4.0, 16.0) + DOT_POSITION_BITS
+        // Dense fields can amortize placements across many dots. Use the
+        // density estimate alone during search. Pruning still charges the
+        // encoded dictionary and atlas before committing the residual.
+        let position = dirty_log2f((w * h) as f32 / n.max(1) as f32).clamp(4.0, 16.0);
+        if dots::dense(n, w, h) {
+            position
+        } else {
+            position + SPARSE_DOT_OVERHEAD
+        }
     });
-    const KEY_CHUNK: usize = 4096;
-    let keys: Vec<_> = ctx
-        .thread_pool
-        .steal_map(scratch, candidates.len().div_ceil(KEY_CHUNK), |chunk, _| {
-            candidates[chunk * KEY_CHUNK..]
-                .iter()
-                .take(KEY_CHUNK)
-                .flat_map(|c| c.alts.iter().copied())
-                .collect::<BTreeSet<_>>()
+    let key_chunk = if pool.num_threads() > 1 { 1024 } else { 4096 };
+    let keys: Vec<_> = pool
+        .steal_map(scratch, candidates.len().div_ceil(key_chunk), |chunk, _| {
+            let start = chunk * key_chunk;
+            dots::template_keys(&candidates[start..(start + key_chunk).min(candidates.len())])
         })
         .into_iter()
         .flatten()
@@ -1878,6 +2142,14 @@ pub(super) fn select_dots(
     let first_dot_price = dot_start.map(|bits| bits + DOT_FIRST_PASS_TEMPLATE_BITS);
 
     let templates = &dot_templates.items;
+    let bounds_of = |index: usize, alt: &DotAlternative| {
+        dot_bounds(
+            candidates[index].center,
+            templates[alt.template].radius,
+            w,
+            h,
+        )
+    };
     let prepared = pool.steal_map(scratch, candidates.len(), |i, _| {
         PreparedDot::new(i, &candidates[i], &dot_templates, w, h)
     });
@@ -1900,11 +2172,13 @@ pub(super) fn select_dots(
             }
         }
     });
-    drop(next_free);
+
     // Dirty tracks draws in the current pass. Changed below tracks a
     // different choice between passes, which invalidates saved deltas.
     let mut dirty = vec![false; cells];
-    let mut current = xyb.clone();
+    // A sparse frame often has candidates but no winners. Borrow the source
+    // through the first successful batch, including all rejected trials.
+    let mut current = std::borrow::Cow::Borrowed(&*xyb);
     let mut counts = vec![0usize; keys.len()];
     let mut total = [0usize; 2];
     let mut changed = vec![false; cells];
@@ -1915,22 +2189,26 @@ pub(super) fn select_dots(
     let mut draws = Vec::new();
     for pass in 0..2 {
         if pass == 1 {
-            let mut bands = current.row_bands_mut(h.div_ceil(64));
-            let stride = bands[0][0].len();
-            pool.steal_for_each_mut(scratch, &mut bands, |band, planes, _| {
-                for (c, plane) in planes.iter_mut().enumerate() {
-                    plane.copy_from_slice(&xyb.plane_data(c)[band * stride..][..plane.len()]);
-                }
-            });
-            dirty.fill(false);
-            if total != [0, 0] {
-                for (i, &key) in keys.iter().enumerate() {
-                    let dark = usize::from(key.0 < 0);
-                    let n = counts[i].max(1) as f32;
-                    let template =
-                        dirty_log2f(total[dark].max(1) as f32 / n) + DOT_TEMPLATE_BITS / n;
-                    dot_prices[i] = dot_start[dark] + template;
-                }
+            // With no first-pass placements, neither prices nor pixels
+            // change. Replaying the same scores cannot admit a dot.
+            if total == [0, 0] {
+                return None;
+            }
+            if let std::borrow::Cow::Owned(owned) = &mut current {
+                let mut bands = owned.row_bands_mut(h.div_ceil(64));
+                let stride = bands[0][0].len();
+                pool.steal_for_each_mut(scratch, &mut bands, |band, planes, _| {
+                    for (c, plane) in planes.iter_mut().enumerate() {
+                        plane.copy_from_slice(&xyb.plane_data(c)[band * stride..][..plane.len()]);
+                    }
+                });
+                dirty.fill(false);
+            }
+            for (i, &key) in keys.iter().enumerate() {
+                let dark = usize::from(key.0 < 0);
+                let n = counts[i].max(1) as f32;
+                let template = dirty_log2f(total[dark].max(1) as f32 / n) + DOT_TEMPLATE_BITS / n;
+                dot_prices[i] = dot_start[dark] + template;
             }
         }
         for (level, batch) in levels.iter_mut().enumerate() {
@@ -1938,36 +2216,60 @@ pub(super) fn select_dots(
             // can always be reused and it needs no per-tile storage.
             let needs_update =
                 |b| pass == 0 || (level != 0 && dot_blocks(b, blocks_w).any(|cell| changed[cell]));
-            let mut chunks: Vec<_> = batch.chunks_mut(8).collect();
+            // Levels shrink as overlapping placements are resolved. Leave
+            // enough small jobs for workers to share the last heavy trials.
+            let chunk_size = if pool.num_threads() == 1 {
+                8
+            } else {
+                (batch.len() / (8 * pool.num_threads())).clamp(1, 4)
+            };
+            let mut chunks: Vec<_> = batch.chunks_mut(chunk_size).collect();
             pool.steal_for_each_mut(scratch, &mut chunks, |_, chunk, _| {
                 let mut costs = DotCosts::default();
                 let mut window = DotWindow::default();
                 for dot in chunk.iter_mut() {
-                    costs.clear();
-                    let update = needs_update(dot.bounds);
-                    if update {
-                        window.fill(dot.bounds, |bx, by| {
-                            let cell = by * blocks_w + bx;
-                            if dirty[cell] {
-                                model.block_cost(&current, bx, by, quant_field[cell])
-                            } else {
-                                original_costs[cell].unwrap()
+                    // Cached deltas can be repriced without walking the
+                    // template rectangles or indexing per-block terms.
+                    if !needs_update(dot.bounds) {
+                        let mut best = None;
+                        for (i, a) in dot.alts.iter().enumerate() {
+                            if let Some(delta) = a.delta {
+                                let score = delta + lambda * dot_prices[a.template];
+                                if best.is_none_or(|(previous, _)| score < previous) {
+                                    best = Some((score, i));
+                                }
                             }
-                        });
+                        }
+                        dot.winner = best.filter(|&(score, _)| score < 0.0);
+                        continue;
                     }
+                    costs.clear();
+                    window.fill(&current, dot.bounds, |bx, by| {
+                        let cell = by * blocks_w + bx;
+                        if dirty[cell] {
+                            model.block_cost(&current, bx, by, quant_field[cell])
+                        } else {
+                            original_costs[cell].unwrap()
+                        }
+                    });
                     let candidate = &candidates[dot.index];
                     let floor = dot_start[usize::from(candidate.alts[0].0 < 0)];
                     let mut best: Option<(f32, usize)> = None;
                     if pass == 0 && level != 0 && dot_tile_count(dot.bounds) > 1 {
-                        let len = dot.alts.iter().map(|a| dot_tile_count(a.bounds)).sum();
+                        let len = dot
+                            .alts
+                            .iter()
+                            .map(|a| dot_tile_count(bounds_of(dot.index, a)))
+                            .sum();
                         dot.terms = vec![f32::NAN; len].into_boxed_slice();
                     }
                     let mut offset = 0;
                     let mut last_bounds = None;
                     let mut saving = None;
                     for (i, a) in dot.alts.iter_mut().enumerate() {
+                        let bounds = bounds_of(dot.index, a);
                         let start = offset;
-                        offset += dot_tile_count(a.bounds);
+                        offset += dot_tile_count(bounds);
                         let bits = dot_prices[a.template];
                         // A forbidden alternative stays excluded on repricing.
                         // Keep the first score if no earlier changed choice can
@@ -1977,10 +2279,10 @@ pub(super) fn select_dots(
                         }
                         // Adjacent colors often span the same rectangle.
                         // Check it once, including the bound for both gates.
-                        if update && last_bounds != Some(a.bounds) {
-                            last_bounds = Some(a.bounds);
+                        if last_bounds != Some(bounds) {
+                            last_bounds = Some(bounds);
                             saving =
-                                needs_update(a.bounds).then(|| dot_saving_bound(a.bounds, &window));
+                                needs_update(bounds).then(|| dot_saving_bound(bounds, &window));
                         }
                         if let Some(saving) = saving {
                             if pass == 1
@@ -2010,7 +2312,7 @@ pub(super) fn select_dots(
                                     &window,
                                     forbidden,
                                     &templates[a.template],
-                                    a.bounds,
+                                    bounds,
                                     candidate.center,
                                     &mut costs,
                                     terms,
@@ -2040,25 +2342,36 @@ pub(super) fn select_dots(
                     }
                 } else if dot.first != choice {
                     for i in dot.first.into_iter().chain(choice) {
-                        for cell in dot_blocks(dot.alts[i].bounds, blocks_w) {
+                        for cell in dot_blocks(bounds_of(dot.index, &dot.alts[i]), blocks_w) {
                             changed[cell] = true;
                         }
                     }
                 }
                 if let Some(i) = choice {
                     let a = &dot.alts[i];
+                    let bounds = bounds_of(dot.index, a);
+                    // No later trial can read a last visitor's pixels.
+                    // Its placement still participates in the price update.
+                    if pass == 0
+                        && dot_blocks(bounds, blocks_w).all(|cell| next_free[cell] == level + 1)
+                    {
+                        continue;
+                    }
                     draws.push(DotDraw {
                         center: candidates[dot.index].center,
                         template: &templates[a.template],
                     });
-                    for cell in dot_blocks(a.bounds, blocks_w) {
+                    for cell in dot_blocks(bounds, blocks_w) {
                         dirty[cell] = true;
                     }
                 }
             }
-            draw_dots(ctx, scratch, &mut current, &draws, false);
+            if !draws.is_empty() {
+                draw_dots(ctx, scratch, current.to_mut(), &draws);
+            }
         }
     }
+    drop(next_free);
     // Restore candidate order before summing any floating-point gains,
     // trying replacement templates, or writing the accepted splines.
     let mut selected = vec![None; candidates.len()];
@@ -2081,11 +2394,14 @@ pub(super) fn select_dots(
             kept_candidates.push(index);
         }
     }
+    if kept.is_empty() {
+        return None;
+    }
     let (gain_bits, dot_encoding) = prune_dot_templates(
         &model,
         scratch,
         xyb,
-        &mut current,
+        current.to_mut(),
         quant_field,
         kept,
         &mut kept_raw,
@@ -2099,7 +2415,7 @@ pub(super) fn select_dots(
     if gain_bits < MIN_TOTAL_GAIN_BITS {
         return None;
     }
-    *xyb = current;
+    *xyb = current.into_owned();
     Some(encoding)
 }
 
@@ -2107,25 +2423,39 @@ pub(super) fn select_dots(
 /// alternative, including faint tails, so each tile sees exactly the greedy
 /// input order. A level can be split to bound the live trial pixels.
 fn schedule_splines(prepared: &[Vec<TiledSpline>], cells: usize) -> Vec<Vec<usize>> {
+    schedule_tiles(prepared.len(), cells, |i| {
+        prepared[i]
+            .iter()
+            .flat_map(|p| p.tiles.iter().map(|tile| tile.cell))
+    })
+}
+
+/// Preserve input order on every shared cell. The iterator must enumerate
+/// the full support of every alternative a job might draw.
+fn schedule_tiles<I: Iterator<Item = usize>>(
+    len: usize,
+    cells: usize,
+    tiles: impl Fn(usize) -> I,
+) -> Vec<Vec<usize>> {
     let mut next_free = vec![0; cells];
-    let mut levels = Vec::<Vec<usize>>::new();
-    for (i, plans) in prepared.iter().enumerate() {
-        let tiles = || plans.iter().flat_map(|p| &p.tiles);
-        let level = tiles().map(|t| next_free[t.cell]).max().unwrap_or(0);
+    let mut levels = Vec::<Vec<(usize, usize)>>::new();
+    for i in 0..len {
+        let level = tiles(i).map(|cell| next_free[cell]).max().unwrap_or(0);
         if level == levels.len() {
             levels.push(Vec::new());
         }
-        levels[level].push(i);
-        for tile in tiles() {
-            next_free[tile.cell] = level + 1;
+        let mut size = 0;
+        for cell in tiles(i) {
+            next_free[cell] = level + 1;
+            size += 1;
         }
+        levels[level].push((i, size));
     }
     let mut batches = Vec::new();
     for level in levels {
         let mut batch = Vec::new();
         let mut size = 0;
-        for i in level {
-            let tiles: usize = prepared[i].iter().map(|p| p.tiles.len()).sum();
+        for (i, tiles) in level {
             if !batch.is_empty() && size + tiles > MAX_BATCH_TILES {
                 batches.push(std::mem::take(&mut batch));
                 size = 0;
@@ -2136,6 +2466,21 @@ fn schedule_splines(prepared: &[Vec<TiledSpline>], cells: usize) -> Vec<Vec<usiz
         batches.push(batch);
     }
     batches
+}
+
+/// Alternative colors on the same curve and width can share spatial weights.
+fn color_groups<'a>(
+    candidate: &'a Candidate,
+    plans: &'a [TiledSpline],
+) -> impl Iterator<Item = &'a [TiledSpline]> {
+    candidate
+        .alts
+        .chunk_by(|a, b| a.points == b.points && a.dct[3] == b.dct[3])
+        .scan(plans, |rest, alts| {
+            let (group, tail) = rest.split_at(alts.len());
+            *rest = tail;
+            Some(group)
+        })
 }
 
 /// Subtracts the accepted splines from `xyb` and returns them.
@@ -2182,9 +2527,12 @@ pub(super) fn rd_select(
         score: SplineScore,
         trial: Trial,
     }
-    let evaluate = |plan: &TiledSpline, current: &Image3F, cache: &[OnceLock<(f32, f32)>]| {
+    let evaluate = |plan: &TiledSpline,
+                    current: &Image3F,
+                    cache: &[OnceLock<(f32, f32)>],
+                    weights: Option<&RenderWeights>| {
         plan.bounds()?;
-        let mut trial = Trial::drawn(current, plan);
+        let mut trial = Trial::drawn_with(current, plan, weights);
         let mut terms = Vec::with_capacity(plan.tiles.len());
         let delta = trial.delta_with(
             &model,
@@ -2215,14 +2563,60 @@ pub(super) fn rd_select(
     } else {
         schedule_splines(&prepared, block_cache.len())
     };
+    let mut weights = RenderWeights::default();
     for batch in &batches {
-        let jobs: Vec<_> = batch.iter().flat_map(|&i| &prepared[i]).collect();
-        let mut evaluations = ctx
-            .thread_pool
-            .steal_map(scratch, jobs.len(), |job, _| {
-                evaluate(jobs[job], &current, &block_cache)
-            })
-            .into_iter();
+        let mut evaluations = if ctx.thread_pool.num_threads() == 1 {
+            // In serial order, evaluate adjacent colors while their common
+            // weights are hot. Keep distinct sample windows and RD terms.
+            let i = batch[0];
+            let mut results = Vec::with_capacity(prepared[i].len());
+            for group in color_groups(&candidates[i], &prepared[i]) {
+                let shared = (group.len() > 1 && weights.prepare(group)).then_some(&weights);
+                results.extend(
+                    group
+                        .iter()
+                        .map(|plan| evaluate(plan, &current, &block_cache, shared)),
+                );
+            }
+            results
+        } else {
+            let pool = &ctx.thread_pool;
+            let groups: Vec<_> = batch
+                .iter()
+                .flat_map(|&i| color_groups(&candidates[i], &prepared[i]))
+                .collect();
+            if groups.len() >= pool.num_threads() * 2 {
+                // Schedule large groups first, but write into disjoint slices
+                // in the original candidate and alternative order.
+                let count = groups.iter().map(|g| g.len()).sum();
+                let mut results = Vec::with_capacity(count);
+                results.resize_with(count, || None);
+                let mut rest = &mut results[..];
+                let mut jobs = Vec::with_capacity(groups.len());
+                for group in groups {
+                    let tiles = group.iter().map(|p| p.tiles.len()).sum::<usize>();
+                    let (out, tail) = rest.split_at_mut(group.len());
+                    jobs.push((tiles, group, out));
+                    rest = tail;
+                }
+                jobs.sort_unstable_by_key(|job| std::cmp::Reverse(job.0));
+                pool.steal_for_each_mut(scratch, &mut jobs, |_, (_, group, out), _| {
+                    let mut weights = RenderWeights::default();
+                    let shared = (group.len() > 1 && weights.prepare(group)).then_some(&weights);
+                    for (slot, plan) in out.iter_mut().zip(group.iter()) {
+                        *slot = evaluate(plan, &current, &block_cache, shared);
+                    }
+                });
+                results
+            } else {
+                // Small batches need the parallelism of individual alternatives.
+                let jobs: Vec<_> = groups.into_iter().flatten().collect();
+                pool.steal_map(scratch, jobs.len(), |job, _| {
+                    evaluate(jobs[job], &current, &block_cache, None)
+                })
+            }
+        }
+        .into_iter();
         for &i in batch {
             let candidate = &candidates[i];
             let mut best = None;
@@ -2248,6 +2642,7 @@ pub(super) fn rd_select(
             }
         }
     }
+    drop(weights);
     for c in 0..3 {
         for y in 0..h {
             current
@@ -2307,6 +2702,8 @@ pub(super) fn rd_select(
                 }
             }
         }
+        let batch_is_parallel = batch.len() > 1;
+        let mut accepted_plans = Vec::new();
         for i in batch {
             let candidate = &candidates[i];
             let plans = &prepared[i];
@@ -2330,11 +2727,27 @@ pub(super) fn rd_select(
             }
             if let Some((j, index)) = accepted {
                 let plan = &plans[index];
-                Trial::drawn(&current, plan).commit(&mut current);
+                if batch_is_parallel {
+                    accepted_plans.push(plan);
+                } else {
+                    Trial::drawn(&current, plan).commit(&mut current);
+                }
                 for tile in &plan.tiles {
                     block_cache[tile.cell] = OnceLock::new();
                 }
                 winners[i] = Some((j, index));
+            }
+        }
+        // Every winner in a batch writes disjoint cells. Draw them against
+        // the same image, then commit in candidate order.
+        if !accepted_plans.is_empty() {
+            let ready = ctx
+                .thread_pool
+                .steal_map(scratch, accepted_plans.len(), |i, _| {
+                    Trial::drawn(&current, accepted_plans[i])
+                });
+            for trial in ready {
+                trial.commit(&mut current);
             }
         }
     }
@@ -2435,8 +2848,9 @@ mod tests {
             for a in &dot.alts {
                 let plan =
                     RenderPlan::dot(&ctx, p, templates.items[a.template].clone(), w, h).tiled();
-                assert_eq!(plan.bounds(), Some(a.bounds));
-                assert!(dot_blocks(a.bounds, stride).eq(plan.tiles.iter().map(|t| t.cell)));
+                let bounds = dot_bounds(p, templates.items[a.template].radius, w, h);
+                assert_eq!(plan.bounds(), Some(bounds));
+                assert!(dot_blocks(bounds, stride).eq(plan.tiles.iter().map(|t| t.cell)));
                 for tile in &plan.tiles {
                     let visits = &mut expected[tile.cell];
                     if visits.last() != Some(&i) {
@@ -2464,7 +2878,7 @@ mod tests {
     }
 
     #[test]
-    fn dot_bands_match_serial_draws_and_quantized_swaps() {
+    fn dot_bands_match_serial_lattice_draws() {
         let ctx = EncodingContext::new(
             Speed::Slow,
             crate::Arbiter::Ssimulacra2,
@@ -2484,29 +2898,80 @@ mod tests {
                 template: &template,
             });
         }
-        let check = |a: &Image3F, b: &Image3F| {
-            for c in 0..3 {
-                assert!(
-                    a.plane_data(c)
-                        .iter()
-                        .zip(b.plane_data(c))
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
-                );
-            }
-        };
         let mut scratch = CoderScratch::default();
         for dot in &draws {
             RenderPlan::dot(&ctx, dot.center, template.clone(), w, h).draw(&mut expected, -1.0);
         }
-        draw_dots(&ctx, &mut scratch, &mut actual, &draws, false);
-        check(&actual, &expected);
-        for dot in &draws {
-            RenderPlan::dot(&ctx, dot.center, template.clone(), w, h).draw(&mut expected, 1.0);
-            RenderPlan::quantized_dot(&ctx, dot.center, template.clone(), w, h)
-                .draw(&mut expected, -1.0);
+        draw_dots(&ctx, &mut scratch, &mut actual, &draws);
+        for c in 0..3 {
+            assert!(
+                actual
+                    .plane_data(c)
+                    .iter()
+                    .zip(expected.plane_data(c))
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
         }
-        draw_dots(&ctx, &mut scratch, &mut actual, &draws, true);
-        check(&actual, &expected);
+    }
+
+    #[test]
+    fn dot_pruning_uses_exact_dictionary_at_the_break_even_point() {
+        let ctx = EncodingContext::new(
+            Speed::Slow,
+            crate::Arbiter::Ssimulacra2,
+            XybMatrix::SPEC,
+            2.0,
+            4,
+        );
+        let model = BlockModel::new(&ctx, 2.0);
+        let mut scratch = CoderScratch::default();
+        let key = (4, 16, 0, 0);
+        let templates = dots::DotTemplates::new([dots::DotTemplate::new(ctx.spline_kernels, key)]);
+        let selected: Vec<_> = (0..128)
+            .map(|i| dots::Dot {
+                center: Point::new(8 + ((i * 167) % 239), 8 + ((i * 47) % 113)),
+                key,
+            })
+            .collect();
+        let candidates: Vec<_> = selected
+            .iter()
+            .map(|d| dots::DotCandidate {
+                center: d.center,
+                alts: vec![key],
+            })
+            .collect();
+        let groups = dots::group_positions(&templates, selected.iter().map(|d| (0, d.center)));
+        let plan = dots::pack_dot_patches(&templates, &groups, false);
+        let exact = encode_dot_dictionary(&ctx, &mut scratch, &plan.references).bits_written();
+        let upper = crate::lossless::patch_dictionary_bound(&plan.references, &mut scratch);
+        assert!(exact < upper);
+        // A power-of-two count makes the per-dot split and sum exact.
+        let threshold = DOT_TEMPLATE_BITS + exact as f32;
+        let original = Image3F::new(256, 128);
+        let quant = vec![8.0; 32 * 16];
+        let indices: Vec<_> = (0..selected.len()).collect();
+        for (gain, expected) in [
+            (threshold - 1.0, false),
+            (threshold, true),
+            (DOT_TEMPLATE_BITS + upper as f32, true),
+        ] {
+            let mut raw = vec![gain / selected.len() as f32; selected.len()];
+            let (_, encoding) = prune_dot_templates(
+                &model,
+                &mut scratch,
+                &original,
+                &mut original.clone(),
+                &quant,
+                selected.clone(),
+                &mut raw,
+                &candidates,
+                &indices,
+                None,
+                &templates,
+                &[],
+            );
+            assert_eq!(encoding.is_some(), expected, "gain {gain}");
+        }
     }
 
     #[test]
@@ -2629,7 +3094,7 @@ mod tests {
                 }
                 // The committed residual must match the chosen decoder templates.
                 for sp in &kept {
-                    RenderPlan::quantized_dot(
+                    RenderPlan::dot(
                         &ctx,
                         sp.center,
                         templates.items[templates.index(sp.key)].clone(),
@@ -2816,6 +3281,162 @@ mod tests {
                 let actual = score.rescore(&plan, &model, &current, &quant, &cache, mask, &changed);
                 assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
                 assert_eq!(actual.is_none(), mask.is_some() && cell == edge);
+            }
+        }
+    }
+
+    #[test]
+    fn width_support_covers_every_reachable_trial() {
+        let ctx = EncodingContext::default();
+        let (w, h) = (181, 73);
+        let mut line = QuantizedSpline {
+            points: vec![
+                Point::new(0, 1),
+                Point::new(30, 52),
+                Point::new(91, 16),
+                Point::new(180, 71),
+            ],
+            dct: [[0; 32]; 4],
+        };
+        for &(dc_color, ac_color) in &[(1, 0), (9, -7)] {
+            line.dct[1][0] = dc_color;
+            line.dct[2][5] = ac_color;
+            for dc in 1..=12 {
+                line.dct[3][0] = dc;
+                let support = width_support(&ctx, &line, w, h);
+                for mean in dc..=dc + 1 {
+                    for a in -1i32..=1 {
+                        for b in -1i32..=1 {
+                            let swing = std::f32::consts::SQRT_2 * (a.abs() + b.abs()) as f32;
+                            if (mean as f32) - swing < 0.5 || mean as f32 + swing > 12.0 {
+                                continue;
+                            }
+                            let mut trial = line.clone();
+                            trial.dct[3][..3].copy_from_slice(&[mean, a, b]);
+                            let plan = RenderPlan::new(&ctx, &trial, QUANT_ADJUST, w, h).tiled();
+                            assert!(
+                                plan.tiles
+                                    .iter()
+                                    .all(|t| support.binary_search(&t.cell).is_ok()),
+                                "width {dc} -> [{mean}, {a}, {b}]"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_refinement_matches_serial_on_overlapping_curves() {
+        let (w, h) = (521usize, 131usize);
+        let ctx = EncodingContext::default();
+        let mut residual = Image3F::new(w, h);
+        let mut narrow = Vec::new();
+        for y in [2, 42, 81, 127, 45, 80] {
+            let mut line = QuantizedSpline {
+                points: (0..=8).map(|i| Point::new(i * 65, y + (i % 3))).collect(),
+                dct: [[0; 32]; 4],
+            };
+            line.dct[1][0] = 15;
+            line.dct[3][0] = 5;
+            render_spline(&ctx, &line, QUANT_ADJUST, &mut residual, 1.0);
+            line.dct[3][0] -= 1;
+            render_spline(&ctx, &line, QUANT_ADJUST, &mut residual, -1.0);
+            narrow.push(line);
+        }
+        let quant = vec![8.0; w.div_ceil(8) * h.div_ceil(8)];
+        let mut protected = vec![false; quant.len()];
+        protected[0] = true;
+        *protected.last_mut().unwrap() = true;
+        let refine = |threads| {
+            let ctx = EncodingContext::new(
+                Speed::Slow,
+                crate::Arbiter::Ssimulacra2,
+                XybMatrix::SPEC,
+                3.0,
+                threads,
+            );
+            let mut scratch = CoderScratch::default();
+            let model = BlockModel::new(&ctx, 2.0);
+            let mut image = residual.clone();
+            let mut lines = narrow.clone();
+            let prices = CostModel::prior(1.0);
+            prune_selected(
+                &model,
+                &mut scratch,
+                &mut image,
+                &quant,
+                &mut lines,
+                &prices,
+                Some(&protected),
+            );
+            refine_selected_widths(
+                &model,
+                &mut scratch,
+                &mut image,
+                &quant,
+                &mut lines,
+                &prices,
+                Some(&protected),
+            );
+            (lines, image)
+        };
+        let (serial, reference) = refine(1);
+        assert!(serial.iter().any(|line| line.dct[3][0] == 5));
+        for threads in [2, 6] {
+            let (parallel, actual) = refine(threads);
+            for (a, b) in serial.iter().zip(&parallel) {
+                assert_eq!(a.points, b.points);
+                assert_eq!(a.dct, b.dct);
+            }
+            for c in 0..3 {
+                assert!(
+                    reference
+                        .plane_data(c)
+                        .iter()
+                        .zip(actual.plane_data(c))
+                        .all(|(&a, &b)| a.to_bits() == b.to_bits())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mean_width_trial_recovers_a_wider_line_and_respects_protected_blocks() {
+        let ctx = EncodingContext::default();
+        let (w, h) = (321usize, 56usize);
+        let mut line = QuantizedSpline {
+            points: vec![Point::new(8, 24), Point::new(310, 24)],
+            dct: [[0; 32]; 4],
+        };
+        line.dct[1][0] = 18;
+        line.dct[3][0] = 4;
+        let mut narrow = line.clone();
+        narrow.dct[3][0] -= 1;
+        let mut residual = Image3F::new(w, h);
+        render_spline(&ctx, &line, QUANT_ADJUST, &mut residual, 1.0);
+        render_spline(&ctx, &narrow, QUANT_ADJUST, &mut residual, -1.0);
+        let quant = vec![8.0; w.div_ceil(8) * h.div_ceil(8)];
+        let forbidden = vec![true; quant.len()];
+        for mask in [Some(forbidden.as_slice()), None] {
+            let mut kept = [narrow.clone()];
+            let mut current = residual.clone();
+            refine_selected_widths(
+                &BlockModel::new(&ctx, 2.0),
+                &mut CoderScratch::default(),
+                &mut current,
+                &quant,
+                &mut kept,
+                &CostModel::prior(1.0),
+                mask,
+            );
+            if mask.is_some() {
+                assert_eq!(kept[0].dct, narrow.dct);
+                assert_eq!(current.plane_data(1), residual.plane_data(1));
+            } else {
+                assert_eq!(kept[0].dct, line.dct);
+                assert!(current.plane_data(1).iter().all(|x| x.abs() < 1e-5));
             }
         }
     }
@@ -3017,9 +3638,10 @@ mod tests {
                         width: 1,
                         height: 1,
                     };
+                    let source = TrialBlock::load(&image, 0);
                     let residual = current - d;
-                    assert_eq!(tile.touched(&image), (current - residual).abs() > limit);
-                    assert_eq!(tile.plane(&image, c), [residual; 64]);
+                    assert_eq!(tile.touched(&source), (current - residual).abs() > limit);
+                    assert_eq!(tile.plane(&image, &source, c), [residual; 64]);
                 }
             }
         }
@@ -3037,7 +3659,7 @@ mod tests {
         let quant = [1.0, 1.5, 2.0, 2.5];
         let score = |image: &Image3F, terms: DotTerms<'_>| {
             let mut window = DotWindow::default();
-            window.fill(bounds, |bx, by| {
+            window.fill(image, bounds, |bx, by| {
                 model.block_cost(image, bx, by, quant[by * 2 + bx])
             });
             score_dot(
@@ -3084,7 +3706,7 @@ mod tests {
         }
         let quant = [2.0; 16];
         let mut window = DotWindow::default();
-        window.fill((0, 0, w - 1, h - 1), |bx, by| {
+        window.fill(&image, (0, 0, w - 1, h - 1), |bx, by| {
             model.block_cost(&image, bx, by, quant[by * 4 + bx])
         });
         let mut costs = DotCosts::default();
@@ -3177,6 +3799,7 @@ mod tests {
     #[test]
     fn dot_window_uses_current_costs_and_raster_order_for_nested_trials() {
         let mut window = DotWindow::default();
+        let mut image = Image3F::new(64, 88);
         let mut generation = 0;
         for (bounds, inner) in [
             ((9, 23, 49, 60), (22, 31, 36, 52)),
@@ -3185,7 +3808,13 @@ mod tests {
         ] {
             generation += 1;
             let price = |cell: usize| (generation as f32, cell as f32);
-            window.fill(bounds, |bx, by| DotBlockCost {
+            for by in 0..11 {
+                for bx in 0..8 {
+                    image.plane_row_mut(1, by * 8)[bx * 8] =
+                        (generation * 100 + by * 8 + bx) as f32;
+                }
+            }
+            window.fill(&image, bounds, |bx, by| DotBlockCost {
                 total: price(by * 8 + bx),
                 x: price(by * 8 + bx + 100),
             });
@@ -3194,6 +3823,9 @@ mod tests {
                     .blocks(area)
                     .map(|(bx, by, cost)| {
                         let cell = by * 8 + bx;
+                        let source = window.source(bx, by);
+                        assert_eq!(source.cell, cell);
+                        assert_eq!(source.pixels[1][0], (generation * 100 + cell) as f32);
                         assert_eq!(cost.total, price(cell));
                         assert_eq!(cost.x, price(cell + 100));
                         cell
@@ -3228,7 +3860,7 @@ mod tests {
                 let quant = vec![3.0; 6 * 5];
                 let mut cache = vec![None; quant.len()];
                 let mut window = DotWindow::default();
-                window.fill(plan.bounds().unwrap(), |bx, by| {
+                window.fill(&image, plan.bounds().unwrap(), |bx, by| {
                     let cost = model.block_cost(&image, bx, by, quant[by * 6 + bx]);
                     cache[by * 6 + bx] = Some(cost.total);
                     cost

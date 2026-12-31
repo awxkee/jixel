@@ -59,6 +59,8 @@ pub(crate) use token::{
 pub(crate) use token_stream::{AcTokens, TokenSlice};
 #[cfg(any(feature = "splines", test))]
 pub(crate) use write::optimize_entropy_code_ac;
+#[cfg(feature = "splines")]
+pub(crate) use write::prefix_token_stream;
 pub(crate) use write::{
     ANS_LOG_ALPHA_SIZE, AnsRefinement, HybridUintSamples, LzSamples, WIDE_LOG_ALPHA_SIZE,
     build_ans_code_parts, build_entropy_code_no_cluster, build_huffman_codes,

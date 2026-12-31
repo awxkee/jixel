@@ -64,6 +64,11 @@ const MAX_CONTROL_GAP: usize = 24;
 /// within this many pixels of the Catmull-Rom curve the decoder draws.
 static CURVE_TOLERANCES: [f32; 2] = [1.0, 1.5];
 const MAX_CURVE_POINTS: usize = 24;
+/// Keep the slide windows disjoint on the traced ridge. Regular controls
+/// can follow longer bends than the sparse variants before hitting the cap.
+const REGULAR_SPACING: usize = 16;
+const SLIDE_RADIUS: usize = REGULAR_SPACING / 3;
+const MAX_REGULAR_SPANS: usize = 4 * MAX_CURVE_POINTS;
 const BORDER: i32 = 3;
 const BACKGROUND_SIGMA: f32 = 3.0;
 const MASK_RADIUS: isize = 2;
@@ -315,8 +320,9 @@ fn curve_controls<const N: usize>(
             let control: Vec<Point<f32>> = ctrl.iter().map(|p| p.as_f32()).collect();
             let curve = super::catmull_rom(&control);
             let curve_distance = Polyline::new(ctx, &curve);
+            let mut measure = curve_distance.distance_query();
             for (k, &p) in sm.iter().enumerate() {
-                let d = curve_distance.distance(p);
+                let d = measure(p);
                 if d > worst_d && !idx.contains(&k) {
                     (worst, worst_d) = (k, d);
                 }
@@ -381,7 +387,12 @@ fn prune_control_points(
                 for distance in curve
                     .iter()
                     .map(|&p| reference_distance.distance_range(p, range.clone()))
-                    .chain(original.iter().map(|&p| curve_distance.distance(p)))
+                    .chain(
+                        original
+                            .iter()
+                            .copied()
+                            .map(curve_distance.distance_query()),
+                    )
                 {
                     error = error.max(distance);
                     if error >= tolerance * tolerance {
@@ -584,11 +595,24 @@ impl FitScratch {
         if self.basis_coeffs == coeffs {
             return;
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        let cos = self.kernels.cos;
-        #[cfg(target_arch = "aarch64")]
-        let cos = super::trig::cos_scalar;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: both features are available for the entire basis.
+            unsafe { self.prepare_basis_fma(coeffs) };
+            return;
+        }
+        self.prepare_basis_with(coeffs, super::trig::cos_scalar);
+    }
 
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx,fma")]
+    fn prepare_basis_fma(&mut self, coeffs: usize) {
+        // SAFETY: the enclosing function requires AVX and FMA.
+        self.prepare_basis_with(coeffs, |x| unsafe { super::trig::cos_fma(x) });
+    }
+
+    #[inline(always)]
+    fn prepare_basis_with(&mut self, coeffs: usize, cos: impl Fn(f32) -> f32) {
         let frequencies = &BASIS_FREQUENCIES[1..coeffs];
         self.basis.clear();
         self.basis.reserve(self.samples.len() * coeffs);
@@ -685,12 +709,24 @@ pub(super) fn accumulate_fit_scalar(
     row: &[f64],
     target: [f32; 3],
 ) {
+    accumulate_fit_with(ata, atb, btb, row, target, add_scaled_scalar);
+}
+
+#[inline]
+pub(super) fn accumulate_fit_with(
+    ata: &mut FitMatrix,
+    atb: &mut FitTargets,
+    btb: &mut [f64; 3],
+    row: &[f64],
+    target: [f32; 3],
+    add: impl Fn(&mut [f64], &[f64], f64),
+) {
     let target = target.map(f64::from);
     for (i, (&value, ata_row)) in row.iter().zip(ata).enumerate() {
-        add_scaled_scalar(&mut ata_row[..=i], &row[..=i], value);
+        add(&mut ata_row[..=i], &row[..=i], value);
     }
     for (atb, target) in atb.iter_mut().zip(target) {
-        add_scaled_scalar(&mut atb[..row.len()], row, target);
+        add(&mut atb[..row.len()], row, target);
     }
     for (energy, value) in btb.iter_mut().zip(target) {
         *energy += value * value;
@@ -836,34 +872,12 @@ impl FitBatch {
 /// Keep a 4×4 tile of AᵀA (or 3×4 of Aᵀb) live across four observations.
 /// Each lane sees the original pixel order and the kernel's rounding mode.
 #[inline(always)]
-pub(super) fn accumulate_batch<const FUSED: bool>(system: &mut FitSystem, batch: &FitBatch) {
-    #[inline(always)]
-    fn update<const FUSED: bool, const M: usize>(
-        output: &mut [[f64; MAX_COEFFS]; M],
-        column: usize,
-        rows: &[[f64; MAX_COEFFS]; 4],
-        scales: &[[f64; M]; 4],
-    ) {
-        let mut sums = output
-            .each_ref()
-            .map(|line| line.as_chunks::<4>().0[column]);
-        for (row, factors) in rows.iter().zip(scales) {
-            let input = &row.as_chunks::<4>().0[column];
-            for (out, &scale) in sums.iter_mut().zip(factors) {
-                for (d, &v) in out.iter_mut().zip(input) {
-                    *d = if FUSED {
-                        v.mul_add(scale, *d)
-                    } else {
-                        *d + scale * v
-                    };
-                }
-            }
-        }
-        for (line, sum) in output.iter_mut().zip(sums) {
-            line.as_chunks_mut::<4>().0[column] = sum;
-        }
-    }
-
+fn accumulate_batch(
+    system: &mut FitSystem,
+    batch: &FitBatch,
+    update_ata: impl Fn(&mut super::FitRows<4>, usize, &super::FitRows<4>, &[[f64; 4]; 4]),
+    update_atb: impl Fn(&mut FitTargets, usize, &super::FitRows<4>, &[[f64; 3]; 4]),
+) {
     let targets = batch.targets.map(|target| target.map(f64::from));
     for target in targets {
         // Squaring an f32 is exact in f64.
@@ -876,16 +890,66 @@ pub(super) fn accumulate_batch<const FUSED: bool>(system: &mut FitSystem, batch:
     for (i, block) in blocks.iter_mut().enumerate() {
         let scales = batch.rows.each_ref().map(|row| row.as_chunks::<4>().0[i]);
         for j in 0..=i {
-            update::<FUSED, 4>(block, j, &batch.rows, &scales);
+            update_ata(block, j, &batch.rows, &scales);
         }
-        update::<FUSED, 3>(&mut system.atb, i, &batch.rows, &targets);
+        update_atb(&mut system.atb, i, &batch.rows, &targets);
     }
+}
+
+pub(super) fn accumulate_batch_scalar(system: &mut FitSystem, batch: &FitBatch) {
+    #[inline(always)]
+    fn update<const M: usize>(
+        output: &mut super::FitRows<M>,
+        column: usize,
+        rows: &super::FitRows<4>,
+        scales: &[[f64; M]; 4],
+    ) {
+        let mut sums = output
+            .each_ref()
+            .map(|line| line.as_chunks::<4>().0[column]);
+        for (row, factors) in rows.iter().zip(scales) {
+            let input = &row.as_chunks::<4>().0[column];
+            for (out, &scale) in sums.iter_mut().zip(factors) {
+                for (d, &v) in out.iter_mut().zip(input) {
+                    *d += scale * v;
+                }
+            }
+        }
+        for (line, sum) in output.iter_mut().zip(sums) {
+            line.as_chunks_mut::<4>().0[column] = sum;
+        }
+    }
+    accumulate_batch(system, batch, update, update);
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) fn accumulate_batch_neon(system: &mut FitSystem, batch: &FitBatch) {
+    use super::fit_neon::update_fit_tile;
+    // SAFETY: NEON is baseline on AArch64.
+    accumulate_batch(
+        system,
+        batch,
+        |o, c, r, s| unsafe { update_fit_tile(o, c, r, s) },
+        |o, c, r, s| unsafe { update_fit_tile(o, c, r, s) },
+    );
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "avx"))]
 #[target_feature(enable = "avx2,fma")]
 pub(super) fn accumulate_batch_avx2(system: &mut FitSystem, batch: &FitBatch) {
-    accumulate_batch::<true>(system, batch);
+    use crate::avx::update_fit_tile_avx2;
+    accumulate_batch(
+        system,
+        batch,
+        |o, c, r, s| update_fit_tile_avx2(o, c, r, s),
+        |o, c, r, s| update_fit_tile_avx2(o, c, r, s),
+    );
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128"))]
+pub(super) fn accumulate_batch_wasm(system: &mut FitSystem, batch: &FitBatch) {
+    use crate::wasm::update_fit_tile_wasm;
+    accumulate_batch(system, batch, update_fit_tile_wasm, update_fit_tile_wasm);
 }
 
 struct RasterParams {
@@ -940,17 +1004,13 @@ fn fit_system(
     scratch: &mut FitScratch,
 ) -> Option<FitSystem> {
     let params = prepare_raster(points, sigma_n, precision, scratch)?;
-    // On AArch64 both the splat and normal-equation kernels inline for
-    // small systems. Keep the same pixel order for every coefficient count.
+    // Specialize the splat and the normal equations together. Larger
+    // systems share the batched kernel, including partial tiles.
     match params.coeffs {
-        #[cfg(target_arch = "aarch64")]
         1 => raster_system::<1>(targets, w, h, params, scratch),
-        #[cfg(target_arch = "aarch64")]
         2 => raster_system::<2>(targets, w, h, params, scratch),
         REFINE_COEFFS => raster_system::<REFINE_COEFFS>(targets, w, h, params, scratch),
-        #[cfg(target_arch = "aarch64")]
         4 => raster_system::<4>(targets, w, h, params, scratch),
-        #[cfg(target_arch = "aarch64")]
         5 => raster_system::<5>(targets, w, h, params, scratch),
         COMPACT_COEFFS => raster_system::<COMPACT_COEFFS>(targets, w, h, params, scratch),
         _ => raster_system::<0>(targets, w, h, params, scratch),
@@ -972,40 +1032,103 @@ fn raster_system<const FIXED_COEFFS: usize>(
     raster_rows::<FIXED_COEFFS>(w, h, &params, scratch)?;
 
     let mut result = FitSystem::new(scratch.kernels, params.sigma_n, coeffs, scratch.arc);
-    let mut batch = FitBatch::default();
-    for (&pix, row) in scratch
-        .raster
-        .pixels
-        .iter()
-        .zip(scratch.raster.rows.chunks_exact(coeffs))
-    {
-        let target = targets.each_ref().map(|plane| plane[pix as usize]);
-        #[cfg(target_arch = "aarch64")]
-        if FIXED_COEFFS != 0 {
-            // SAFETY: NEON is part of the supported AArch64 target baseline.
-            unsafe {
-                super::fit_neon::accumulate_fit_fixed_neon(
-                    &mut result.ata,
-                    &mut result.atb,
-                    &mut result.btb,
-                    row.first_chunk::<FIXED_COEFFS>().unwrap(),
-                    target,
-                );
-            }
-            continue;
+    if FIXED_COEFFS != 0 {
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: checked both features above. Use the same fused updates
+            // as the row-at-a-time AVX2 kernel.
+            unsafe { accumulate_small_avx2::<FIXED_COEFFS>(&mut result, &scratch.raster, targets) };
+            return Some(result);
         }
-        batch.push(&mut result, row, target);
+        #[cfg(not(all(target_arch = "x86_64", feature = "avx")))]
+        {
+            accumulate_small::<FIXED_COEFFS, { cfg!(target_arch = "aarch64") }>(
+                &mut result,
+                &scratch.raster,
+                targets,
+            );
+            return Some(result);
+        }
     }
-    batch.finish(&mut result);
+    accumulate_dynamic(&mut result, &scratch.raster, targets);
     Some(result)
 }
 
-fn raster_rows<const FIXED_COEFFS: usize>(
+// Share the dynamic loop across the fixed-width CPU fallbacks.
+fn accumulate_dynamic(result: &mut FitSystem, raster: &FitRaster, targets: &[Vec<f32>; 3]) {
+    let mut batch = FitBatch::default();
+    for (&pix, row) in raster
+        .pixels
+        .iter()
+        .zip(raster.rows.chunks_exact(result.coeffs))
+    {
+        let target = targets.each_ref().map(|plane| plane[pix as usize]);
+        batch.push(result, row, target);
+    }
+    batch.finish(result);
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx"))]
+#[target_feature(enable = "avx2,fma")]
+fn accumulate_small_avx2<const N: usize>(
+    result: &mut FitSystem,
+    raster: &FitRaster,
+    targets: &[Vec<f32>; 3],
+) {
+    accumulate_small::<N, true>(result, raster, targets);
+}
+
+/// Keep the 1–6 coefficient systems in compact arrays during the pixel
+/// loop. Preserve both the first-contact order and the backend's rounding.
+#[inline(always)]
+fn accumulate_small<const N: usize, const FUSED: bool>(
+    result: &mut FitSystem,
+    raster: &FitRaster,
+    targets: &[Vec<f32>; 3],
+) {
+    let update = |v: f64, scale: f64, sum: f64| {
+        if FUSED {
+            v.mul_add(scale, sum)
+        } else {
+            sum + scale * v
+        }
+    };
+    let mut ata = [[0.0; N]; N];
+    let mut atb = [[0.0; N]; 3];
+    let mut btb = [0.0; 3];
+    for (&pix, row) in raster.pixels.iter().zip(raster.rows.as_chunks::<N>().0) {
+        let target = targets.each_ref().map(|plane| plane[pix as usize] as f64);
+        for (i, out) in ata.iter_mut().enumerate() {
+            for (d, &v) in out[..=i].iter_mut().zip(row) {
+                *d = update(v, row[i], *d);
+            }
+        }
+        for ((out, b), value) in atb.iter_mut().zip(&mut btb).zip(target) {
+            for (d, &v) in out.iter_mut().zip(row) {
+                *d = update(v, value, *d);
+            }
+            *b = update(value, value, *b);
+        }
+    }
+    for (i, row) in ata.iter().enumerate() {
+        for (j, &v) in row[..=i].iter().enumerate() {
+            result.ata[i][j] = v;
+            result.ata[j][i] = v;
+        }
+    }
+    for (out, row) in result.atb.iter_mut().zip(atb) {
+        out[..N].copy_from_slice(&row);
+    }
+    result.btb = btb;
+}
+
+// Keep the bounding box and slot allocation out of the width specializations.
+fn prepare_slots(
     w: usize,
     h: usize,
     params: &RasterParams,
     scratch: &mut FitScratch,
-) -> Option<()> {
+) -> Option<(isize, isize, isize, isize)> {
     let reach = params.reach;
     let samples = &scratch.samples;
 
@@ -1033,27 +1156,100 @@ fn raster_rows<const FIXED_COEFFS: usize>(
     scratch.raster.rows.clear();
     scratch.raster.pixels.clear();
 
+    Some((bx0, by0, bx1, by1))
+}
+
+fn raster_rows<const FIXED_COEFFS: usize>(
+    w: usize,
+    h: usize,
+    params: &RasterParams,
+    scratch: &mut FitScratch,
+) -> Option<()> {
+    let bounds = prepare_slots(w, h, params, scratch)?;
+    let tiled = scratch.raster.lookup.tile_stride != 0;
     // The layout stays fixed across all samples. Dense rows need only one
     // slot slice, while tiled rows can cross several independently stored tiles.
     if params.coeffs == MAX_COEFFS {
         if tiled {
-            splat_rows::<MAX_COEFFS, true>(w, params, (bx0, by0, bx1, by1), scratch);
+            splat_rows::<MAX_COEFFS, true>(w, params, bounds, scratch);
         } else {
-            splat_rows::<MAX_COEFFS, false>(w, params, (bx0, by0, bx1, by1), scratch);
+            splat_rows::<MAX_COEFFS, false>(w, params, bounds, scratch);
         }
     } else if tiled {
-        splat_rows::<FIXED_COEFFS, true>(w, params, (bx0, by0, bx1, by1), scratch);
+        splat_rows::<FIXED_COEFFS, true>(w, params, bounds, scratch);
     } else {
-        splat_rows::<FIXED_COEFFS, false>(w, params, (bx0, by0, bx1, by1), scratch);
+        splat_rows::<FIXED_COEFFS, false>(w, params, bounds, scratch);
     }
     (!scratch.raster.pixels.is_empty()).then_some(())
 }
 
-fn splat_rows<const FIXED_COEFFS: usize, const TILED: bool>(
+fn splat_rows<const N: usize, const TILED: bool>(
+    w: usize,
+    params: &RasterParams,
+    bounds: (isize, isize, isize, isize),
+    scratch: &mut FitScratch,
+) {
+    // Select once per raster so even the shortest basis rows can be inlined.
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: checked both features above.
+            unsafe { splat_rows_avx2::<N, TILED>(w, params, bounds, scratch) };
+        } else {
+            splat_rows_fallback::<TILED>(w, params, bounds, scratch);
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", feature = "avx")))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on AArch64.
+        let add = |dst: &mut [f64], src: &[f64], scale| unsafe {
+            super::fit_neon::add_scaled_neon(dst, src, scale)
+        };
+        #[cfg(all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128"))]
+        let add = crate::wasm::add_scaled_f64_wasm;
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128")
+        )))]
+        let add = add_scaled_scalar;
+        splat_rows_with::<N, TILED>(w, params, bounds, scratch, add);
+    }
+}
+
+// Keep a single variable-width fallback per layout. Inlining this loop
+// into each runtime AVX2 check duplicates it for every coefficient count.
+#[cfg(all(target_arch = "x86_64", feature = "avx"))]
+#[inline(never)]
+fn splat_rows_fallback<const TILED: bool>(
+    w: usize,
+    params: &RasterParams,
+    bounds: (isize, isize, isize, isize),
+    scratch: &mut FitScratch,
+) {
+    splat_rows_with::<0, TILED>(w, params, bounds, scratch, add_scaled_scalar);
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx"))]
+#[target_feature(enable = "avx2,fma")]
+fn splat_rows_avx2<const N: usize, const TILED: bool>(
+    w: usize,
+    params: &RasterParams,
+    bounds: (isize, isize, isize, isize),
+    scratch: &mut FitScratch,
+) {
+    splat_rows_with::<N, TILED>(w, params, bounds, scratch, |dst, src, scale| {
+        crate::avx::add_scaled_f64_avx2(dst, src, scale)
+    });
+}
+
+#[inline(always)]
+fn splat_rows_with<const FIXED_COEFFS: usize, const TILED: bool>(
     w: usize,
     params: &RasterParams,
     (bx0, by0, bx1, by1): (isize, isize, isize, isize),
     scratch: &mut FitScratch,
+    add_scaled: impl Fn(&mut [f64], &[f64], f64),
 ) {
     let coeffs = if FIXED_COEFFS == 0 {
         params.coeffs
@@ -1065,14 +1261,6 @@ fn splat_rows<const FIXED_COEFFS: usize, const TILED: bool>(
     let sigma = params.sigma;
     let reach = params.reach;
     let samples = &scratch.samples;
-    // Inline the same fused kernel for both fixed and variable row lengths.
-    #[cfg(target_arch = "aarch64")]
-    let add_scaled = |dst: &mut [f64], src: &[f64], scale: f64| {
-        // SAFETY: NEON is part of the supported AArch64 target baseline.
-        unsafe { super::fit_neon::add_scaled_neon(dst, src, scale) }
-    };
-    #[cfg(not(target_arch = "aarch64"))]
-    let add_scaled = scratch.kernels.fit_add_scaled;
     scratch.dx_squared.resize((2 * reach + 1) as usize, 0.0);
     for (sample, basis) in samples.iter().zip(scratch.basis.chunks_exact(coeffs)) {
         let Point { x: cx, y: cy } = sample.position;
@@ -1136,11 +1324,19 @@ fn splat_rows<const FIXED_COEFFS: usize, const TILED: bool>(
                             .raster
                             .pixels
                             .push((y as usize * w + start + i) as u32);
-                        // Keep the addition to +0.0 for first contact, including signed zero.
-                        scratch
-                            .raster
-                            .rows
-                            .extend(basis.iter().map(|&b| weight as f64 * b));
+                        // First contact stores the product directly, including signed zero.
+                        if FIXED_COEFFS != 0 {
+                            let values = basis
+                                .first_chunk::<FIXED_COEFFS>()
+                                .unwrap()
+                                .map(|b| weight as f64 * b);
+                            scratch.raster.rows.extend_from_slice(&values);
+                        } else {
+                            scratch
+                                .raster
+                                .rows
+                                .extend(basis.iter().map(|&b| weight as f64 * b));
+                        }
                     } else {
                         let row = &mut scratch.raster.rows
                             [*slot as usize * coeffs..(*slot as usize + 1) * coeffs];
@@ -1416,8 +1612,9 @@ pub(super) fn collapse_control_pair(
         // Both sums only grow. Test the same rounded means as the final
         // comparison, since multiplying the cutoff by a length can round.
         let mut forward = -0.0f32;
+        let mut measure = reference_distance.distance_query();
         for &p in &curve {
-            forward += reference_distance.distance(p);
+            forward += measure(p);
             if forward / curve.len() as f32 >= cutoff {
                 return f32::INFINITY;
             }
@@ -1425,8 +1622,9 @@ pub(super) fn collapse_control_pair(
         let forward = forward / curve.len() as f32;
         let curve_distance = Polyline::new(ctx, &curve);
         let mut backward = -0.0f32;
+        let mut measure = curve_distance.distance_query();
         for &p in &reference {
-            backward += curve_distance.distance(p);
+            backward += measure(p);
             if forward + backward / reference.len() as f32 >= cutoff {
                 return f32::INFINITY;
             }
@@ -1479,6 +1677,7 @@ pub(super) fn collapse_control_pair(
 /// Return the exact score for any move that could beat the cutoff.
 fn geometric_cost(distance: &Polyline, curve: &[Point<f32>], center: usize, cutoff: f32) -> f32 {
     const STEPS: usize = SPAN_STEPS.len();
+    let mut measure = distance.distance_query();
     let mut sum = -0.0f32;
     let mut rest = curve;
     if center >= STEPS && cutoff.is_finite() {
@@ -1489,7 +1688,7 @@ fn geometric_cost(distance: &Polyline, curve: &[Point<f32>], center: usize, cuto
         let mut middle = [0.0; STEPS];
         let mut bound = -0.0f32;
         for (d, &p) in middle.iter_mut().zip(&curve[start..]) {
-            *d = distance.distance(p);
+            *d = measure(p);
             bound += *d;
             if bound >= cutoff {
                 return bound;
@@ -1497,7 +1696,7 @@ fn geometric_cost(distance: &Polyline, curve: &[Point<f32>], center: usize, cuto
         }
         // Replay the cached terms in their original positions.
         for &p in &curve[..start] {
-            sum += distance.distance(p);
+            sum += measure(p);
             if sum >= cutoff {
                 return sum;
             }
@@ -1511,7 +1710,7 @@ fn geometric_cost(distance: &Polyline, curve: &[Point<f32>], center: usize, cuto
         rest = &curve[start + STEPS..];
     }
     for &p in rest {
-        sum += distance.distance(p);
+        sum += measure(p);
         if sum >= cutoff {
             break;
         }
@@ -1528,13 +1727,50 @@ fn refine_geometric(
     chain: &[Point<f32>],
     sweeps: usize,
 ) -> Vec<Point<i32>> {
-    let sm = smooth_chain(chain, 1.0);
+    align_controls(
+        ctx,
+        points.to_vec(),
+        &smooth_chain(chain, 1.0),
+        sweeps,
+        false,
+    )
+}
+
+/// On long arcs, rounding a knot at a bend can displace several spans to
+/// the same side of a thin line. Start with regularly spaced knots and let
+/// each interior knot slide to a nearby sample with a better integer fit.
+fn regular_controls(ctx: &EncodingContext, sm: &[Point<f32>]) -> Vec<Point<i32>> {
+    if sm.len() < 8 * REGULAR_SPACING {
+        return Vec::new();
+    }
+    // Limit the number of controls that will need full render trials during pruning.
+    let spans = ((sm.len() + REGULAR_SPACING / 2) / REGULAR_SPACING).min(MAX_REGULAR_SPANS);
+    let mut points = Vec::with_capacity(spans + 1);
+    for i in 0..=spans {
+        push_rounded(&mut points, sm[regular_index(i, spans, sm.len())]);
+    }
+    if points.len() != spans + 1 {
+        return Vec::new();
+    }
+    align_controls(ctx, points, sm, 2, true)
+}
+
+fn regular_index(i: usize, spans: usize, samples: usize) -> usize {
+    ((i as u64 * (samples - 1) as u64 + (spans / 2) as u64) / spans as u64) as usize
+}
+
+fn align_controls(
+    ctx: &EncodingContext,
+    mut points: Vec<Point<i32>>,
+    sm: &[Point<f32>],
+    sweeps: usize,
+    slide: bool,
+) -> Vec<Point<i32>> {
     let mut window = 0..0;
     let mut distance = Polyline::new(ctx, &[]);
     let per_point =
         sm.len() as f32 / (points.len().saturating_sub(1) * SPAN_STEPS.len()).max(1) as f32;
     let slack = (3 * sm.len() / points.len().max(1) + 8) as f32;
-    let mut points = points.to_vec();
     let mut control: Vec<_> = points.iter().map(|&p| p.as_f32()).collect();
     let mut distinct = !points.array_windows::<2>().any(|p| p[0] == p[1]);
     let mut last_cost = None;
@@ -1568,32 +1804,23 @@ fn refine_geometric(
             // Reverse and diagonal steps can revisit the same location.
             // The other controls stay fixed during this search and the
             // acceptance threshold can only decrease.
-            let mut visited = [points[i]; 9];
+            // The initial point, eight local moves and the inclusive slide window.
+            let mut visited = [points[i]; 1 + 8 + (2 * SLIDE_RADIUS + 1)];
             let mut count = 1;
             let left = points[..i].last().copied();
             let right = points.get(i + 1).copied();
-            for (dx, dy) in [
-                (1, 0),
-                (-1, 0),
-                (0, 1),
-                (0, -1),
-                (1, 1),
-                (1, -1),
-                (-1, 1),
-                (-1, -1),
-            ] {
+            let mut try_point = |points: &mut [Point<i32>], trial| {
                 let previous = points[i];
-                let trial = Point::new(previous.x + dx, previous.y + dy);
                 if left == Some(trial) || right == Some(trial) || visited[..count].contains(&trial)
                 {
-                    continue;
+                    return;
                 }
                 visited[count] = trial;
                 count += 1;
                 points[i] = trial;
                 if !distinct && points.array_windows::<2>().any(|p| p[0] == p[1]) {
                     points[i] = previous;
-                    continue;
+                    return;
                 }
                 control[i] = trial.as_f32();
                 let cutoff = best - 1e-6;
@@ -1606,6 +1833,25 @@ fn refine_geometric(
                     points[i] = previous;
                     control[i] = previous.as_f32();
                 }
+            };
+            if slide && left.is_some() && right.is_some() {
+                let mid = regular_index(i, points.len() - 1, sm.len());
+                for p in &sm[mid - SLIDE_RADIUS..=mid + SLIDE_RADIUS] {
+                    try_point(&mut points, Point::new(round_i32(p.x), round_i32(p.y)));
+                }
+            }
+            for (dx, dy) in [
+                (1, 0),
+                (-1, 0),
+                (0, 1),
+                (0, -1),
+                (1, 1),
+                (1, -1),
+                (-1, 1),
+                (-1, -1),
+            ] {
+                let previous = points[i];
+                try_point(&mut points, Point::new(previous.x + dx, previous.y + dy));
             }
             last_cost = Some((spans.start, spans.end, best));
         }
@@ -1686,12 +1932,14 @@ fn expand(
         mut system,
         spline: seed,
     } = primary;
+    // All knot searches on this chain use the same smoothed ridge.
+    let ridge = std::cell::LazyCell::new(|| smooth_chain(&chain.points, 1.0));
     let mut alignment = None;
     if fit.explained() > REFINE_MIN_EXPLAINED {
         // Align the knots against the ridge, then nudge them on the raster
         // fit. Sparse variants skip the raster pass: it costs time there
         // without changing what the RD gate picks.
-        let aligned = refine_geometric(ctx, &points, &chain.points, 2);
+        let aligned = align_controls(ctx, points.clone(), &ridge, 2, false);
         let refined = refine(targets, w, h, &aligned, fit.sigma_n, 1, scratch);
         alignment = Some(aligned);
         let at = SIGMA_LATTICE
@@ -1747,6 +1995,12 @@ fn expand(
     let lean = (1, ((fit.arc / LEAN_ARC_PER_COEFF + 0.5) as usize).max(1), 1);
     let mut alts = vec![primary];
     let mut geometries = vec![points];
+    if geometries[0].len() > 2 && fit.explained() > REFINE_MIN_EXPLAINED {
+        let regular = regular_controls(ctx, &ridge);
+        if regular.len() >= 2 && regular != geometries[0] {
+            geometries.push(regular);
+        }
+    }
     for sparse in curve_control_variants(ctx, &chain.points) {
         if sparse.len() >= 2 {
             // A sparse variant can start with the exact primary controls.
@@ -1756,7 +2010,7 @@ fn expand(
             {
                 aligned
             } else {
-                refine_geometric(ctx, &sparse, &chain.points, 2)
+                align_controls(ctx, sparse, &ridge, 2, false)
             };
             if !geometries.contains(&refined) {
                 geometries.push(refined);
@@ -2297,6 +2551,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sliding_regular_knots_improves_a_thin_curve() {
+        let ctx = EncodingContext::default();
+        let chain: Vec<_> = (0..512)
+            .map(|i| Point::new(8.0 + i as f32, 40.0 + 18.0 * (0.035 * i as f32).sin()))
+            .collect();
+        let sm = smooth_chain(&chain, 1.0);
+        let regular = regular_controls(&ctx, &sm);
+        let spans = regular.len() - 1;
+        assert_eq!(spans, 32);
+        let mut seed = Vec::new();
+        for i in 0..=spans {
+            push_rounded(&mut seed, sm[regular_index(i, spans, sm.len())]);
+        }
+        let local = refine_geometric(&ctx, &seed, &chain, 2);
+        let ridge = Polyline::new(&ctx, &sm);
+        let error = |points: &[Point<i32>]| {
+            let control: Vec<_> = points.iter().map(|p| p.as_f32()).collect();
+            geometric_cost(
+                &ridge,
+                &super::super::catmull_rom(&control),
+                0,
+                f32::INFINITY,
+            )
+        };
+        assert!(regular.array_windows::<2>().all(|[a, b]| a.x < b.x));
+        assert!(error(&regular) < error(&local));
+    }
+
+    #[test]
+    fn regular_knots_bound_pruning_work_and_skip_collapsed_seeds() {
+        let ctx = EncodingContext::default();
+        let chain: Vec<_> = (0..4096).map(|i| Point::new(i as f32, 32.0)).collect();
+        assert!(regular_controls(&ctx, &chain[..127]).is_empty());
+        let points = regular_controls(&ctx, &smooth_chain(&chain, 1.0));
+        assert_eq!(points.len(), MAX_REGULAR_SPANS + 1);
+        assert!(points.array_windows::<2>().all(|[a, b]| a.x < b.x));
+        assert!(regular_controls(&ctx, &[Point::new(8.0, 8.0); 256]).is_empty());
+    }
+
+    #[test]
     fn geometric_cutoff_preserves_close_decisions_and_winning_scores() {
         let ctx = EncodingContext::default();
         let chain: Vec<_> = (0..38)
@@ -2513,9 +2807,10 @@ mod tests {
                 assert_eq!(fixed.coeffs, coeffs);
                 let params = prepare_raster(points, sigma_n, precision, &mut scratch).unwrap();
                 let dynamic = raster_system::<0>(&targets, w, h, params, &mut scratch).unwrap();
-                assert_eq!(fixed.ata, dynamic.ata);
-                assert_eq!(fixed.atb, dynamic.atb);
-                assert_eq!(fixed.btb, dynamic.btb);
+                let bits = |row: [f64; MAX_COEFFS]| row.map(f64::to_bits);
+                assert_eq!(fixed.ata.map(bits), dynamic.ata.map(bits));
+                assert_eq!(fixed.atb.map(bits), dynamic.atb.map(bits));
+                assert_eq!(fixed.btb.map(f64::to_bits), dynamic.btb.map(f64::to_bits));
             }
         }
     }
@@ -2762,7 +3057,7 @@ mod tests {
     fn batched_equations_match_sequential_updates_bit_for_bit() {
         static SCALAR: std::sync::OnceLock<SplinesContext> = std::sync::OnceLock::new();
         let scalar = SCALAR.get_or_init(|| SplinesContext {
-            fit_batch: accumulate_batch::<false>,
+            fit_batch: accumulate_batch_scalar,
             fit_accumulate: accumulate_fit_scalar,
             ..SplinesContext::resolve()
         });
@@ -2859,6 +3154,8 @@ mod tests {
             let left = &row[..k];
             let actual = (kernels.fit_sub_dot)(5.2, left, basis);
             let expected = sub_dot_scalar(5.2, left, basis);
+            #[cfg(target_arch = "wasm32")]
+            assert_eq!(actual.to_bits(), expected.to_bits(), "k={k}");
             assert!((actual - expected).abs() <= 1e-12, "k={k}");
         }
     }
@@ -2877,6 +3174,12 @@ mod tests {
         for k in 0..=MAX_COEFFS {
             let (lin, quad) = score(&ata, &rhs[..k], &sol[..k]);
             let (want_lin, want_quad) = fit_score_scalar(&ata, &rhs[..k], &sol[..k]);
+            #[cfg(target_arch = "wasm32")]
+            assert_eq!(
+                [lin, quad].map(f64::to_bits),
+                [want_lin, want_quad].map(f64::to_bits),
+                "k={k}"
+            );
             assert!((lin - want_lin).abs() < 1e-12, "linear term, k={k}");
             assert!((quad - want_quad).abs() < 1e-12, "quadratic term, k={k}");
         }

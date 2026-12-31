@@ -96,6 +96,8 @@ pub(crate) const DENSE_NO_WP_MAX_COST: f64 = 1.07;
 pub(crate) const MA_FINE_CANDIDATES: usize = 16;
 
 /// Shared-table growth of a final learn (`ma_tree::SharedTables`).
+/// `MaLearnParams::lookahead` of a final learn under `tree_lookahead`. 
+pub(crate) const MA_LOOKAHEAD_CANDIDATES: u8 = 3;
 pub(crate) const MA_SHARED_TABLES: usize = 32;
 pub(crate) const MA_SHARED_NEW_TABLE_BITS: f32 = 150.0;
 pub(crate) const MA_SHARED_OWN_BITS: f32 = 100.0;
@@ -146,11 +148,31 @@ pub(crate) const MA_SPLIT_COST_BITS: f32 = 100.0;
 /// for 15-25% more encode time there.
 pub(crate) const MA_FINAL_SPLIT_COST_BITS: f32 = 50.0;
 
-/// Leaf cap: pixel contexts + the LZ77 distance context must fit the
-/// LZ77_MAX_CONTEXTS scratch; ANS clustering reduces them to <= 128
-/// histograms. Best-first growth adds exactly one leaf per split, so the cap
-/// is hard.
-pub(crate) const MA_MAX_LEAVES: usize = LZ77_MAX_CONTEXTS - 1;
+/// Leaf cap: ANS clustering reduces the leaves to <= 255 histograms.
+/// Best-first growth adds exactly one leaf per split, so the cap is hard.
+/// Pixel contexts + the LZ77 distance context must fit the
+/// LZ77_MAX_CONTEXTS scratch, which leaves room for `MA_PHOTO_MAX_LEAVES`.
+pub(crate) const MA_MAX_LEAVES: usize = 4095;
+
+/// The leaf budget of a large photographic RGB source under
+/// `tree_photo_plan`: one leaf per `MA_PHOTO_LEAF_PIXELS` pixels, between
+/// `MA_MAX_LEAVES` and `MA_PHOTO_MAX_LEAVES`. Three 16-24 MP photos code
+/// 1.8 % smaller at 1.17 times Slow's encode; a leaf per 300 or 150 pixels
+/// adds nothing there and costs eight 2.8 MP ones 0.04-0.18 %.
+pub(crate) const MA_PHOTO_LEAF_PIXELS: usize = 600;
+
+pub(crate) const MA_PHOTO_MAX_LEAVES: usize = LZ77_MAX_CONTEXTS - 1;
+
+/// The final sample budget of such a source, twice `MA_DENSE_SAMPLING`: with
+/// the leaf budget the three photos code 2.4 % smaller at 1.32 times Slow's
+/// encode and the eight 0.21 % at 1.29.
+pub(crate) const MA_PHOTO_SAMPLING: (usize, usize) =
+    (2 * MA_FINAL_TARGET_SAMPLES, 2 * MA_FINAL_FULL_SAMPLE_LIMIT);
+
+/// `MaSource::leaf_cap` of a photographic RGB source of that many pixels.
+pub(crate) fn photo_leaf_cap(pixels: usize) -> usize {
+    (pixels / MA_PHOTO_LEAF_PIXELS).clamp(MA_MAX_LEAVES, MA_PHOTO_MAX_LEAVES)
+}
 
 /// Channels of a learned lossless tree that go without the Weighted
 /// Predictor (`MaLearnParams::no_wp_channels`). `0b110`, the two chroma
@@ -423,6 +445,8 @@ pub(crate) struct MaSource<'a> {
     /// channels open with the palettes in reverse order, and the color
     /// transform begins after them.
     pub(crate) level_palettes: Vec<(u32, u32)>,
+    /// Leaves a final learn may grow: `MA_MAX_LEAVES`, or `photo_leaf_cap`.
+    pub(crate) leaf_cap: usize,
 }
 
 /// One AC group's own channels: the palette meta-channel followed by the
@@ -532,7 +556,7 @@ impl MaSource<'_> {
     /// Leaf budget of a final learn: the constant channel's leaf, added when
     /// the tree is written, must fit the context limit too.
     pub(crate) fn max_leaves(&self) -> usize {
-        MA_MAX_LEAVES - usize::from(self.channels.iter().any(|ch| ch.constant.is_some()))
+        self.leaf_cap - usize::from(self.channels.iter().any(|ch| ch.constant.is_some()))
     }
 
     /// Split candidates the learner should evaluate for this source.
@@ -891,6 +915,7 @@ pub(crate) fn rgb_ma_source<'a>(
         gain_order: false,
         group_channels: Vec::new(),
         level_palettes,
+        leaf_cap: MA_MAX_LEAVES,
     }
 }
 

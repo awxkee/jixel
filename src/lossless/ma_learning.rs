@@ -41,7 +41,7 @@ use super::ma_source::{
     MA_LITE_SAMPLING, MA_MIN_NODE_SAMPLES, MA_NO_WP_CHANNELS, MA_PRUNE_LEAF_BITS,
     MA_PRUNE_MIN_NODE_SAMPLES, MA_PRUNE_SPLIT_COST_BITS, MA_SHARED_MAX_BITS_PER_VALUE,
     MA_SHARED_MIN_NODE_SAMPLES, MA_SHARED_NEW_TABLE_BITS, MA_SHARED_OWN_BITS,
-    MA_SHARED_SPLIT_COST_BITS, MA_SHARED_TABLES, MA_SIDE_PREDS, MA_SPLIT_COST_BITS,
+    MA_LOOKAHEAD_CANDIDATES, MA_MAX_LEAVES, MA_SHARED_SPLIT_COST_BITS, MA_SHARED_TABLES, MA_SIDE_PREDS, MA_SPLIT_COST_BITS,
     MA_WIDE_SIDE_PREDS, MaSource, MaTransform, ac_stream_id, with_ma_pixels,
 };
 use super::tree::emit_learned_tree;
@@ -277,6 +277,10 @@ pub(super) fn ma_learn_params(
         side_preds: MA_SIDE_PREDS,
         max_candidates,
         modal_offsets,
+        // Palette index sources keep the flat cost: their splits sit on
+        // small index values already, and the lower base overgrows them.
+        threshold_cost: !modal_offsets,
+        lookahead: 0,
         prune_leaf_bits: 0.0,
         channel_first: true,
         no_wp_channels: MA_NO_WP_CHANNELS,
@@ -511,6 +515,12 @@ pub(super) fn finish_ma_learn(
     // candidates, it overfits their near-deterministic contexts.
     if coarse.leaf_offsets && speed.effort().tree_wide_side_preds() {
         params.side_preds = MA_WIDE_SIDE_PREDS;
+    }
+    // A leaf budget past `MA_MAX_LEAVES` is a large photo under
+    // `tree_photo_plan`: it learns with Slow's tools but keeps the
+    // lookahead (six 18-24 MP photos 0.3 % smaller, 2.7 MP ones 0.18 %).
+    if speed.effort().tree_lookahead() || max_leaves > MA_MAX_LEAVES {
+        params.lookahead = MA_LOOKAHEAD_CANDIDATES;
     }
     let leaf_price = ma_leaf_price(&params, coarse.stride as f64);
     let scale = coarse.stride as f32;

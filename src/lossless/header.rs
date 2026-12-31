@@ -562,6 +562,21 @@ fn patch_dictionary_tokens(references: &[PatchReference], has_alpha: bool) -> Ve
     tokens
 }
 
+/// Upper bound for the RGB dictionary. Both the given position order
+/// and its default prefix code compete in the full encode.
+#[cfg(feature = "splines")]
+pub(crate) fn patch_dictionary_bound(
+    references: &[PatchReference],
+    scratch: &mut CoderScratch,
+) -> usize {
+    crate::entropy::prefix_token_stream(
+        &patch_dictionary_tokens(references, false),
+        NUM_PATCH_CONTEXTS,
+        &mut scratch.huffman_pool,
+    )
+    .bits_written()
+}
+
 fn encode_patch_dictionary(tokens: &[Token], scratch: &mut CoderScratch) -> BitWriter {
     // Dense text makes the dictionary a real share of the frame (a third of
     // a text page): the prefix code raced against config-selected codes in
@@ -784,6 +799,8 @@ mod tests {
             &mut parallel,
             Some(&pool),
         );
+        #[cfg(feature = "splines")]
+        assert!(patch_dictionary_bound(&references, &mut scratch) >= serial.bits_written());
         assert_eq!(serial.bits_written(), parallel.bits_written());
         serial.zero_pad_to_byte();
         parallel.zero_pad_to_byte();

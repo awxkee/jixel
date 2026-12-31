@@ -149,8 +149,15 @@ pub(crate) fn encode_xyb_crop_frame(
     race::encode(pyramid, speed, pool, scratch, writer)
 }
 
-/// Lossy modular frame of a non-XYB codestream: the integer planes in
-/// `input` at the plain-layout schedule ([`plain_distance`]). Returns the
+#[derive(Clone, Copy)]
+pub(crate) enum PlainSchedule {
+    /// Calibrated distance including the texture correction.
+    Standard(f32),
+    /// Unscaled caller distance for the shared-grid illustration pyramid.
+    Illustration(f32),
+}
+
+/// Lossy modular frame of a non-XYB codestream. Returns the
 /// frame size in bits before the fold race, for the Auto gate, or None when
 /// the image is too small to squeeze. `black_plate` says the extra channel is
 /// CMYK's K, stored inverted, whose no-ink value a lossy palette must keep.
@@ -159,13 +166,29 @@ pub(crate) fn encode_plain_frame(
     input: &PlainInput,
     xsize: usize,
     ysize: usize,
-    distance: f32,
+    schedule: PlainSchedule,
     black_plate: bool,
     speed: crate::Speed,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
     writer: &mut BitWriter,
 ) -> Option<usize> {
+    let PlainSchedule::Standard(distance) = schedule else {
+        let mut pyramid = Pyramid::plain_with_schedule(input, xsize, ysize, schedule, true, pool)?;
+        // The pixels are fixed by the schedule; a slower tier spends its
+        // time on the trees. On the jam at d 0.5: 200,558 B at 2^16 samples
+        // per tag, 198,189 at 2^18 (x1.4 time), 197,687 at 2^20 (x2.3),
+        // 197,448 at 2^22 (x3.1).
+        pyramid.sample_target = match speed {
+            crate::Speed::MediumSlow => 1 << 18,
+            crate::Speed::Slow => 1 << 20,
+            crate::Speed::ExtraSlow => 1 << 22,
+            _ => forest::SAMPLE_TARGET,
+        };
+        let start = writer.bits_written();
+        code::write_frame(&pyramid, speed, pool, scratch, writer, None);
+        return Some(writer.bits_written() - start);
+    };
     // A lossless extra channel (alpha, say) codes the same samples squeezed
     // or not: unsqueezed wins on cutouts and stickers (to -27 %), the squeeze
     // on smooth fades (one vignette +7..+14 % without it). The color pyramid
@@ -439,7 +462,9 @@ fn lossy_palette_levels(
     black_plate: bool,
 ) -> Option<Vec<i32>> {
     use crate::encode_image::AlphaPlane;
-    use crate::frame::extra_levels::{error_weights, fewest_levels, squeeze_budget};
+    use crate::frame::extra_levels::{
+        LowPass, error_weights, fewest_levels, low_pass_error, squeeze_budget,
+    };
     let [(plane, d)] = input.extra.as_slice() else {
         return None;
     };
@@ -451,8 +476,15 @@ fn lossy_palette_levels(
         bits: 16,
     };
     let weights = error_weights(&source, xsize, ysize);
-    let budget = squeeze_budget(&source, &squeezed.decoded_extra(0), &weights);
-    let AlphaPlane::U16 { data, .. } = fewest_levels(&source, &weights, budget, black_plate)?
+    let decoded = squeezed.decoded_extra(0);
+    let budget = squeeze_budget(&source, &decoded, &weights);
+    let low_pass = LowPass {
+        xsize,
+        ysize,
+        squeeze: low_pass_error(&source, |i| decoded[i], xsize, ysize),
+    };
+    let AlphaPlane::U16 { data, .. } =
+        fewest_levels(&source, &weights, budget, black_plate, Some(low_pass))?
     else {
         unreachable!("levels keep the plane's type")
     };

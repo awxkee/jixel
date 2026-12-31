@@ -40,7 +40,8 @@ pub(crate) struct Segments {
     pub(crate) len2: [f32; 4],
 }
 
-const BOUNDS_BLOCKS: usize = 8;
+// Sixteen edges per box matches the number of samples in a curve span.
+const BOUNDS_BLOCKS: usize = 4;
 
 struct SegmentBounds {
     min: Point<f32>,
@@ -119,12 +120,10 @@ impl Polyline {
                 values[tail..].fill(value);
             }
         }
-        let bounds = if blocks.len() >= 3 * BOUNDS_BLOCKS {
+        let bounds = if blocks.len() > 2 * BOUNDS_BLOCKS {
             blocks
-                .as_chunks::<BOUNDS_BLOCKS>()
-                .0
-                .iter()
-                .map(|chunk| SegmentBounds::new(chunk))
+                .chunks(BOUNDS_BLOCKS)
+                .map(SegmentBounds::new)
                 .collect()
         } else {
             Vec::new()
@@ -137,11 +136,39 @@ impl Polyline {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn distance(&self, p: Point<f32>) -> f32 {
-        if self.bounds.is_empty() {
-            (self.distance_blocks)(p, &self.blocks)
-        } else {
-            self.distance_block_range(p, 0..self.blocks.len(), f32::INFINITY)
+        self.distance_block_range(p, 0..self.blocks.len(), f32::INFINITY)
+    }
+
+    /// A run of points on one curve tends to stay close to the same
+    /// segment group. Start there, then check all other boxes against
+    /// that exact distance. Only the visit order changes.
+    pub(super) fn distance_query(&self) -> impl FnMut(Point<f32>) -> f32 + '_ {
+        let mut seed = 0;
+        move |p| {
+            if self.bounds.is_empty() || !p.x.is_finite() || !p.y.is_finite() {
+                return (self.distance_blocks)(p, &self.blocks);
+            }
+            let distance = |i: usize| {
+                let start = i * BOUNDS_BLOCKS;
+                (self.distance_blocks)(
+                    p,
+                    &self.blocks[start..(start + BOUNDS_BLOCKS).min(self.blocks.len())],
+                )
+            };
+            let first = seed;
+            let mut best = distance(first);
+            for (i, bounds) in self.bounds.iter().enumerate() {
+                if i != first && bounds.distance(p) < best {
+                    let d = distance(i);
+                    if d < best {
+                        best = d;
+                        seed = i;
+                    }
+                }
+            }
+            best
         }
     }
 
@@ -328,6 +355,34 @@ mod tests {
                         "point {p:?}, range {start}..{end}",
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn successive_queries_match_full_scan_across_short_final_groups() {
+        let ctx = EncodingContext::default();
+        let points: Vec<_> = (0..139)
+            .map(|i| {
+                let t = (i / 2) as f32;
+                Point::new(t * 2.3, (t * 0.21).sin() * 30.0)
+            })
+            .collect();
+        for len in [0, 1, 2, 29, 33, 34, 36, 42, 48, 49, 50, 79, 128, 139] {
+            let path = &points[..len];
+            let line = Polyline::new(&ctx, path);
+            let mut query = line.distance_query();
+            for &point in points
+                .iter()
+                .step_by(3)
+                .chain(points.iter().rev().step_by(5))
+            {
+                let p = Point::new(point.x + 0.8, point.y - 1.5);
+                assert_eq!(
+                    query(p).to_bits(),
+                    reference(p, path).to_bits(),
+                    "length {len}, query {p:?}"
+                );
             }
         }
     }

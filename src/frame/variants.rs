@@ -927,6 +927,11 @@ impl PreparedVarDct {
         };
         writer.append_bits(&self.prefix);
         drop(self.prefix);
+        // Estimates and reference frames are complete. Only the selected
+        // displayed frame may spend the spatial alpha search budget.
+        if let Some(price) = &ctx.spatial_alpha {
+            price.activate();
+        }
         encode_frame_core(
             ctx,
             scratch,

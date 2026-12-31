@@ -62,12 +62,24 @@ mod spline_curve_neon;
 mod transform;
 mod trig;
 
-#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", feature = "avx")))]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", feature = "avx"),
+    all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm")
+))]
 pub(crate) use detect::{ALONG_PENALTY, MAX_SUBPIXEL_OFFSET, RidgeRow, ridge_row_scalar};
-#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", feature = "avx")))]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", feature = "avx"),
+    all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm")
+))]
 pub(crate) use filter::{FilterBounds, vertical_row_scalar_tail};
 pub(crate) use fit::FitScratch;
-#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", feature = "avx")))]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", feature = "avx"),
+    all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm")
+))]
 pub(crate) use geometry::Segments;
 #[cfg(any(
     all(target_arch = "aarch64", any(feature = "neon", test)),
@@ -89,8 +101,9 @@ use crate::simd::scaled_add::{AddScaledFn, selected_add_scaled_fn};
 use crate::util::fast_hypot;
 use std::sync::OnceLock;
 
-pub(crate) type FitMatrix = [[f64; fit::MAX_COEFFS]; fit::MAX_COEFFS];
-pub(crate) type FitTargets = [[f64; fit::MAX_COEFFS]; 3];
+pub(crate) type FitRows<const M: usize> = [[f64; fit::MAX_COEFFS]; M];
+pub(crate) type FitMatrix = FitRows<{ fit::MAX_COEFFS }>;
+pub(crate) type FitTargets = FitRows<3>;
 type FitAccumulateFn = fn(&mut FitMatrix, &mut FitTargets, &mut [f64; 3], &[f64], [f32; 3]);
 type FitScoreFn = fn(&FitMatrix, &[f64], &[f64]) -> (f64, f64);
 
@@ -101,21 +114,24 @@ pub(crate) struct SplinesContext {
     #[cfg(test)]
     render_row: render::RenderRowFn,
     render_tile: render::RenderTileFn,
+    fill_weights: fn(&render::Sample, usize, usize, usize, &mut [f32]),
+    render_cached_tile: render::CachedTileFn,
     continuous_idct: transform::ContinuousIdctFn,
     dot_contrast: dots::DotContrastFn,
     dot_row_extrema: dot_morphology::RowExtremaFn,
     dot_column_extrema: dot_morphology::ColumnExtremaFn,
-    /// Fitting and dot templates use a fused erf polynomial on SIMD targets.
+    /// Fitting and dot templates use fused erf on NEON and AVX2+FMA.
+    /// SIMD128 and scalar paths retain separate multiply and add rounding.
     blob_weight_row: fn(BlobWeightRow, i32, &mut [f32]),
     add_scaled_fma_f32: AddScaledFn,
     filter_vertical_row: filter::FilterVerticalRowFn,
-    #[cfg(any(not(target_arch = "aarch64"), test))]
+    #[cfg(test)]
     fit_add_scaled: fn(&mut [f64], &[f64], f64),
     fit_accumulate: FitAccumulateFn,
     fit_batch: fn(&mut fit::FitSystem, &fit::FitBatch),
     fit_sub_dot: fn(f64, &[f64], &[f64]) -> f64,
     fit_score: FitScoreFn,
-    #[cfg(any(not(target_arch = "aarch64"), test))]
+    #[cfg(test)]
     cos: fn(f32) -> f32,
     sin_cos: fn(f32) -> (f32, f32),
     atan2: fn(f32, f32) -> f32,
@@ -134,6 +150,8 @@ impl SplinesContext {
             #[cfg(test)]
             render_row: render::Sample::scalar_row,
             render_tile: render::Sample::scalar_tile,
+            fill_weights: render::Sample::fill_weights,
+            render_cached_tile: render::Sample::scalar_cached_tile,
             continuous_idct: transform::continuous_idct_scalar,
             dot_contrast: dots::dot_contrast_scalar,
             dot_row_extrema: dot_morphology::row_scalar,
@@ -141,13 +159,13 @@ impl SplinesContext {
             blob_weight_row: BlobWeightRow::fill_scalar,
             add_scaled_fma_f32: selected_add_scaled_fn(),
             filter_vertical_row: filter::vertical_row_scalar,
-            #[cfg(any(not(target_arch = "aarch64"), test))]
+            #[cfg(test)]
             fit_add_scaled: fit::add_scaled_scalar,
             fit_accumulate: fit::accumulate_fit_scalar,
-            fit_batch: fit::accumulate_batch::<false>,
+            fit_batch: fit::accumulate_batch_scalar,
             fit_sub_dot: fit::sub_dot_scalar,
             fit_score: fit::fit_score_scalar,
-            #[cfg(any(not(target_arch = "aarch64"), test))]
+            #[cfg(test)]
             cos: trig::cos_scalar,
             sin_cos: trig::sin_cos_scalar,
             atan2: trig::atan2_scalar,
@@ -167,6 +185,14 @@ impl SplinesContext {
             #[cfg(feature = "neon")]
             render_tile: |sample, tx, ty, bounds, pixels, sign| unsafe {
                 neon::spline_render_tile_neon(sample, tx, ty, bounds, pixels, sign)
+            },
+            #[cfg(feature = "neon")]
+            fill_weights: |s, x, y, stride, out| unsafe {
+                neon::fill_weights(s, x, y, stride, out)
+            },
+            #[cfg(feature = "neon")]
+            render_cached_tile: |s, tx, ty, bounds, pixels, sign, weights| unsafe {
+                neon::render_tile(s, tx, ty, bounds, pixels, sign, Some(weights))
             },
             continuous_idct: |dct, t| unsafe { neon::continuous_idct_neon(dct, t) },
             dot_contrast: |src, stride, dst, side, bg, slope| unsafe {
@@ -190,7 +216,7 @@ impl SplinesContext {
             fit_accumulate: |ata, atb, btb, row, target| unsafe {
                 fit_neon::accumulate_fit_neon(ata, atb, btb, row, target)
             },
-            fit_batch: fit::accumulate_batch::<true>,
+            fit_batch: fit::accumulate_batch_neon,
             fit_sub_dot: |acc, left, right| unsafe { fit_neon::sub_dot_neon(acc, left, right) },
             fit_score: |ata, rhs, sol| unsafe { fit_neon::fit_score_neon(ata, rhs, sol) },
             ..kernels
@@ -203,6 +229,7 @@ impl SplinesContext {
         let kernels = if avx_fma {
             // SAFETY: these callbacks require AVX and FMA.
             Self {
+                #[cfg(test)]
                 cos: |x| unsafe { trig::cos_fma(x) },
                 sin_cos: |x| unsafe { trig::sin_cos_fma(x) },
                 atan2: |y, x| unsafe { trig::atan2_fma(y, x) },
@@ -240,7 +267,21 @@ impl SplinesContext {
                     crate::avx::spline_render_row_avx2(sample, dy, x, rows, amp)
                 },
                 render_tile: |sample, tx, ty, bounds, pixels, sign| unsafe {
-                    crate::avx::spline_render_tile_avx2(sample, tx, ty, bounds, pixels, sign)
+                    crate::avx::spline_render_tile_avx2(sample, tx, ty, bounds, pixels, sign, None)
+                },
+                fill_weights: |s, x, y, stride, out| unsafe {
+                    crate::avx::fill_weights_avx2(s, x, y, stride, out)
+                },
+                render_cached_tile: |s, tx, ty, bounds, pixels, sign, weights| unsafe {
+                    crate::avx::spline_render_tile_avx2(
+                        s,
+                        tx,
+                        ty,
+                        bounds,
+                        pixels,
+                        sign,
+                        Some(weights),
+                    )
                 },
                 filter_vertical_row: |src, w, bounds, taps, dst| unsafe {
                     crate::avx::vertical_row_avx2(src, w, bounds, taps, dst)
@@ -271,6 +312,7 @@ impl SplinesContext {
                 add_scaled_fma_f32: |dst, src, scale| unsafe {
                     crate::simd::avx::add_scaled_fma_avx2(dst, src, scale)
                 },
+                #[cfg(test)]
                 fit_add_scaled: |dst, src, scale| unsafe {
                     avx::add_scaled_f64_avx2(dst, src, scale)
                 },
@@ -303,7 +345,33 @@ impl SplinesContext {
         #[cfg(all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128"))]
         let kernels = Self {
             continuous_idct: crate::wasm::continuous_idct_wasm,
-            render_tile: crate::wasm::spline_render_tile_wasm,
+            dot_contrast: crate::wasm::dot_contrast_wasm,
+            filter_vertical_row: crate::wasm::vertical_row_wasm,
+            segment_distance: crate::wasm::spline_distance_wasm,
+            ridge_row: crate::wasm::spline_ridge_row_wasm,
+            render_tile: |s, tx, ty, bounds, pixels, sign| {
+                crate::wasm::spline_render_tile_wasm(s, tx, ty, bounds, pixels, sign, None)
+            },
+            fill_weights: crate::wasm::fill_weights_wasm,
+            render_cached_tile: |s, tx, ty, bounds, pixels, sign, weights| {
+                crate::wasm::spline_render_tile_wasm(s, tx, ty, bounds, pixels, sign, Some(weights))
+            },
+            blob_weight_row: crate::wasm::blob_weight_row_wasm,
+            #[cfg(test)]
+            fit_add_scaled: crate::wasm::add_scaled_f64_wasm,
+            fit_accumulate: |ata, atb, btb, row, target| {
+                fit::accumulate_fit_with(
+                    ata,
+                    atb,
+                    btb,
+                    row,
+                    target,
+                    crate::wasm::add_scaled_f64_wasm,
+                )
+            },
+            fit_batch: fit::accumulate_batch_wasm,
+            fit_sub_dot: crate::wasm::sub_dot_wasm,
+            fit_score: crate::wasm::fit_score_wasm,
             dot_row_extrema: dot_morphology::wasm::row,
             dot_column_extrema: dot_morphology::wasm::column,
             ..kernels
@@ -612,7 +680,7 @@ pub(crate) struct BlobWeightRow {
 }
 
 impl BlobWeightRow {
-    fn fill_scalar(self, x0: i32, weights: &mut [f32]) {
+    pub(crate) fn fill_scalar(self, x0: i32, weights: &mut [f32]) {
         for (x, out) in (x0..).zip(weights) {
             let dx = (x as f32 - self.center) * self.step;
             *out = blob_weight(dx, self.dy, self.inv_sigma, self.amp);

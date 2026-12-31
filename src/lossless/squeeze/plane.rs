@@ -160,6 +160,8 @@ pub(crate) fn learn_global_plane_tree(
         side_preds: GLOBAL_PLANE_SIDE_PREDS,
         max_candidates: MA_PHOTO_CANDIDATES,
         modal_offsets: false,
+        threshold_cost: false,
+        lookahead: 0,
         index_first_depth: 0,
         shared_tables: None,
         fine_candidates: 0,

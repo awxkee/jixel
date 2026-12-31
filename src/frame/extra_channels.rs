@@ -40,21 +40,26 @@ use std::borrow::Cow;
 /// Modular data of the extra channel, coded ahead of the frame sections:
 /// the LfGlobal part, one part per DC group and one per AC group.
 #[derive(Clone)]
-pub(super) struct ExtraSections {
-    pub(super) global: BitWriter,
-    pub(super) lf: Vec<BitWriter>,
-    pub(super) ac: Vec<BitWriter>,
+pub(crate) struct ExtraSections {
+    pub(crate) global: BitWriter,
+    pub(crate) lf: Vec<BitWriter>,
+    pub(crate) ac: Vec<BitWriter>,
 }
 
 impl ExtraSections {
-    pub(super) fn bits(&self) -> usize {
+    pub(crate) fn bits(&self) -> usize {
         self.global.bits_written()
             + self.lf.iter().map(BitWriter::bits_written).sum::<usize>()
             + self.ac.iter().map(BitWriter::bits_written).sum::<usize>()
     }
 
     /// Final section padding and TOC size with this extra-channel encoding.
-    fn serialized_size(&self, color_bits: &[usize], dim: &ImageDim, last_pass: usize) -> usize {
+    pub(crate) fn serialized_size(
+        &self,
+        color_bits: &[usize],
+        dim: &ImageDim,
+        last_pass: usize,
+    ) -> usize {
         let mut bits = color_bits.to_vec();
         bits[0] += self.global.bits_written();
         for (i, stream) in self.lf.iter().enumerate() {
@@ -70,10 +75,20 @@ impl ExtraSections {
     }
 }
 
+/// A winning spatial trial can have a different shared DC tree.
+pub(crate) struct SpatialCoding {
+    pub(crate) sections: ExtraSections,
+    pub(crate) tree: super::dc_tokens::DcTreeChoice,
+    pub(crate) code: crate::entropy::OwnedEntropyCode,
+    pub(crate) dc: Vec<Vec<crate::entropy::Token>>,
+    pub(crate) meta: Vec<Vec<crate::entropy::Token>>,
+}
+
 /// Preserve the original lossless-versus-lossy choice before racing exact
 /// representations. A smaller squeezed representation must not turn a plane
 /// that previously stayed lossless into a lossy one.
-pub(super) struct PreparedExtra {
+pub(crate) struct PreparedExtra {
+    pub(crate) spatial: Option<Box<SpatialCoding>>,
     sections: ExtraSections,
     squeezed: Option<crate::lossy_modular::ExtraSqueeze>,
     /// The tail race's candidates when they are already coded.
@@ -385,6 +400,7 @@ impl JointSqueeze {
         let tree = extra_tree::plan_global_squeeze_tree(
             ctx,
             rep_squeeze,
+            false,
             dim,
             streams,
             rep_sections,
@@ -408,14 +424,70 @@ impl JointSqueeze {
 
     fn finish(
         mut self,
+        ctx: &EncodingContext,
+        dim: &ImageDim,
         streams: &mut extra_tree::GlobalStreams<'_>,
         reconstruction: Option<AlphaPlane>,
+        scratch: &mut CoderScratch,
     ) -> PreparedExtra {
+        // Only refine after the palette loses. Function-field selection
+        // reads net_bits, so leave tracked reconstructions alone.
+        let refine = reconstruction.is_none() && ctx.extra_context_trees && dim.num_groups > 1;
+        if refine && self.ans {
+            let (sq, sections) = self.rep.map_or((&self.squeezed, &self.local), |i| {
+                (&self.folds[i].0, &self.folds[i].1)
+            });
+            let saving = self.tree.as_ref().map_or(0, |t| t.saving());
+            // The bit estimate precedes alignment and TOC coding. Avoid tiny wins.
+            if let Some(tree) =
+                extra_tree::plan_global_squeeze_tree(ctx, sq, true, dim, streams, sections, scratch)
+                && tree.saving() > saving + 192
+            {
+                self.tree = Some(tree);
+            }
+        }
+        let mut empty = None;
+        let mut compact = |sq: &crate::lossy_modular::ExtraSqueeze,
+                           sections: &mut ExtraSections| {
+            if !refine {
+                return 0;
+            }
+            let mut saved = 0;
+            for (i, ac) in sections.ac.iter_mut().enumerate() {
+                if ac.bits_written() == 0
+                    || !sq.ac_group_is_zero(i % dim.xsize_groups, i / dim.xsize_groups)
+                {
+                    continue;
+                }
+                // With Gradient over zeros every residual is zero, even
+                // without multipliers. A one-symbol prefix code has no payload.
+                let header = empty.get_or_insert_with(|| {
+                    let mut w = BitWriter::new();
+                    crate::modular::write_group_header_local_tree(&mut w);
+                    let code = crate::modular::build_pixel_code(
+                        &[crate::entropy::Token::new(0, 0)],
+                        scratch,
+                    );
+                    crate::modular::write_tree_and_pixel_histograms(&code, scratch, &mut w);
+                    w
+                });
+                if header.bits_written() < ac.bits_written() {
+                    saved += ac.bits_written() - header.bits_written();
+                    *ac = header.clone();
+                }
+            }
+            saved
+        };
         let net_bits = self.bits();
         if let Some(tree) = self.tree {
-            let mut sections = self.rep.map_or(self.local, |i| self.folds.swap_remove(i).1);
+            let (sq, mut sections) = match self.rep {
+                Some(i) => self.folds.swap_remove(i),
+                None => (self.squeezed, self.local),
+            };
             tree.apply(streams, &mut sections);
+            let net_bits = net_bits.saturating_sub(compact(&sq, &mut sections));
             return PreparedExtra {
+                spatial: None,
                 sections,
                 squeezed: None,
                 folds: Vec::new(),
@@ -424,7 +496,13 @@ impl JointSqueeze {
                 net_bits,
             };
         }
+        compact(&self.squeezed, &mut self.local);
+        for (sq, sections) in &mut self.folds {
+            compact(sq, sections);
+        }
+        let net_bits = self.bits();
         PreparedExtra {
+            spatial: None,
             net_bits,
             sections: self.local,
             squeezed: Some(self.squeezed),
@@ -470,6 +548,7 @@ pub(super) fn prepare_nested_sections(
     }
     let net_bits = global.bits_written() + ac.iter().map(BitWriter::bits_written).sum::<usize>();
     Some(PreparedExtra {
+        spatial: None,
         net_bits,
         sections: ExtraSections {
             global,
@@ -682,7 +761,15 @@ fn prepare_extra_sections_impl(
             drop((lossless, palette, global_tree));
             let squeezed = squeezed.expect("lossy sections come from a squeeze");
             let mut reconstruction = None;
-            if ctx.speed.effort().extra_global_tree {
+            let mut spatial = None;
+            let early = ctx.speed.effort().extra_global_tree;
+            let late = ctx.speed == crate::Speed::Medium
+                && ctx.extra_context_trees
+                && !ctx.extra_black
+                && !track_reconstruction
+                && ans
+                && !single;
+            if early || late {
                 let joint = JointSqueeze::plan(
                     ctx,
                     squeezed,
@@ -697,6 +784,13 @@ fn prepare_extra_sections_impl(
                     ctx,
                     plane,
                     &joint.squeezed,
+                    // Preserve the original palette decision. Only a new
+                    // contender has to beat Medium's cheaper shared coding.
+                    if early {
+                        joint.bits()
+                    } else {
+                        joint.local.bits()
+                    },
                     joint.bits(),
                     dim,
                     last_pass,
@@ -704,19 +798,23 @@ fn prepare_extra_sections_impl(
                     scratch,
                     memo,
                     track_reconstruction.then_some(&mut reconstruction),
+                    &mut spatial,
                 );
-                return levels.unwrap_or_else(|| {
+                let mut result = levels.unwrap_or_else(|| {
                     let reconstruction = reconstruction.or_else(|| {
                         track_reconstruction
                             .then(|| squeezed_reconstruction(plane, joint.squeezed.reconstruct()))
                     });
-                    joint.finish(&mut streams, reconstruction)
+                    joint.finish(ctx, dim, &mut streams, reconstruction, scratch)
                 });
+                result.spatial = spatial;
+                return result;
             }
-            if let Some(levels) = lossy_palette(
+            if let Some(mut levels) = lossy_palette(
                 ctx,
                 plane,
                 &squeezed,
+                lossy.bits(),
                 lossy.bits(),
                 dim,
                 last_pass,
@@ -724,13 +822,16 @@ fn prepare_extra_sections_impl(
                 scratch,
                 memo,
                 track_reconstruction.then_some(&mut reconstruction),
+                &mut spatial,
             ) {
+                levels.spatial = spatial;
                 return levels;
             }
             let reconstruction = reconstruction.or_else(|| {
                 track_reconstruction.then(|| squeezed_reconstruction(plane, squeezed.reconstruct()))
             });
             PreparedExtra {
+                spatial,
                 net_bits: lossy.bits(),
                 sections: lossy,
                 squeezed: squeezed.exact_tail_start().is_some().then_some(squeezed),
@@ -759,6 +860,7 @@ fn prepare_extra_sections_impl(
                 }
             }
             PreparedExtra {
+                spatial: None,
                 sections: lossless,
                 squeezed: None,
                 folds: Vec::new(),
@@ -853,88 +955,177 @@ fn lossy_palette(
     plane: &AlphaPlane,
     squeezed: &crate::lossy_modular::ExtraSqueeze,
     squeezed_bits: usize,
+    final_bits: usize,
     dim: &ImageDim,
     last_pass: usize,
     streams: &mut extra_tree::GlobalStreams<'_>,
     scratch: &mut CoderScratch,
     memo: Option<&LevelsMemo>,
     reconstruction: Option<&mut Option<AlphaPlane>>,
+    alternative: &mut Option<Box<SpatialCoding>>,
 ) -> Option<PreparedExtra> {
     if ctx.extra_plane_tree.is_none() || ctx.extra_step != 1 {
         return None;
     }
     let weights = super::extra_levels::error_weights(plane, dim.xsize, dim.ysize);
     let samples = squeezed.reconstruct();
+    let low_pass = super::extra_levels::LowPass {
+        xsize: dim.xsize,
+        ysize: dim.ysize,
+        squeeze: super::extra_levels::low_pass_error(plane, |i| samples[i], dim.xsize, dim.ysize),
+    };
     let budget = super::extra_levels::squeeze_budget(plane, &samples, &weights);
     let track_reconstruction = reconstruction.is_some();
-    if let Some(reconstruction) = reconstruction {
+    let spatial = ctx.spatial_alpha.as_ref().is_some_and(|p| p.active())
+        && ctx.speed == crate::Speed::Medium
+        && ctx.extra_context_trees
+        && !ctx.extra_black
+        && !track_reconstruction
+        && matches!(plane, AlphaPlane::U8(_));
+    let samples = if let Some(reconstruction) = reconstruction {
         *reconstruction = Some(squeezed_reconstruction(plane, samples));
+        Vec::new()
+    } else if spatial {
+        samples
     } else {
-        drop(samples);
-    }
-    let levels = super::extra_levels::fewest_levels(plane, &weights, budget, ctx.extra_black)?;
-    let estimate = match &levels {
-        AlphaPlane::U8(data) => {
-            crate::lossy_modular::palette_index_bits_u8(data, dim.xsize, dim.ysize)
-        }
-        _ => crate::lossy_modular::palette_index_bits(
-            &levels.to_i32_vec(levels.len()),
-            dim.xsize,
-            dim.ysize,
-        ),
+        Vec::new()
     };
-    if estimate > PALETTE_SCREEN * squeezed_bits as f64 {
-        return None;
-    }
+    let levels = super::extra_levels::fewest_levels(
+        plane,
+        &weights,
+        budget,
+        ctx.extra_black,
+        Some(low_pass),
+    )?;
+    // Slow and slower also try levels priced by how well their indices
+    // follow the neighbors, held to the first levels' errors. 8-bit planes
+    // only: on 162 encodes of 10/12/16-bit planes the priced levels won
+    // once (0.003 % of the bytes) for 16-19 % more encode time.
+    let priced = (ctx.speed >= crate::Speed::Slow && matches!(plane, AlphaPlane::U8(_)))
+        .then(|| {
+            super::extra_levels::predictable_levels(
+                plane,
+                &weights,
+                ctx.extra_black,
+                low_pass,
+                &levels,
+            )
+        })
+        .flatten();
     let single = dim.xsize <= K_GROUP_DIM && dim.ysize <= K_GROUP_DIM;
     let ans = !streams.code.use_prefix_code;
     let groups = dim.num_dc_groups;
-    let code = |scratch: &mut CoderScratch| {
-        let palette = extra_palette(&levels);
-        let local_palette = palette.as_ref().filter(|_| !single);
-        let sections = lossless_sections(
-            ctx,
-            &levels,
-            local_palette,
-            false,
-            dim,
-            groups,
-            ans,
-            scratch,
-        );
-        let tree = extra_tree::plan_global_extra_tree(
-            ctx,
-            &levels,
-            palette.as_ref(),
-            dim,
-            last_pass,
-            streams,
-            &sections,
-            scratch,
-        );
-        (sections, tree)
+    let mut measure = |levels: &AlphaPlane, screen: f64| {
+        let estimate = match levels {
+            AlphaPlane::U8(data) => {
+                crate::lossy_modular::palette_index_bits_u8(data, dim.xsize, dim.ysize)
+            }
+            _ => crate::lossy_modular::palette_index_bits(
+                &levels.to_i32_vec(levels.len()),
+                dim.xsize,
+                dim.ysize,
+            ),
+        };
+        if estimate > screen {
+            return None;
+        }
+        let code = |scratch: &mut CoderScratch| {
+            let palette = extra_palette(levels);
+            let local_palette = palette.as_ref().filter(|_| !single);
+            let sections =
+                lossless_sections(ctx, levels, local_palette, false, dim, groups, ans, scratch);
+            let tree = extra_tree::plan_global_extra_tree(
+                ctx,
+                levels,
+                palette.as_ref(),
+                dim,
+                last_pass,
+                streams,
+                &sections,
+                scratch,
+            );
+            (sections, tree)
+        };
+        let slot = memo.and_then(|memo| memo.slot(levels));
+        let coding = match slot.as_ref() {
+            Some(slot) => Cow::Borrowed(slot.get_or_init(|| code(scratch))),
+            None => Cow::Owned(code(scratch)),
+        };
+        let (sections, tree) = coding.as_ref();
+        let bits = sections.bits() - tree.as_ref().map_or(0, |t| t.saving());
+        Some((bits, coding.into_owned()))
     };
-    let slot = memo.and_then(|memo| memo.slot(&levels));
-    let coding = match slot.as_ref() {
-        Some(slot) => Cow::Borrowed(slot.get_or_init(|| code(scratch))),
-        None => Cow::Owned(code(scratch)),
-    };
-    let (sections, tree) = coding.as_ref();
-    let net_bits = sections.bits() - tree.as_ref().map_or(0, |t| t.saving());
-    if net_bits >= squeezed_bits {
-        return None;
+    let mut best = None;
+    let mut net_bits = squeezed_bits;
+    let mut first_bits = None;
+    for (i, level) in std::iter::once(&levels).chain(priced.as_ref()).enumerate() {
+        if let Some((bits, coding)) = measure(level, PALETTE_SCREEN * squeezed_bits as f64) {
+            if i == 0 {
+                first_bits = Some(bits);
+            }
+            if bits < net_bits {
+                net_bits = bits;
+                best = Some((level, coding));
+            }
+        }
     }
-    let (mut sections, tree) = coding.into_owned();
+    let incumbent = best.as_ref().map(|(level, _)| *level);
+    let ceiling = if incumbent.is_some() {
+        net_bits
+    } else {
+        final_bits
+    };
+    if spatial && ceiling >= 8192 && first_bits.is_none_or(|bits| bits <= 2 * ceiling) {
+        let mut proposals = super::extra_levels::spatial_levels(
+            plane, &weights, budget, low_pass, &levels, incumbent, &samples,
+        );
+        // The levels Slow prices by their neighbors' context join the
+        // trial: they win on other planes than the two spatial prices.
+        proposals.extend(super::extra_levels::predictable_levels(
+            plane,
+            &weights,
+            ctx.extra_black,
+            low_pass,
+            &levels,
+        ));
+        // Leave room for section alignment and table-of-contents changes.
+        let margin = 512.max(ceiling / 20);
+        let mut trial = None;
+        let mut trial_bits = net_bits;
+        for level in &proposals {
+            if let Some((bits, coding)) = measure(level, 2.0 * ceiling as f64)
+                && bits + margin < ceiling
+                && bits < trial_bits
+            {
+                trial_bits = bits;
+                trial = Some(coding);
+            }
+        }
+        if let Some((sections, tree)) = trial {
+            *alternative = Some(Box::new(match tree {
+                Some(tree) => tree.into_spatial(sections),
+                None => SpatialCoding {
+                    sections,
+                    tree: streams.tree.clone(),
+                    code: streams.code.clone(),
+                    dc: streams.dc.clone(),
+                    meta: streams.meta.clone(),
+                },
+            }));
+        }
+    }
+    let (levels, (mut sections, tree)) = best?;
     if let Some(tree) = tree {
         tree.apply(streams, &mut sections);
     }
     Some(PreparedExtra {
+        spatial: None,
         net_bits,
         sections,
         squeezed: None,
         folds: Vec::new(),
         global_code_ans: ans,
-        reconstruction: track_reconstruction.then_some(levels),
+        reconstruction: track_reconstruction.then(|| levels.clone()),
     })
 }
 

@@ -189,3 +189,69 @@ fn lossy_palette_keeps_the_full_value_only_for_a_black_plate() {
         assert_eq!(s == 65535, l == 65535);
     }
 }
+
+#[test]
+fn shared_illustration_averages_fit_one_group() {
+    let pool = crate::thread_pool::ThreadPool::new(1);
+    for (w, h) in [(137, 129), (129, 137), (8192, 37), (37, 8193)] {
+        let source = PlainInput {
+            color: (0..3).map(|c| ramp(w, h, c)).collect(),
+            extra: vec![(ramp(w, h, 7), 0.0)],
+            max: 65535.0,
+            coding: CodingTransform::YCbCr,
+        };
+        let p = Pyramid::plain_with_schedule(
+            &source,
+            w,
+            h,
+            super::PlainSchedule::Illustration(0.5),
+            true,
+            &pool,
+        )
+        .unwrap();
+        assert!(p.channels[0].w.max(p.channels[0].h) <= p.group_dim());
+        assert_eq!(p.steps.len() == 6, w.max(h) <= 8192);
+        assert!(p.steps.iter().all(|s| s.in_place && s.num_c == 3));
+        assert_eq!(p.quants.last(), Some(&1));
+    }
+}
+
+#[test]
+fn luma_first_keeps_average_multipliers_and_alpha_with_their_planes() {
+    let pool = crate::thread_pool::ThreadPool::new(1);
+    let (w, h) = (97, 81);
+    let colors = [-5200, 9100, 1300];
+    let alpha = ramp(w, h, 19);
+    let source = PlainInput {
+        color: colors.iter().map(|&v| vec![v; w * h]).collect(),
+        extra: vec![(alpha.clone(), 0.0)],
+        max: 65535.0,
+        coding: CodingTransform::YCbCr,
+    };
+    for (d, order) in [(0.55, [0, 1, 2]), (0.7, [1, 2, 0]), (2.0, [1, 2, 0])] {
+        let p = Pyramid::plain_with_schedule(
+            &source,
+            w,
+            h,
+            super::PlainSchedule::Illustration(d),
+            true,
+            &pool,
+        )
+        .unwrap();
+        for (i, plane) in order.into_iter().enumerate() {
+            let q = p.quants[i] as i32;
+            assert!(
+                p.channels[i]
+                    .data
+                    .iter()
+                    .all(|&v| (v * q - colors[plane]).abs() <= q / 2)
+            );
+        }
+        assert!(
+            p.channels[3..p.channels.len() - 1]
+                .iter()
+                .all(|ch| ch.data.iter().all(|&v| v == 0))
+        );
+        assert_eq!(p.decoded_extra(0), alpha);
+    }
+}

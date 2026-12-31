@@ -47,7 +47,7 @@ use crate::static_entropy_codes::K_NUM_DC_CONTEXTS;
 use crate::util::{HeapMatrix, heap_array};
 use std::ops::{Deref, DerefMut};
 
-pub(crate) const LZ77_MAX_CONTEXTS: usize = 4096;
+pub(crate) const LZ77_MAX_CONTEXTS: usize = 16384;
 const DC_PREDICTOR_SLOTS: usize = 2 * K_NUM_DC_CONTEXTS;
 
 pub(crate) struct DcPredictorScratch {

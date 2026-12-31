@@ -269,12 +269,9 @@ pub(super) fn large_levels<const BIASED: bool, const SAVE_LEVELS: bool>(
     (dq(q0), dq(q1), log(q0), log(q1))
 }
 
-/// Spline trials price a single DCT8 plane and ignore only DC. Ties
-/// round away from zero, so lanes with |a| >= max(threshold, 0.5)
-/// are exactly the nonzero levels. Skip rounding, lookup and counting
-/// for the many rows that contribute only squared error. Preserve the
-/// generic kernel's lane order and separate multiply and add operations.
+/// Use the fixed DCT8 geometry directly for the many small spline trials.
 #[cfg(feature = "splines")]
+#[inline]
 #[target_feature(enable = "neon")]
 pub(crate) fn spline_sse_and_rate_neon(
     coeff: &[f32; 64],
@@ -284,66 +281,20 @@ pub(crate) fn spline_sse_and_rate_neon(
     thr: &[f32; 4],
     scan_pos: &[u32],
 ) -> (f32, usize, f32, u32) {
-    assert!(scan_pos.len() >= 64);
-    let thresholds = thr.map(|t| vmaxq_f32(vdupq_n_f32(t), vdupq_n_f32(0.5)));
-    let mut sse_acc = vdupq_n_f32(0.0);
-    let mut nz_acc = vdupq_n_u32(0);
-    let mut mag_acc = vdupq_n_f32(0.0);
-    let mut scan_acc = vdupq_n_u32(0);
-    for y in 0..8 {
-        let i = y * 8;
-        let thr0 = thresholds[(y / 4) * 2];
-        let thr1 = thresholds[(y / 4) * 2 + 1];
-        // SAFETY: each row has two four-lane vectors in both arrays.
-        let scaled = |i| unsafe {
-            vmulq_f32(
-                vmulq_n_f32(vld1q_f32(inv_matrix.as_ptr().add(i)), q_scaled),
-                vld1q_f32(coeff.as_ptr().add(i)),
-            )
-        };
-        let mut a0 = scaled(i);
-        let a1 = scaled(i + 4);
-        if y == 0 {
-            a0 = vsetq_lane_f32::<0>(0.0, a0);
-        }
-        let rate0 = vcgeq_f32(vabsq_f32(a0), thr0);
-        let rate1 = vcgeq_f32(vabsq_f32(a1), thr1);
-        let (d0, d1) = if vmaxvq_u32(vorrq_u32(rate0, rate1)) != 0 {
-            let q0 = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vrndaq_f32(a0)), rate0));
-            let q1 = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vrndaq_f32(a1)), rate1));
-            let tables = SmallLevelTables::new(bias);
-            let lk0 = SmallLevelIndex::new(vabsq_f32(q0));
-            let lk1 = SmallLevelIndex::new(vabsq_f32(q1));
-            let mut dq0 = tables.dequantized(lk0, q0);
-            let mut dq1 = tables.dequantized(lk1, q1);
-            let mut lg0 = tables.log2p1(lk0);
-            let mut lg1 = tables.log2p1(lk1);
-            if vmaxvq_u32(vorrq_u32(lk0.big, lk1.big)) != 0 {
-                dq0 = vbslq_f32(lk0.big, neon_dequantized_level_f32(q0, *bias), dq0);
-                dq1 = vbslq_f32(lk1.big, neon_dequantized_level_f32(q1, *bias), dq1);
-                lg0 = vbslq_f32(lk0.big, neon_log2p1_f32(vabsq_f32(q0)), lg0);
-                lg1 = vbslq_f32(lk1.big, neon_log2p1_f32(vabsq_f32(q1)), lg1);
-            }
-            mag_acc = vaddq_f32(vaddq_f32(mag_acc, lg0), lg1);
-            // SAFETY: scan_pos covers 64 entries and i is at most 56.
-            let sv0 = unsafe { vld1q_u32(scan_pos.as_ptr().add(i)) };
-            let sv1 = unsafe { vld1q_u32(scan_pos.as_ptr().add(i + 4)) };
-            scan_acc = vmaxq_u32(scan_acc, vandq_u32(sv0, rate0));
-            scan_acc = vmaxq_u32(scan_acc, vandq_u32(sv1, rate1));
-            // A set comparison lane is all ones.
-            nz_acc = vsubq_u32(vsubq_u32(nz_acc, rate0), rate1);
-            (vsubq_f32(a0, dq0), vsubq_f32(a1, dq1))
-        } else {
-            (a0, a1)
-        };
-        sse_acc = vaddq_f32(sse_acc, vmulq_f32(d0, d0));
-        sse_acc = vaddq_f32(sse_acc, vmulq_f32(d1, d1));
-    }
-    (
-        vaddvq_f32(sse_acc),
-        vaddvq_u32(nz_acc) as usize,
-        vaddvq_f32(mag_acc),
-        vmaxvq_u32(scan_acc),
+    sse_and_rate_neon_impl::<true, false, 1, 1>(
+        coeff,
+        inv_matrix,
+        q_scaled,
+        *bias,
+        8,
+        8,
+        4,
+        1,
+        1,
+        crate::inflated_cost::rate_log2_lut(),
+        thr,
+        scan_pos,
+        &mut [],
     )
 }
 
@@ -357,12 +308,10 @@ static LOG2P1_SMALL: std::sync::LazyLock<[f32; crate::group::SMALL_LEVELS]> =
     });
 
 /// Byte indices of four integer levels into a 16-entry `f32` table.
-/// Out-of-range lanes read zero. Spline scoring also needs their mask.
+/// Out-of-range lanes read zero.
 #[derive(Clone, Copy)]
 pub(crate) struct SmallLevelIndex {
     bytes: uint8x16_t,
-    #[cfg(feature = "splines")]
-    pub(crate) big: uint32x4_t,
 }
 
 impl SmallLevelIndex {
@@ -380,8 +329,6 @@ impl SmallLevelIndex {
         );
         Self {
             bytes: vreinterpretq_u8_u32(bytes),
-            #[cfg(feature = "splines")]
-            big: vceqq_u32(k, sixteen),
         }
     }
 }
@@ -511,8 +458,20 @@ mod tests {
                         // SAFETY: the two kernels use NEON and all 64 entries of this DCT8 plane.
                         let (a, b) = unsafe {
                             (
-                                sse_and_rate_neon::<true>(
-                                    &coeff, &inv, q, bias, 8, 8, 4, 1, 1, lut, &thr, scan,
+                                super::sse_and_rate_neon_impl::<true, false, 0, 0>(
+                                    &coeff,
+                                    &inv,
+                                    q,
+                                    bias,
+                                    8,
+                                    8,
+                                    4,
+                                    1,
+                                    1,
+                                    lut,
+                                    &thr,
+                                    scan,
+                                    &mut [],
                                 ),
                                 super::spline_sse_and_rate_neon(&coeff, &inv, q, &bias, &thr, scan),
                             )

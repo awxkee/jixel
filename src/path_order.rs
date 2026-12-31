@@ -185,15 +185,23 @@ pub(crate) fn order_sets(
     const PARALLEL_SET_POINTS: usize = 512;
     const SMALL_SET_POINTS: usize = 16_384;
     let mut workers = workers.filter(|(pool, _)| {
-        pool.num_threads() > 1
-            && sets
-                .iter()
-                .zip(movable)
-                .filter(|(points, movable)| {
-                    **movable && (PARALLEL_SET_POINTS..=MAX_POINTS).contains(&points.len())
-                })
-                .nth(1)
-                .is_some()
+        if pool.num_threads() <= 1 {
+            return false;
+        }
+        // Dot atlases spread thousands of positions across many small sets.
+        // Charge the work available to other threads, excluding the largest
+        // indivisible search. Two large sets still pass the same threshold.
+        let (mut total, mut largest) = (0, 0);
+        for (points, &can_move) in sets.iter().zip(movable) {
+            if can_move && (2..=MAX_POINTS).contains(&points.len()) {
+                total += points.len();
+                largest = largest.max(points.len());
+                if total - largest >= PARALLEL_SET_POINTS {
+                    return true;
+                }
+            }
+        }
+        false
     });
     let sweeps_for = |i: usize| {
         if movable[i] && sets[i].len() > HELD_KARP_MAX {
@@ -989,6 +997,26 @@ mod tests {
         (0..n)
             .map(|_| ((next() % 400) as i32, (next() % 300) as i32))
             .collect()
+    }
+
+    #[test]
+    fn many_small_position_sets_match_serial_order() {
+        let sets: Vec<_> = (1..=32).map(|seed| scatter(32, seed)).collect();
+        let movable: Vec<_> = (0..sets.len()).map(|i| i % 5 != 0).collect();
+        let given = || sets.iter().map(|p| (0..p.len()).rev().collect()).collect();
+        let pool = ThreadPool::new(4);
+        let mut scratch = CoderScratch::lossless();
+        for shared in [false, true] {
+            let serial = order_sets(&sets, &movable, given(), shared, None);
+            let parallel = order_sets(
+                &sets,
+                &movable,
+                given(),
+                shared,
+                Some((&pool, &mut scratch)),
+            );
+            assert_eq!(parallel, serial);
+        }
     }
 
     #[test]

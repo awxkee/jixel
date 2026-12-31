@@ -1532,6 +1532,7 @@ where
         huffman_pool,
         select_configs,
         AcClustering::Prefix {
+            final_ac: false,
             isolate_single_symbol: true,
             max_clusters: super::cluster::CLUSTERS_LIMIT,
         },
@@ -3718,6 +3719,7 @@ enum AcClustering {
     /// UltraFast's luma and chroma DCT8 block contexts, likewise.
     Dct8LumaChroma(u64),
     Prefix {
+        final_ac: bool,
         isolate_single_symbol: bool,
         max_clusters: usize,
     },
@@ -3726,6 +3728,7 @@ enum AcClustering {
 impl AcClustering {
     fn prefix(speed: crate::Speed) -> Self {
         AcClustering::Prefix {
+            final_ac: false,
             isolate_single_symbol: false,
             max_clusters: if speed.effort().wide_clustering {
                 super::cluster::CLUSTERS_LIMIT
@@ -3994,7 +3997,11 @@ pub(crate) fn finalize_default_ac(
     let contexts = default_context_histograms(streams, num_contexts, Some(pool));
     let tokens = streams.iter().map(|s| s.len() as u64).sum::<u64>();
     let clustering = if speed.effort().ac_prefix_clustering {
-        AcClustering::prefix(speed)
+        let mut clustering = AcClustering::prefix(speed);
+        if let AcClustering::Prefix { final_ac, .. } = &mut clustering {
+            *final_ac = speed == crate::Speed::Fastest && tokens >= 16_384;
+        }
+        clustering
     } else if speed == crate::Speed::UltraFast
         && num_contexts == DCT8_CONTEXTS
         && tokens <= u64::from(u32::MAX)
@@ -4083,11 +4090,13 @@ fn ac_code_from_counts(
     let mut histograms;
     let mut context_map: Vec<u8> = Vec::new();
     if let AcClustering::Prefix {
+        final_ac,
         isolate_single_symbol,
         max_clusters,
     } = clustering
     {
         histograms = super::cluster::cluster_histograms_with_pool(
+            final_ac,
             &contexts,
             &mut context_map,
             huffman_pool,
@@ -6139,6 +6148,16 @@ fn flipped_mode_code(
     }
 }
 
+/// The default prefix stream always participates in the exact size race.
+pub(crate) fn prefix_token_stream(
+    tokens: &[Token],
+    num_contexts: usize,
+    huffman_pool: &mut Vec<HuffmanNode>,
+) -> BitWriter {
+    let prefix = optimize_entropy_code(tokens, num_contexts, huffman_pool);
+    serialize_token_stream(tokens, &prefix, huffman_pool)
+}
+
 /// A standalone token stream with its own entropy code — a context tree, a
 /// coefficient order, a patch dictionary — serialized (the `no_lz77` bit,
 /// the code, the tokens) as the smallest by exact bits of the clustered
@@ -6153,8 +6172,7 @@ pub(crate) fn raced_token_stream(
     num_contexts: usize,
     huffman_pool: &mut Vec<HuffmanNode>,
 ) -> BitWriter {
-    let prefix = optimize_entropy_code(tokens, num_contexts, huffman_pool);
-    let mut best = serialize_token_stream(tokens, &prefix, huffman_pool);
+    let mut best = prefix_token_stream(tokens, num_contexts, huffman_pool);
     let selected = optimize_entropy_code_ac_streams(
         std::iter::once(tokens),
         num_contexts,
