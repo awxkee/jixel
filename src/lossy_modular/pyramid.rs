@@ -85,6 +85,9 @@ pub(crate) struct Pyramid {
     /// The frame's group_size_shift: groups of 128 << it pixels, LF groups
     /// 8x that.
     pub(crate) group_shift: u32,
+    /// Samples per tag the tree learner aims for (`forest::SAMPLE_TARGET`
+    /// unless a slower tier raises it).
+    pub(crate) sample_target: usize,
     /// An unsqueezed lossless extra channel coded through a Palette transform
     /// after the squeeze: its index in the squeezed channel list. Channel 0
     /// is then the palette's meta channel (the entries, ascending) and the
@@ -281,6 +284,7 @@ impl Pyramid {
             ysize,
             patches: Vec::new(),
             group_shift: GroupLayout::DEFAULT.shift,
+            sample_target: super::forest::SAMPLE_TARGET,
             palette: None,
             crop: None,
         })
@@ -298,6 +302,28 @@ impl Pyramid {
         unsqueeze_lossless: bool,
         pool: &ThreadPool,
     ) -> Option<Self> {
+        Self::plain_with_schedule(
+            input,
+            xsize,
+            ysize,
+            super::PlainSchedule::Standard(distance),
+            unsqueeze_lossless,
+            pool,
+        )
+    }
+
+    pub(super) fn plain_with_schedule(
+        input: &PlainInput,
+        xsize: usize,
+        ysize: usize,
+        schedule: super::PlainSchedule,
+        unsqueeze_lossless: bool,
+        pool: &ThreadPool,
+    ) -> Option<Self> {
+        let (distance, illustration) = match schedule {
+            super::PlainSchedule::Standard(d) => (d, false),
+            super::PlainSchedule::Illustration(d) => (d, true),
+        };
         let num_color = input.color.len();
         debug_assert!(num_color == 1 || num_color == 3);
         let num_c = num_color + input.extra.len();
@@ -350,15 +376,33 @@ impl Pyramid {
             num_c
         };
         let unsqueezed = num_c - squeezed;
-        let steps = lossy_squeeze_steps_chroma(xsize, ysize, squeezed, &chroma);
+        // Keep aligned color edges on the same grid throughout the pyramid.
+        let pre: &[usize] = if illustration { &[] } else { &chroma };
+        let mut steps = lossy_squeeze_steps_chroma(xsize, ysize, squeezed, pre);
+        let groups = if illustration {
+            GroupLayout::LARGE
+        } else {
+            GroupLayout::DEFAULT
+        };
+        // Three halvings per axis put the averages on an 8x8 grid.
+        // They must fit a global group, so retain the full pyramid for
+        // images wider or taller than eight groups.
+        if illustration && xsize.max(ysize) <= 8 * groups.dim() {
+            steps.truncate(6);
+        }
         let n_pre: usize = steps.iter().filter(|s| !s.in_place).map(|s| s.num_c).sum();
         let mut channels = full_size_channels(planes.into_iter(), xsize, ysize);
         for s in &steps {
             apply_step_forward(&mut channels, s);
         }
+        let fill = if illustration {
+            super::quantize::majority_fill(&channels)
+        } else {
+            None
+        };
         let exact = channels.clone();
         let nb = channels.len();
-        let quants: Vec<u32> = channels
+        let mut quants: Vec<u32> = channels
             .iter_mut()
             .enumerate()
             .map(|(i, ch)| {
@@ -371,22 +415,57 @@ impl Pyramid {
                 } else {
                     roles[i % squeezed]
                 };
-                let q = plain_step(
-                    role,
-                    distance,
-                    ch.hshift,
-                    ch.vshift,
-                    input.max,
-                    input.coding,
-                );
+                let q = if illustration {
+                    super::quantize::illustration_step(
+                        role,
+                        distance,
+                        ch.hshift,
+                        ch.vshift,
+                        input.max,
+                        i < num_color,
+                        i % num_color,
+                    )
+                } else {
+                    plain_step(
+                        role,
+                        distance,
+                        ch.hshift,
+                        ch.vshift,
+                        input.max,
+                        input.coding,
+                    )
+                };
+                let q = match fill {
+                    Some(color) if i < 3 => super::quantize::fill_step(q, color[i]),
+                    _ => q,
+                };
                 quantize_channel_divide(ch, q);
                 q as u32
             })
             .collect();
-        requantize(&mut channels, &quants, &steps, exact, Deadzone::COLOR, pool);
+        let dz = if illustration {
+            Deadzone::NONE
+        } else {
+            Deadzone::COLOR
+        };
+        requantize(&mut channels, &quants, &steps, exact, dz, pool);
+        let luma_first = illustration && distance > 0.55;
+        if luma_first {
+            // A pure permutation commutes with each shared Squeeze.
+            // Put Y first so both chroma planes can refer to it. Keep
+            // each multiplier with its plane and leave alpha untouched.
+            debug_assert!(ycbcr && squeezed == 3 && n_pre == 0);
+            for triplet in channels[..nb - unsqueezed].as_chunks_mut::<3>().0 {
+                triplet.rotate_left(1);
+            }
+            for triplet in quants[..nb - unsqueezed].as_chunks_mut::<3>().0 {
+                triplet.rotate_left(1);
+            }
+        }
         let layout = Layout::Plain {
             ycbcr,
             rct,
+            luma_first,
             extra: input.extra.len(),
         };
         Some(Self {
@@ -394,12 +473,19 @@ impl Pyramid {
             quants,
             steps,
             layout,
-            epf: layout.epf(distance),
+            epf: if luma_first {
+                (1, (1.3 * distance).min(2.0))
+            } else if illustration {
+                (1, 1.3)
+            } else {
+                layout.epf(distance)
+            },
             dc_frame: false,
             xsize,
             ysize,
             patches: Vec::new(),
-            group_shift: GroupLayout::DEFAULT.shift,
+            group_shift: groups.shift,
+            sample_target: super::forest::SAMPLE_TARGET,
             palette: None,
             crop: None,
         })

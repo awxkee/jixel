@@ -18,16 +18,12 @@ struct DotPlacement {
     template: Arc<super::dots::DotTemplate>,
     x0: i32,
     y0: i32,
-    quantized: bool,
 }
 
 impl DotPlacement {
     fn row(&self, y: usize, x: usize, rows: [&mut [f32]; 3], sign: f32) {
-        let (side, planes) = if self.quantized {
-            (self.template.side, &self.template.xyb)
-        } else {
-            (self.template.trial_side, &self.template.trial_xyb)
-        };
+        let side = self.template.side;
+        let planes = &self.template.xyb;
         let start = (y as i32 - self.y0) as usize * side + (x as i32 - self.x0) as usize;
         for (row, source) in rows.into_iter().zip(planes.chunks_exact(side * side)) {
             let src = &source[start..][..row.len()];
@@ -45,8 +41,7 @@ fn add_dot_row(row: &mut [f32], src: &[f32], sign: f32, add_scaled: AddScaledFn)
     }
 }
 
-/// A batch can borrow its templates until all bands finish. Each placement
-/// needs only the center and one template for both steps of a replacement.
+/// A batch borrows its lattice templates until all row bands finish.
 #[derive(Clone, Copy)]
 pub(super) struct DotDraw<'a> {
     pub(super) center: Point<i32>,
@@ -60,37 +55,26 @@ impl DotDraw<'_> {
         first: usize,
         stride: usize,
         add_scaled: AddScaledFn,
-        replace: bool,
     ) {
         let end = first + band[0].len() / stride;
-        let mut draw = |radius: i32, planes: &[f32], sign| {
-            let side = (2 * radius + 1) as usize;
-            let (x, y) = (self.center.x - radius, self.center.y - radius);
-            let left = x.max(0) as usize;
-            let right = (x + side as i32).clamp(0, stride as i32) as usize;
-            let top = y.max(first as i32) as usize;
-            let bottom = (y + side as i32).clamp(0, end as i32) as usize;
-            if left >= right || top >= bottom {
-                return;
-            }
-            let start = (top as i32 - y) as usize * side + (left as i32 - x) as usize;
-            let pos = (top - first) * stride + left;
-            let width = right - left;
-            for j in 0..bottom - top {
-                for (dst, src) in band.iter_mut().zip(planes.chunks_exact(side * side)) {
-                    let row = &mut dst[pos + j * stride..][..width];
-                    add_dot_row(row, &src[start + j * side..][..width], sign, add_scaled);
-                }
-            }
-        };
         let t = self.template;
-        draw(
-            t.trial_radius,
-            &t.trial_xyb,
-            if replace { 1.0 } else { -1.0 },
-        );
-        if replace && !t.empty {
-            draw(t.radius, &t.xyb, -1.0);
+        let side = t.side;
+        let (x, y) = (self.center.x - t.radius, self.center.y - t.radius);
+        let left = x.max(0) as usize;
+        let right = (x + side as i32).clamp(0, stride as i32) as usize;
+        let top = y.max(first as i32) as usize;
+        let bottom = (y + side as i32).clamp(0, end as i32) as usize;
+        if left >= right || top >= bottom {
+            return;
+        }
+        let start = (top as i32 - y) as usize * side + (left as i32 - x) as usize;
+        let pos = (top - first) * stride + left;
+        let width = right - left;
+        for j in 0..bottom - top {
+            for (dst, src) in band.iter_mut().zip(t.xyb.chunks_exact(side * side)) {
+                let row = &mut dst[pos + j * stride..][..width];
+                add_dot_row(row, &src[start + j * side..][..width], -1.0, add_scaled);
+            }
         }
     }
 }
@@ -119,6 +103,40 @@ impl Sample {
             *rx += self.color[0] * li;
             *ry += self.color[1] * li;
             *rb += self.color[2] * li;
+        }
+    }
+
+    pub(super) fn fill_weights(&self, x: usize, y: usize, stride: usize, out: &mut [f32]) {
+        for (j, row) in out.chunks_exact_mut(stride).enumerate() {
+            let dy = (y + j) as f32 - self.position.y;
+            for (k, v) in row.iter_mut().enumerate() {
+                *v = blob_weight(
+                    (x + k) as f32 - self.position.x,
+                    dy,
+                    self.inv_sigma,
+                    self.amp,
+                );
+            }
+        }
+    }
+
+    pub(super) fn scalar_cached_tile(
+        &self,
+        tx: usize,
+        ty: usize,
+        (x0, x1, y0, y1): (usize, usize, usize, usize),
+        pixels: &mut [[f32; 64]; 3],
+        sign: f32,
+        (data, stride): (&[f32], usize),
+    ) {
+        for y in y0..y1 {
+            let row = &data[(y - y0) * stride..][..8];
+            for (plane, c) in pixels.iter_mut().zip(self.color) {
+                let out = &mut plane[(y - ty) * 8..][..8];
+                for x in x0 - tx..x1 - tx {
+                    out[x] += row[x] * (c * sign);
+                }
+            }
         }
     }
 
@@ -156,14 +174,23 @@ pub(crate) type RenderRowFn = fn(&Sample, f32, usize, [&mut [f32]; 3], f32);
 pub(crate) type RenderTileFn =
     fn(&Sample, usize, usize, (usize, usize, usize, usize), &mut [[f32; 64]; 3], f32);
 
+/// The weights start at (tx, y0) and include padding for masked lanes.
+pub(super) type CachedTileFn = fn(
+    &Sample,
+    usize,
+    usize,
+    (usize, usize, usize, usize),
+    &mut [[f32; 64]; 3],
+    f32,
+    (&[f32], usize),
+);
+
 pub(crate) struct RenderPlan {
     samples: Vec<Sample>,
     dot: Option<DotPlacement>,
     pub(crate) bounds: Option<PixelBox>,
     width: usize,
-    #[cfg(test)]
-    row: RenderRowFn,
-    tile: RenderTileFn,
+    kernels: &'static super::SplinesContext,
 }
 
 impl RenderPlan {
@@ -222,9 +249,7 @@ impl RenderPlan {
             dot: None,
             bounds: None,
             width: w,
-            #[cfg(test)]
-            row: ctx.spline_kernels.render_row,
-            tile: ctx.spline_kernels.render_tile,
+            kernels: ctx.spline_kernels,
         };
         if arc <= 0.0 {
             return plan;
@@ -278,8 +303,7 @@ impl RenderPlan {
         plan
     }
 
-    /// Shared Gaussian proposal. The retained set is checked using the
-    /// quantized pixels before it is accepted.
+    /// Use the same lattice samples as the decoder for every trial and draw.
     pub(crate) fn dot(
         ctx: &EncodingContext,
         center: Point<i32>,
@@ -287,33 +311,7 @@ impl RenderPlan {
         w: usize,
         h: usize,
     ) -> Self {
-        Self::dot_impl(ctx, center, template, w, h, false)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn quantized_dot(
-        ctx: &EncodingContext,
-        center: Point<i32>,
-        template: Arc<super::dots::DotTemplate>,
-        w: usize,
-        h: usize,
-    ) -> Self {
-        Self::dot_impl(ctx, center, template, w, h, true)
-    }
-
-    fn dot_impl(
-        ctx: &EncodingContext,
-        center: Point<i32>,
-        template: Arc<super::dots::DotTemplate>,
-        w: usize,
-        h: usize,
-        quantized: bool,
-    ) -> Self {
-        let (radius, side) = if quantized {
-            (template.radius, template.side)
-        } else {
-            (template.trial_radius, template.trial_side)
-        };
+        let (radius, side) = (template.radius, template.side);
         let x0 = center.x - radius;
         let y0 = center.y - radius;
         let mut plan = Self {
@@ -321,22 +319,19 @@ impl RenderPlan {
             dot: None,
             bounds: None,
             width: w,
-            #[cfg(test)]
-            row: ctx.spline_kernels.render_row,
-            tile: ctx.spline_kernels.render_tile,
+            kernels: ctx.spline_kernels,
         };
         let left = x0.clamp(0, w as i32) as usize;
         let top = y0.clamp(0, h as i32) as usize;
         let right = (x0 + side as i32).clamp(0, w as i32) as usize;
         let bottom = (y0 + side as i32).clamp(0, h as i32) as usize;
-        if (!quantized || !template.empty) && left < right && top < bottom {
+        if left < right && top < bottom {
             plan.bounds = Some((left, top, right - 1, bottom - 1));
             plan.dot = Some(DotPlacement {
                 add_scaled: ctx.add_scaled,
                 template,
                 x0,
                 y0,
-                quantized,
             });
         }
         plan
@@ -362,7 +357,7 @@ impl RenderPlan {
             for y in y0..y1 {
                 let [rx, ry, rb] = image.all_plane_rows_mut(y);
                 sample.row(
-                    self.row,
+                    self.kernels.render_row,
                     y,
                     x0,
                     [&mut rx[x0..x1], &mut ry[x0..x1], &mut rb[x0..x1]],
@@ -487,6 +482,113 @@ pub(crate) struct TiledSpline {
     sample_indices: Vec<usize>,
 }
 
+/// Color alternatives share arc samples but can have different clipping
+/// windows. Store the spatial weights over their union. A knot deletion
+/// can also leave a prefix of the incumbent's samples unchanged.
+#[derive(Default)]
+pub(super) struct RenderWeights {
+    entries: Vec<WeightWindow>,
+    data: Vec<f32>,
+}
+
+struct WeightWindow {
+    position: Point<f32>,
+    amp: f32,
+    inv_sigma: f32,
+    x: usize,
+    y: usize,
+    stride: usize,
+    height: usize,
+    start: usize,
+}
+
+impl RenderWeights {
+    /// Limit scratch per serial search, including sample descriptors.
+    /// The extra vector on each side allows masked reads at tile edges.
+    pub(super) fn prepare(&mut self, plans: &[TiledSpline]) -> bool {
+        const LIMIT: usize = 1024 * 1024;
+        let Some(first) = plans.first() else {
+            return false;
+        };
+        let samples = &first.plan.samples;
+        if samples.is_empty()
+            || samples.len() > LIMIT / size_of::<WeightWindow>()
+            || plans.iter().any(|p| p.plan.samples.len() != samples.len())
+        {
+            return false;
+        }
+        let max_weights = (LIMIT - samples.len() * size_of::<WeightWindow>()) / size_of::<f32>();
+        self.entries.clear();
+        let mut start = 8;
+        for (i, sample) in samples.iter().enumerate() {
+            let (mut x, mut right, mut y, mut bottom) = sample.window;
+            for other in &plans[1..] {
+                let (a, b, c, d) = other.plan.samples[i].window;
+                x = x.min(a);
+                right = right.max(b);
+                y = y.min(c);
+                bottom = bottom.max(d);
+            }
+            let stride = (right - x).next_multiple_of(4);
+            let height = bottom - y;
+            if height > max_weights.saturating_sub(start + 8) / stride {
+                return false;
+            }
+            self.entries.push(WeightWindow {
+                position: sample.position,
+                amp: sample.amp,
+                inv_sigma: sample.inv_sigma,
+                x,
+                y,
+                stride,
+                height,
+                start,
+            });
+            start += stride * height;
+        }
+        // Only generate weights once the entire plan is known to fit.
+        self.data.resize(start + 8, 0.0);
+        for (entry, sample) in self.entries.iter().zip(samples) {
+            let WeightWindow {
+                x,
+                y,
+                stride,
+                start,
+                height,
+                ..
+            } = *entry;
+            let out = &mut self.data[start..][..stride * height];
+            (first.plan.kernels.fill_weights)(sample, x, y, stride, out);
+        }
+        true
+    }
+
+    #[inline]
+    fn lookup(
+        &self,
+        index: usize,
+        sample: &Sample,
+        tx: usize,
+        (x0, x1, y0, y1): (usize, usize, usize, usize),
+    ) -> Option<(&[f32], usize)> {
+        let entry = self.entries.get(index)?;
+        if entry.position != sample.position
+            || entry.amp.to_bits() != sample.amp.to_bits()
+            || entry.inv_sigma.to_bits() != sample.inv_sigma.to_bits()
+            || x0 < entry.x
+            || x1 > entry.x + entry.stride
+            || y0 < entry.y
+            || y1 > entry.y + entry.height
+        {
+            return None;
+        }
+        // Anchor reads at the tile origin. Up to seven masked lanes may
+        // precede or follow a row, including the first and last rows.
+        let offset = entry.start + (y0 - entry.y) * entry.stride + tx - entry.x;
+        Some((&self.data[offset..], entry.stride))
+    }
+}
+
 impl TiledSpline {
     pub(crate) fn bounds(&self) -> Option<PixelBox> {
         self.plan.bounds
@@ -498,6 +600,17 @@ impl TiledSpline {
     }
 
     pub(crate) fn draw_tile(&self, tile: &Tile, pixels: &mut [[f32; 64]; 3], sign: f32) {
+        self.draw_weighted(tile, pixels, sign, None);
+    }
+
+    pub(super) fn draw_weighted(
+        &self,
+        tile: &Tile,
+        pixels: &mut [[f32; 64]; 3],
+        sign: f32,
+        weights: Option<&RenderWeights>,
+    ) {
+        debug_assert!(weights.is_none() || sign.abs() == 1.0);
         let blocks_w = self.plan.width.div_ceil(8);
         let (tx, ty) = (tile.cell % blocks_w * 8, tile.cell / blocks_w * 8);
         if let Some(dot) = &self.plan.dot {
@@ -525,7 +638,17 @@ impl TiledSpline {
             let (sx0, sx1, sy0, sy1) = sample.window;
             let (x0, x1) = (sx0.max(tx), sx1.min(tx + 8));
             let (y0, y1) = (sy0.max(ty), sy1.min(ty + 8));
-            (self.plan.tile)(sample, tx, ty, (x0, x1, y0, y1), pixels, sign);
+            let bounds = (x0, x1, y0, y1);
+            if let Some(cached) = weights.and_then(|cache| cache.lookup(index, sample, tx, bounds))
+            {
+                // Multiplication by the sign is exact and can be applied to
+                // the color, leaving the cached magnitude valid in both directions.
+                (self.plan.kernels.render_cached_tile)(
+                    sample, tx, ty, bounds, pixels, sign, cached,
+                );
+            } else {
+                (self.plan.kernels.render_tile)(sample, tx, ty, bounds, pixels, sign);
+            }
         }
     }
 }
@@ -576,8 +699,7 @@ mod tests {
                             }
                         }
                         let mut actual = Image3F::new(w, h);
-                        let plan =
-                            RenderPlan::quantized_dot(&ctx, center, template.clone(), w, h).tiled();
+                        let plan = RenderPlan::dot(&ctx, center, template.clone(), w, h).tiled();
                         for tile in &plan.tiles {
                             let mut pixels = [[0.; 64]; 3];
                             plan.draw_tile(tile, &mut pixels, -1.0);
@@ -663,6 +785,149 @@ mod tests {
     }
 
     #[test]
+    fn clipped_tile_matches_rendered_rows_at_every_width() {
+        let ctx = EncodingContext::default();
+        let kernels = ctx.spline_kernels;
+        for tx in [8, 16_777_216] {
+            let ty = 16;
+            let sample = Sample {
+                position: Point::new(tx as f32 + 3.35, ty as f32 + 4.25),
+                color: [-0.013, 0.071, 0.017],
+                inv_sigma: 0.83,
+                amp: 0.42,
+                window: (tx, tx + 8, ty, ty + 8),
+            };
+            for left in 0..8 {
+                for end in left + 1..=8 {
+                    for sign in [-1.0, 1.0] {
+                        let mut actual: [[f32; 64]; 3] = std::array::from_fn(|c| {
+                            std::array::from_fn(|i| (i * 19 + c * 7) as f32 * 0.003 - 0.3)
+                        });
+                        // Masked lanes may read padding or a neighboring row.
+                        // Use NaN padding and signed zero to catch stray writes.
+                        actual[1].fill(-0.0);
+                        let mut cached = actual;
+                        let mut expected = actual;
+                        let bounds = (tx + left, tx + end, ty + 1, ty + 7);
+                        (kernels.render_tile)(&sample, tx, ty, bounds, &mut actual, sign);
+                        let stride = (end - left).next_multiple_of(4);
+                        let mut data = [f32::NAN; 64];
+                        (kernels.fill_weights)(
+                            &sample,
+                            bounds.0,
+                            bounds.2,
+                            stride,
+                            &mut data[left..][..6 * stride],
+                        );
+                        (kernels.render_cached_tile)(
+                            &sample,
+                            tx,
+                            ty,
+                            bounds,
+                            &mut cached,
+                            sign,
+                            (&data, stride),
+                        );
+                        assert_eq!(
+                            actual.map(|p| p.map(f32::to_bits)),
+                            cached.map(|p| p.map(f32::to_bits)),
+                            "cached tx={tx}, columns {left}..{end}, sign={sign}"
+                        );
+                        for y in 1..7 {
+                            let [x, luma, b] = &mut expected;
+                            let range = y * 8 + left..y * 8 + end;
+                            sample.row(
+                                kernels.render_row,
+                                ty + y,
+                                tx + left,
+                                [
+                                    &mut x[range.clone()],
+                                    &mut luma[range.clone()],
+                                    &mut b[range],
+                                ],
+                                sign,
+                            );
+                        }
+                        assert_eq!(
+                            actual.map(|p| p.map(f32::to_bits)),
+                            expected.map(|p| p.map(f32::to_bits)),
+                            "tx={tx}, columns {left}..{end}, sign={sign}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_weights_match_direct_draws_across_colors_and_edits() {
+        let ctx = EncodingContext::default();
+        let plan = |sp: &QuantizedSpline| {
+            RenderPlan::new(&ctx, sp, super::super::QUANT_ADJUST, 137, 91).tiled()
+        };
+        let mut sp = QuantizedSpline {
+            points: vec![
+                Point::new(0, 1),
+                Point::new(13, 7),
+                Point::new(36, 31),
+                Point::new(57, 66),
+                Point::new(68, 74),
+                Point::new(103, 50),
+                Point::new(136, 89),
+            ],
+            dct: [[0; 32]; 4],
+        };
+        sp.dct[1][0] = 2;
+        sp.dct[2][1] = -3;
+        sp.dct[3][0] = 6;
+        let faint = plan(&sp);
+        sp.dct[0][0] = -5;
+        sp.dct[1][0] = 45;
+        sp.dct[1][3] = -8;
+        let bright = plan(&sp);
+        assert!(
+            faint
+                .plan
+                .samples
+                .iter()
+                .zip(&bright.plan.samples)
+                .any(|(a, b)| a.window != b.window)
+        );
+        let mut weights = RenderWeights::default();
+        let colors = [faint, bright];
+        assert!(weights.prepare(&colors));
+
+        let check = |plan: &TiledSpline, weights: &RenderWeights| {
+            for tile in &plan.tiles {
+                for sign in [-1.0, 1.0] {
+                    let mut expected: [[f32; 64]; 3] = std::array::from_fn(|c| {
+                        std::array::from_fn(|i| ((i * 13 + c * 5) % 67) as f32 * 0.001)
+                    });
+                    let mut actual = expected;
+                    plan.draw_tile(tile, &mut expected, sign);
+                    plan.draw_weighted(tile, &mut actual, sign, Some(weights));
+                    assert_eq!(
+                        actual.map(|p| p.map(f32::to_bits)),
+                        expected.map(|p| p.map(f32::to_bits)),
+                        "tile {}, sign {sign}",
+                        tile.cell
+                    );
+                }
+            }
+        };
+        for color in &colors {
+            check(color, &weights);
+        }
+        assert!(weights.prepare(&colors[..1]));
+        check(&colors[1], &weights);
+        sp.points.remove(4);
+        let edited = plan(&sp);
+        check(&edited, &weights);
+        sp.dct[3][1] = -1;
+        check(&plan(&sp), &weights);
+    }
+
+    #[test]
     fn tile_binning_preserves_sorted_coverage_and_sample_order() {
         let ctx = EncodingContext::default();
         // Exercise the threshold, a nonzero tile origin, clipped edge tiles,
@@ -675,8 +940,7 @@ mod tests {
                 dot: None,
                 bounds: None,
                 width,
-                row: ctx.spline_kernels.render_row,
-                tile: ctx.spline_kernels.render_tile,
+                kernels: ctx.spline_kernels,
             };
             for i in 0..count {
                 let (x, y) = if i % 2 == 0 {

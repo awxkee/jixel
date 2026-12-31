@@ -122,6 +122,23 @@ mod tests {
         tokens.into_iter().map(|t| (t.context, t.value)).collect()
     }
 
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasm", target_feature = "simd128")))]
+    #[test]
+    fn large_photo_contexts_stay_compact_and_match_by_value() {
+        let contexts = crate::coder_scratch::LZ77_MAX_CONTEXTS;
+        let tokens: Vec<_> = (0..contexts as u32)
+            .map(|ctx| Token::new(ctx, CompactToken::MAX_VALUE - (ctx % 4096)))
+            .collect();
+        let mut raw = RawTokens::with_capacity(contexts);
+        raw.extend(&tokens);
+        let RawTokens::Compact(packed) = &raw else {
+            panic!("large photo tree promoted to wide tokens");
+        };
+        let match_len = crate::lz_match::selected_compact();
+        assert_eq!(match_len(packed, &packed[4096..]), contexts - 4096);
+        assert_eq!(pairs(raw.into_wide()), pairs(tokens));
+    }
+
     #[test]
     fn compact_ranges_and_wide_promotion_preserve_every_field() {
         assert_eq!(std::mem::size_of::<CompactToken>(), 4);

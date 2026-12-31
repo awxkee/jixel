@@ -74,7 +74,7 @@ pub(crate) fn sse_and_rate_wasm<const BIASED: bool>(
     thr: &[f32; 4],
     scan_pos: &[u32],
 ) -> (f32, usize, f32, u32) {
-    sse_and_rate_wasm_impl::<BIASED, false>(
+    sse_and_rate_wasm_impl::<BIASED, false, false>(
         coeff,
         inv_matrix,
         q_scaled,
@@ -93,7 +93,11 @@ pub(crate) fn sse_and_rate_wasm<const BIASED: bool>(
 
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "simd128")]
-pub(crate) fn sse_and_rate_wasm_impl<const BIASED: bool, const SAVE_LEVELS: bool>(
+pub(crate) fn sse_and_rate_wasm_impl<
+    const BIASED: bool,
+    const SAVE_LEVELS: bool,
+    const DCT8: bool,
+>(
     coeff: &[f32],
     inv_matrix: &[f32],
     q_scaled: f32,
@@ -108,6 +112,12 @@ pub(crate) fn sse_and_rate_wasm_impl<const BIASED: bool, const SAVE_LEVELS: bool
     scan_pos: &[u32],
     levels: &mut [i32],
 ) -> (f32, usize, f32, u32) {
+    // Spline trials always score a single DCT8, including one LLF coefficient.
+    let (width, height, half, cx, cy) = if DCT8 {
+        (8, 8, 4, 1, 1)
+    } else {
+        (width, height, half, cx, cy)
+    };
     let n = width * height;
     assert!(coeff.len() >= n && inv_matrix.len() >= n);
     assert!(if SAVE_LEVELS {

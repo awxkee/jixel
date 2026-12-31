@@ -317,18 +317,49 @@ impl ExtraSqueeze {
         self.write_group(VARDCT_GROUP_DIM, gx, gy, 0, 2, scratch, w);
     }
 
+    /// Test the actual AC crops. A uniform patch in the input can still
+    /// have nonzero residuals after prediction from the coarser scales.
+    pub(crate) fn ac_group_is_zero(&self, gx: usize, gy: usize) -> bool {
+        let mut zero = true;
+        for_each_squeeze_group_crop(
+            &self.channels,
+            self.split,
+            VARDCT_GROUP_DIM,
+            gx,
+            gy,
+            0,
+            2,
+            |_, c, x, y, w, h| {
+                let ch = &self.channels[c];
+                zero = zero
+                    && (y..y + h).all(|row| ch.data[row * ch.w + x..][..w].iter().all(|&v| v == 0));
+            },
+        );
+        zero
+    }
+
     /// The AC-group channels coded through the frame's global tree: the fixed
     /// context forest (one subtree per within-group slot, leaves carrying the
     /// slot's step) and each AC group's pixel tokens under it. None when the
     /// groups' slots do not hold the same channels, so one forest cannot
-    /// carry every group's steps. A forest learned over every group saves
-    /// up to 3 % more of the file but its deeper walk decodes up to 65 %
-    /// slower, so the fixed contexts serve every speed.
+    /// carry every group's steps.
     pub(crate) fn global_ac_forest(
         &self,
         num_groups: usize,
         xsize_groups: usize,
         pool: &ThreadPool,
+    ) -> Option<GlobalPlaneTree> {
+        self.ac_forest(num_groups, xsize_groups, pool, None)
+    }
+
+    /// The adaptive alternative shares one small learned tree per AC band.
+    /// Sample each crop independently to reset spatial predictors at its edges.
+    pub(crate) fn ac_forest(
+        &self,
+        num_groups: usize,
+        xsize_groups: usize,
+        pool: &ThreadPool,
+        mut learner: Option<&mut CoderScratch>,
     ) -> Option<GlobalPlaneTree> {
         let crops: Vec<Vec<_>> = (0..num_groups)
             .map(|g| {
@@ -354,7 +385,59 @@ impl ExtraSqueeze {
         {
             return None;
         }
-        let trees: Vec<LearnedTree> = slots.iter().map(|&c| context_tree(c)).collect();
+        let trees: Vec<LearnedTree> = slots
+            .iter()
+            .enumerate()
+            .map(|(slot, &c)| {
+                let Some(scratch) = learner.as_deref_mut() else {
+                    return context_tree(c);
+                };
+                let ch = &self.channels[c];
+                let px = ch.w * ch.h;
+                let step = px.div_ceil(1 << 15) | 1;
+                let mut samples = MaSamples::with_capacity(px / step + num_groups);
+                for group in &crops {
+                    let (_, x, y, w, h) = group[slot];
+                    sample_channel_ma(
+                        |row| &ch.data[(y + row) * ch.w + x..][..w],
+                        w,
+                        h,
+                        slot as u32,
+                        0,
+                        &[],
+                        WpParams::DEFAULT,
+                        false,
+                        step,
+                        |props, tok, _| samples.push(props, tok),
+                    );
+                }
+                if samples.len() < 24 {
+                    return context_tree(c);
+                }
+                scale_ma_value_props(&mut samples, self.quants[c] as i32);
+                let params = MaLearnParams {
+                    alphabet: self.min_symbol as usize,
+                    max_leaves: 8,
+                    split_cost_bits: 55.0 / step as f32,
+                    min_node: 8,
+                    allow_wp: false,
+                    flat_preds: u16::MAX,
+                    allowed_preds: SAFE_PREDICTORS,
+                    side_preds: 3,
+                    max_candidates: 16,
+                    modal_offsets: false,
+                    threshold_cost: false,
+                    lookahead: 0,
+                    index_first_depth: 0,
+                    shared_tables: None,
+                    fine_candidates: 0,
+                    prune_leaf_bits: 0.0,
+                    channel_first: false,
+                    no_wp_channels: 0,
+                };
+                crate::ma_tree::learn_ma_tree_in_place(&mut samples, params, pool, scratch)
+            })
+            .collect();
         let mults: Vec<u32> = slots.iter().map(|&c| self.quants[c]).collect();
         let (tree_tokens, leaf_ctx, bases, _) = emit_slot_forest(&trees, &mults);
         let crop_tokens = pool.map(crops.len(), |g| {
@@ -485,6 +568,8 @@ impl ExtraSqueeze {
                 side_preds: 1,
                 max_candidates: MA_PHOTO_CANDIDATES,
                 modal_offsets: false,
+                threshold_cost: false,
+                lookahead: 0,
                 index_first_depth: 0,
                 shared_tables: None,
                 fine_candidates: 0,

@@ -445,34 +445,30 @@ impl<T: LiteralToken> Iterator for RunLzTokens<'_, T> {
     }
 }
 
-/// Equal-token spans, kept separate for each group/stream. Short spans still
-/// emit individual literals under the existing run-compression policy.
-struct TokenRuns<'a, T: LiteralToken>(&'a [T]);
-
-impl<T: LiteralToken> Iterator for TokenRuns<'_, T> {
-    type Item = (Token, usize);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (&token, tail) = self.0.split_first()?;
-        let count = 1 + tail
-            .iter()
-            .position(|&next| !next.same(token))
-            .unwrap_or(tail.len());
-        self.0 = &self.0[count..];
-        Some((token.as_token(), count))
-    }
+/// The run parser emits a literal followed by at least three copied
+/// values. Test all comparisons together, independent of the contexts.
+#[inline]
+fn starts_copy<T: LiteralToken>(a: T, b: T, c: T, d: T) -> bool {
+    const { assert!(LZ77_MIN_LENGTH == 3) };
+    a.same(b) & a.same(c) & a.same(d)
 }
 
+/// Count the output without visiting runs one at a time. Four equal
+/// values become a literal and a copy, saving two tokens. Each further
+/// equal value extends the copy, saving one more. Contexts can differ.
 pub(super) fn lz77_run_count<T: LiteralToken>(tokens: &[T]) -> usize {
-    TokenRuns(tokens)
-        .map(|(_, count)| {
-            if count > LZ77_MIN_LENGTH as usize {
-                2
-            } else {
-                count
-            }
+    let Some(&[a, b, c, d]) = tokens.first_chunk::<4>() else {
+        return tokens.len();
+    };
+    let first = starts_copy(a, b, c, d);
+    let saved: usize = tokens
+        .array_windows::<5>()
+        .map(|&[prev, a, b, c, d]| {
+            let copy = starts_copy(a, b, c, d);
+            usize::from(copy) + usize::from(copy & !prev.same(a))
         })
-        .sum()
+        .sum();
+    tokens.len() - (2 * usize::from(first) + saved)
 }
 
 /// Streaming equivalent of `RunLzTokens`. Short runs are already complete
@@ -604,12 +600,14 @@ fn lz77_compress_for_speed_with_parts<T: LiteralToken, const GRAM: usize>(
     huffman_pool: &mut Vec<crate::entropy::HuffmanNode>,
     run_count: Option<usize>,
 ) -> Vec<LzToken> {
-    let run_capacity = run_count.unwrap_or_else(|| tokens.len().min(16 * 1024));
-    // Fast stays runs-only
-    if !speed.effort().lz_deep || !has_repetition(tokens, lz_repetitions) {
-        return lz77_compress_runs_with_capacity(tokens, run_capacity);
+    let deep = speed.effort().lz_deep && has_repetition(tokens, lz_repetitions);
+    let run_tokens = match run_count {
+        Some(count) => emit_counted_runs(tokens, count),
+        None => lz77_compress_runs(tokens),
+    };
+    if !deep {
+        return run_tokens;
     }
-    let run_tokens = lz77_compress_runs_with_capacity(tokens, run_capacity);
     // Slow mode's broader candidate selection protects the major Modular
     // alternatives, so do not discard useful 2..10% LZ wins at this local gate.
     let max_candidate_len = run_tokens.len().saturating_mul(98) / 100;
@@ -646,19 +644,52 @@ fn lz77_compress_for_speed_with_parts<T: LiteralToken, const GRAM: usize>(
     }
 }
 
-#[cfg(test)]
-pub(super) fn lz77_compress_runs(tokens: &[Token]) -> Vec<LzToken> {
+pub(super) fn lz77_compress_runs<T: LiteralToken>(tokens: &[T]) -> Vec<LzToken> {
     // Flat regions can collapse millions of input tokens to a handful of
     // runs. Grow with the emitted stream instead of reserving the raw bound.
-    lz77_compress_runs_with_capacity(tokens, tokens.len().min(16 * 1024))
+    let mut out = Vec::with_capacity(tokens.len().min(16 * 1024));
+    lz77_extend_runs(tokens, &mut out);
+    out
 }
 
-fn lz77_compress_runs_with_capacity<T: LiteralToken>(
-    tokens: &[T],
-    capacity: usize,
-) -> Vec<LzToken> {
-    let mut out = Vec::with_capacity(capacity);
-    lz77_extend_runs(tokens, &mut out);
+/// With the exact output size from `lz77_run_count`, emit literal spans
+/// directly into the final allocation.
+fn emit_counted_runs<T: LiteralToken>(tokens: &[T], count: usize) -> Vec<LzToken> {
+    const { assert!(LZ77_MIN_LENGTH == 3) };
+    if count == tokens.len() {
+        return lz_tokens(tokens).collect();
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 0;
+    let mut start = 0;
+    while let Some(&[a, b, c, d]) = tokens[pos..].first_chunk::<4>() {
+        // Copies starting here or one token later both require b, c
+        // and d to agree. Skip both starts when this triple differs.
+        if !(c.same(d) & b.same(d)) {
+            pos += 2;
+            continue;
+        }
+        if !a.same(d) {
+            pos += 1;
+            continue;
+        }
+        // The first token of the run is literal. Its successor supplies
+        // the copy context even when the run crosses a context boundary.
+        out.extend(lz_tokens(&tokens[start..=pos]));
+        let mut end = pos + 4;
+        while end < tokens.len() && a.same(tokens[end]) {
+            end += 1;
+        }
+        out.push(LzToken::lz77(
+            b.as_token().context,
+            (end - pos - 4) as u32,
+            LZ77_DIST_VALUE,
+        ));
+        pos = end;
+        start = pos;
+    }
+    out.extend(lz_tokens(&tokens[start..]));
+    debug_assert_eq!(out.len(), count);
     out
 }
 

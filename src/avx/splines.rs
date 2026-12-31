@@ -514,7 +514,6 @@ fn blob_weights(
     _mm256_mul_ps(_mm256_mul_ps(e, amp), e)
 }
 
-#[cfg(test)]
 #[inline]
 #[target_feature(enable = "avx2")]
 fn intensity(sample: &Sample, dy: f32, x: usize, amp: f32) -> __m256 {
@@ -608,6 +607,31 @@ pub(crate) fn spline_render_row_avx2(
     }
 }
 
+/// Keep the same four-lane padding and unfused polynomial as direct draws.
+#[target_feature(enable = "avx2")]
+pub(crate) fn fill_weights_avx2(
+    sample: &Sample,
+    x: usize,
+    y: usize,
+    stride: usize,
+    out: &mut [f32],
+) {
+    for (i, row) in out.chunks_exact_mut(stride).enumerate() {
+        let dy = (y + i) as f32 - sample.position.y;
+        let (blocks, tail) = row.as_chunks_mut::<8>();
+        for (j, block) in blocks.iter_mut().enumerate() {
+            let v = intensity(sample, dy, x + j * 8, sample.amp);
+            // SAFETY: block contains eight floats.
+            unsafe { _mm256_storeu_ps(block.as_mut_ptr(), v) };
+        }
+        if let Some(half) = tail.first_chunk_mut::<4>() {
+            let v = intensity(sample, dy, x + blocks.len() * 8, sample.amp);
+            // SAFETY: the last four floats are the low half of v.
+            unsafe { _mm_storeu_ps(half.as_mut_ptr(), _mm256_castps256_ps128(v)) };
+        }
+    }
+}
+
 /// Draw a clipped sample with one vector per tile row. Horizontal distances
 /// and the mask are shared by every covered row.
 #[target_feature(enable = "avx2")]
@@ -618,6 +642,7 @@ pub(crate) fn spline_render_tile_avx2(
     (x0, x1, y0, y1): (usize, usize, usize, usize),
     pixels: &mut [[f32; 64]; 3],
     sign: f32,
+    weights: Option<(&[f32], usize)>,
 ) {
     debug_assert!(x0 >= tx && x0 < x1 && x1 <= tx + 8);
     debug_assert!(y0 >= ty && y0 < y1 && y1 <= ty + 8);
@@ -633,14 +658,26 @@ pub(crate) fn spline_render_tile_avx2(
     let dx_squared = _mm256_mul_ps(dx, dx);
     let inv_sigma = _mm256_set1_ps(sample.inv_sigma);
     let amp = _mm256_set1_ps(sample.amp * sign);
-    let colors = sample.color.map(|color| _mm256_set1_ps(color));
+    let colors = sample.color.map(|color| {
+        _mm256_set1_ps(if weights.is_some() {
+            color * sign
+        } else {
+            color
+        })
+    });
     let [rx, ry, rb] = pixels;
     let [rx, ry, rb] = [rx, ry, rb].map(|plane| plane.as_chunks_mut::<8>().0);
     for y in y0..y1 {
-        let dy = y as f32 - sample.position.y;
-        let li = blob_weights(dx_squared, dy * dy, inv_sigma, amp, |a, b, c| {
-            horner_step(a, b, c)
-        });
+        let li = if let Some((data, stride)) = weights {
+            let row = &data[(y - y0) * stride..][..8];
+            // SAFETY: the cache includes padding for masked columns.
+            unsafe { _mm256_loadu_ps(row.as_ptr()) }
+        } else {
+            let dy = y as f32 - sample.position.y;
+            blob_weights(dx_squared, dy * dy, inv_sigma, amp, |a, b, c| {
+                horner_step(a, b, c)
+            })
+        };
         let row = y - ty;
         for (pixels, color) in [&mut rx[row], &mut ry[row], &mut rb[row]]
             .into_iter()

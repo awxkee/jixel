@@ -33,7 +33,7 @@ use super::super::GroupLayout;
 use super::super::entropy::EntropyOfHistFn;
 use super::super::ma_learning::{LearnMode, learn_ma_candidate, rank_bits};
 use super::super::ma_source::MA_LITE_SAMPLING;
-use super::super::ma_source::{MaChannel, MaPixels, MaSource, MaTransform};
+use super::super::ma_source::{MA_MAX_LEAVES, MaChannel, MaPixels, MaSource, MaTransform};
 use super::super::rct::selected_rct_row_fn;
 use super::{visit_gray_colors, visit_palette_colors};
 use crate::coder_scratch::CoderScratch;
@@ -214,6 +214,43 @@ impl GlobalPalette {
         screen_share(|x, y| self.indices[y * xsize + x] != 0, xsize, ysize)
     }
 
+    /// Keep every RGB entry, ordering ramps by Co, Cg and then Y.
+    /// Apply the inverse permutation to every index.
+    pub(in crate::lossless) fn chroma_order(&self) -> Option<Self> {
+        let n = self.nb_colors;
+        if self.num_c != 3 || !(17..=GLOBAL_PALETTE_MAX_COLORS).contains(&n) {
+            return None;
+        }
+        let mut path: Vec<_> = (0..n).collect();
+        path.shared_sort_unstable_by_key(|&i| {
+            let co = self.palette[i] - self.palette[2 * n + i];
+            let t = self.palette[2 * n + i] + (co >> 1);
+            let cg = self.palette[n + i] - t;
+            (co, cg, t + (cg >> 1))
+        });
+        if path.iter().enumerate().all(|(i, &j)| i == j) {
+            return None;
+        }
+        let order = order_of_path(&path);
+        let mut palette = Vec::with_capacity(self.palette.len());
+        for row in self.palette.chunks_exact(n) {
+            palette.extend(path.iter().map(|&i| row[i]));
+        }
+        Some(Self {
+            palette,
+            indices: self
+                .indices
+                .iter()
+                .map(|&v| order[v as usize] as u16)
+                .collect(),
+            nb_colors: n,
+            num_c: self.num_c,
+            index_cost: None,
+            tentative: false,
+            value_order: false,
+        })
+    }
+
     pub(in crate::lossless) fn source(&self, xsize: usize, ysize: usize) -> MaSource<'_> {
         let nb_colors = self.nb_colors;
         MaSource {
@@ -243,6 +280,7 @@ impl GlobalPalette {
             gain_order: false,
             group_channels: Vec::new(),
             level_palettes: Vec::new(),
+            leaf_cap: MA_MAX_LEAVES,
         }
     }
 }
@@ -634,6 +672,7 @@ impl<'a> PackedPalette<'a> {
             gain_order: false,
             group_channels: Vec::new(),
             level_palettes: Vec::new(),
+            leaf_cap: MA_MAX_LEAVES,
         }
     }
 }
@@ -1441,6 +1480,11 @@ pub(super) fn estimate_index_plane_cost(
 ) -> f32 {
     let entropy_of_hist = scratch.entropy_of_hist;
     let nb_colors = order.len();
+    // For small atlases a full histogram per worker and the merge cost
+    // more than a single pass. The order race itself still uses the pool.
+    if xsize * ysize <= 8192 {
+        return index_cost_rows(indices, xsize, 0, ysize, order, nb_colors).cost(entropy_of_hist);
+    }
     let threads = pool.num_threads().min(ysize.max(1));
     let rows_per = ysize.div_ceil(threads).max(1);
     let parts = pool.steal_map(scratch, ysize.div_ceil(rows_per), |part, _scratch| {
@@ -1930,4 +1974,31 @@ pub(in crate::lossless) fn build_global_palettes(
         }
     }
     Some((first, second.map(|(_, palette)| palette)))
+}
+
+#[cfg(test)]
+mod chroma_tests {
+    use super::*;
+    #[test]
+    fn remapped_palette_reconstructs_all_channels() {
+        let p = GlobalPalette {
+            palette: (0..99).map(|i| i * 113 % 251).collect(),
+            indices: (0..33).chain((0..33).rev()).collect(),
+            nb_colors: 33,
+            num_c: 3,
+            index_cost: None,
+            tentative: false,
+            value_order: false,
+        };
+        let q = p.chroma_order().unwrap();
+        assert!(q.chroma_order().is_none());
+        for (&a, &b) in p.indices.iter().zip(&q.indices) {
+            for c in 0..3 {
+                assert_eq!(
+                    p.palette[c * 33 + a as usize],
+                    q.palette[c * 33 + b as usize]
+                );
+            }
+        }
+    }
 }

@@ -97,7 +97,7 @@ pub(crate) use frame::{encode_frame_lossless, encode_frame_lossless_base};
 pub(crate) use groups::write_single_channel_lz77_section;
 pub(crate) use header::write_patch_dictionary;
 #[cfg(feature = "splines")]
-pub(crate) use header::write_patch_dictionary_with_pool;
+pub(crate) use header::{patch_dictionary_bound, write_patch_dictionary_with_pool};
 pub(crate) use lz77::LzToken;
 pub(crate) use ma_lookup::MaLookup;
 pub(crate) use ma_sampling::{

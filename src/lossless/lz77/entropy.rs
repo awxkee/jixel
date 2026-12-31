@@ -31,7 +31,7 @@
 
 use super::{
     ConstantTail, LZ77_DIST_VALUE, LZ77_MIN_LENGTH, LZ77_MIN_SYMBOL, LiteralToken, LzToken,
-    LzTokenSource, TokenRuns, lz_tokens, lz77_length_encode,
+    LzTokenSource, lz_tokens, lz77_length_encode, starts_copy,
 };
 use crate::adaptive_quant::dirty_log2f;
 use crate::coder_scratch::{CoderScratch, LZ77_MAX_CONTEXTS, LzEntropyScratch};
@@ -421,35 +421,36 @@ fn accumulate_literal_and_run_bits<T: LiteralToken>(
     literal_bits: &mut u64,
     run_bits: &mut u64,
 ) {
-    let mut start = 0usize;
-    for (token, count) in TokenRuns(tokens) {
-        // A run is equal values; its tokens may sit in different contexts.
-        let run = &tokens[start..start + count];
-        start += count;
-        let (symbol, nbits, _) = crate::entropy::uint_encode(token.value);
+    const MIN: usize = LZ77_MIN_LENGTH as usize;
+    let mut rest = tokens;
+    while let Some((&head, tail)) = rest.split_first() {
+        let token = head.as_token();
+        let (symbol, nbits, _) = uint_encode(token.value);
         let context = token.context as usize;
-        *literal_bits += nbits as u64 * count as u64;
         literal[context].add(symbol);
         runs[context].add(symbol);
-        if count == 1 {
-            *run_bits += nbits as u64;
-        } else if count > LZ77_MIN_LENGTH as usize {
-            for member in &run[1..] {
-                literal[member.as_token().context as usize].add(symbol);
-            }
-            let (length, length_bits, _) = lz77_length_encode((count - 1) as u32 - LZ77_MIN_LENGTH);
-            runs[context].add(min_symbol + length);
-            let (distance, distance_bits, _) = crate::entropy::uint_encode(LZ77_DIST_VALUE);
-            runs[distance_context].add(distance);
-            *run_bits += nbits as u64 + length_bits as u64 + distance_bits as u64;
-        } else {
-            for member in &run[1..] {
-                let ctx = member.as_token().context as usize;
-                literal[ctx].add(symbol);
-                runs[ctx].add(symbol);
-            }
-            *run_bits += nbits as u64 * count as u64;
+        *literal_bits += u64::from(nbits);
+        *run_bits += u64::from(nbits);
+        rest = tail;
+        // Short repeats are literals in both estimates. Only measure a
+        // run after its first four values establish that it makes a copy.
+        if tail.len() < MIN || !starts_copy(head, tail[0], tail[1], tail[2]) {
+            continue;
         }
+        let mut copied = MIN;
+        while copied < tail.len() && head.same(tail[copied]) {
+            copied += 1;
+        }
+        for member in &tail[..copied] {
+            literal[member.as_token().context as usize].add(symbol);
+        }
+        let (length, length_bits, _) = lz77_length_encode(copied as u32 - LZ77_MIN_LENGTH);
+        runs[context].add(min_symbol + length);
+        let (distance, distance_bits, _) = uint_encode(LZ77_DIST_VALUE);
+        runs[distance_context].add(distance);
+        *literal_bits += u64::from(nbits) * copied as u64;
+        *run_bits += u64::from(length_bits + distance_bits);
+        rest = &tail[copied..];
     }
 }
 

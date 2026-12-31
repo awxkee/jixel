@@ -59,9 +59,9 @@ use crate::lossless::ma_learning::{
 };
 use crate::lossless::ma_source::{
     CoarseLearn, DENSE_FINAL_MIN_BITS_PER_VALUE, LearnedCandidate, MA_COARSE_MAX_LEAVES,
-    MA_COARSE_TARGET_SAMPLES, MA_DENSE_SAMPLING, MA_FULL_SAMPLING, MA_LITE_SAMPLING, MaSource,
-    PALETTE_LAYOUT_MARGIN, PER_GROUP_MARGIN, RANK_MIN_VALUES, RGB_SINGLE_LAYOUT_MIN_VALUES,
-    mixed_ma_source, source_values_of,
+    MA_COARSE_TARGET_SAMPLES, MA_DENSE_SAMPLING, MA_FULL_SAMPLING, MA_LITE_SAMPLING, MA_MAX_LEAVES,
+    MA_PHOTO_SAMPLING, MaSource, PALETTE_LAYOUT_MARGIN, PER_GROUP_MARGIN, RANK_MIN_VALUES,
+    RGB_SINGLE_LAYOUT_MIN_VALUES, mixed_ma_source, photo_leaf_cap, source_values_of,
 };
 use crate::lossless::palette::{
     self, GlobalPalette, LARGE_PALETTE_COARSE_MARGIN, LEVELS_ALONE_COARSE_LEAD, OrderRace,
@@ -75,6 +75,11 @@ use crate::weighted_predictor::WpParams;
 /// A learned tree estimated to save at least this fraction over the flat
 /// coder also skips the v1 context-tree and flat frame candidates.
 const MA_ALTERNATIVES_MIN_SAVINGS: f64 = 0.05;
+
+/// Limit Medium's denser index learn to substantial streams. The area
+/// ceiling bounds sample storage on large screenshots and gradients.
+const MEDIUM_INDEX_MIN_BITS: f64 = 16.0 * 1024.0 * 8.0;
+const MEDIUM_INDEX_MAX_PIXELS: usize = 1 << 22;
 
 /// A vector frame's global palette must lead by at least 25% at the shared
 /// first-stage budget before the full RGB tree is skipped.
@@ -287,6 +292,33 @@ pub(super) fn learn_tree_candidates(
         tournament.learn_group_palettes(frame, color, &sources, best, pool, scratch);
     }
 
+    // Preserve the ordinary tournament's pruning and layout. Only try a
+    // second order if the global palette already improved the written frame.
+    if frame.settings.speed == crate::Speed::Medium
+        && !frame.settings.lossy_layer
+        && frame.num_color == 3
+        && frame.alpha.is_none()
+        && matches!(frame.kind, ModularFrameKind::Regular)
+        && sources.palette
+        && global_palette_won
+        && let Some(other) = palette.as_ref().and_then(GlobalPalette::chroma_order)
+    {
+        let arm = other.source(frame.xsize, frame.ysize);
+        if let Some((layout, cand, _)) = tournament.learn_palette_layouts(
+            frame,
+            &sources,
+            &arm,
+            &layouts.all,
+            None,
+            tournament.best_source_coarse * CHROMA_ORDER_COARSE_MARGIN,
+            pool,
+            scratch,
+        ) && cand.est_real <= tournament.palette_final * CHROMA_ORDER_FINAL_MARGIN
+        {
+            Tournament::offer_palette(frame, &sources, &arm, layout, &cand, best, pool, scratch);
+        }
+    }
+
     TreeOutcome {
         layout: tournament.layout,
         wp_params: sources.wp_params,
@@ -446,6 +478,19 @@ const GROUP_PALETTE_DENSE_COVERAGE: f64 = 0.98;
 /// already have the groups and are untouched.
 const PARALLEL_MIN_GROUPS: usize = 6;
 
+/// Frames up to this size skip `PARALLEL_MIN_GROUPS` under
+/// `layout_small_large_groups`. Kodak in one group codes 0.32 % smaller and
+/// eight 1 MP photo crops in two 0.13 %, both encoding 3-4 % faster; djxl
+/// decodes Kodak at the same 4.8 MP/s on one thread and at 4.9 instead of 18
+/// on eight (80 ms an image for 22). Eight 2.8 MP photos gain 0.04 %.
+const SMALL_FRAME_MAX_PIXELS: usize = 1 << 20;
+
+/// Share of luma samples equal to their left neighbor below which a dense RGB
+/// source is a camera photo for `SourcePlan::rgb_settings`. Photos measure
+/// 0.05-0.20 (one Kodak image 0.26) and code 0.05 % smaller with Slow's
+/// stream tools; dense screenshots measure 0.25-0.65 and lose 0.6-1.6 %.
+const PHOTO_STREAMS_MAX_RUN_SHARE: f64 = 0.2;
+
 /// The group layouts the learns try.
 ///
 /// With every decoding tool available, Slow lossless runs the first learning
@@ -481,6 +526,11 @@ impl LayoutPlan {
             .find(|layout| {
                 frame.xsize.div_ceil(layout.dim()) * frame.ysize.div_ceil(layout.dim())
                     >= PARALLEL_MIN_GROUPS
+            })
+            .filter(|_| {
+                !(frame.effort.layout_small_large_groups()
+                    && frame.plain_lossless()
+                    && frame.xsize * frame.ysize <= SMALL_FRAME_MAX_PIXELS)
             })
             // A frame too small for that many 256-px groups (0.4 MP, or a
             // cropped region frame) decodes in no time: it keeps the density.
@@ -665,6 +715,14 @@ struct SourcePlan {
     /// Ranking stages eligible to start the final learns.
     rgb_stage: Option<CoarseLearn>,
     palette_stage: Option<CoarseLearn>,
+    /// The RGB source is dense under `tree_photo_plan`: its first-stage
+    /// estimate costs `DENSE_FINAL_MIN_BITS_PER_VALUE` or more.
+    photo: bool,
+    /// Such a source writes its streams with Slow's tools: its luma repeats
+    /// the left neighbor on less than `PHOTO_STREAMS_MAX_RUN_SHARE` of it.
+    photo_streams: bool,
+    /// `MaSource::leaf_cap` of the RGB source's final learn.
+    rgb_leaf_cap: usize,
     /// Both sources are learned and written whatever the estimates say: on
     /// a frame repeating past a 256-px group LZ77 carries the bytes, and
     /// the estimates do not see it (a dithered RGBA gradient: the palette
@@ -700,7 +758,44 @@ impl SourcePlan {
             palette_dense_wp: false,
             rgb_stage: None,
             palette_stage: None,
+            photo: false,
+            photo_streams: false,
+            rgb_leaf_cap: MA_MAX_LEAVES,
             keep_both: false,
+        }
+    }
+
+    /// The RGB source learns under the larger leaf budget.
+    fn large_photo(&self) -> bool {
+        self.rgb_leaf_cap > MA_MAX_LEAVES
+    }
+
+    /// The tier whose tools learn the RGB source, with or without per-group
+    /// palettes. Under the larger leaf budget that is Slow: ExtraSlow's
+    /// wider side predictors take 46 % of its extra encode on eight Kodak
+    /// images for 0.04 % and change four 2.8 MP photos by 0.01 %. Smaller
+    /// sources keep them: two dense drawings code 0.8 % and 1.2 % smaller.
+    fn rgb_learn_speed(&self, frame: &CoreFrame<'_>) -> crate::Speed {
+        if self.large_photo() {
+            crate::Speed::Slow
+        } else {
+            frame.settings.speed
+        }
+    }
+
+    /// The settings that write it. A dense source's streams keep Slow's
+    /// tools: on eight Kodak images ExtraSlow's entropy search of the LZ77
+    /// streams takes 13 % of its extra encode for 0.02 % and its priced
+    /// parses 5 % for no byte.
+    fn rgb_settings(&self, frame: &CoreFrame<'_>) -> crate::lossless::LosslessSettings {
+        let speed = if self.photo_streams {
+            crate::Speed::Slow
+        } else {
+            frame.settings.speed
+        };
+        crate::lossless::LosslessSettings {
+            speed,
+            ..frame.settings
         }
     }
 
@@ -807,7 +902,10 @@ impl SourcePlan {
             && palette.is_some())
             || palette.is_some_and(GlobalPalette::is_bilevel);
         let rank_sampling = self.rank_sampling;
-        let coarse = |source: &MaSource<'_>, wp_params: WpParams, scratch: &mut CoderScratch| {
+        let coarse = |pool: &ThreadPool,
+                      source: &MaSource<'_>,
+                      wp_params: WpParams,
+                      scratch: &mut CoderScratch| {
             let mode = if rank_presets_deep || !effort.tree_fresh_final_samples {
                 LearnMode::RankAndKeep
             } else if palette.is_none() {
@@ -857,13 +955,38 @@ impl SourcePlan {
         // One coarse learn per source decides which are learned in full.
         let wp_params = self.wp_params;
         let mut rgb_spare_wp = None;
+        let mut early_palette = None;
         let mut rgb_stage = if palette_only {
             None
         } else {
             let rct_type = color.rct_type;
             let planes = color.planes(pool, scratch);
             let source = frame.rgb_source(planes, rct_type);
-            let stage = coarse(&source, wp_params, scratch);
+            // Small atlases can rank the color and index planes concurrently.
+            // Give each worker a whole tree, avoiding nested node dispatches.
+            let stage = if let Some(palette) = palette
+                && matches!(
+                    frame.kind,
+                    ModularFrameKind::XybReferenceOnly { fine: false, .. }
+                )
+                && xsize * ysize <= OrderRace::PARALLEL_MAX_PIXELS
+                && pool.num_threads() > 1
+            {
+                let serial = ThreadPool::new_lossless(1);
+                let index = palette.source(xsize, ysize);
+                let mut stages = pool.steal_map(scratch, 2, |i, scratch| {
+                    coarse(
+                        &serial,
+                        if i == 0 { &source } else { &index },
+                        wp_params,
+                        scratch,
+                    )
+                });
+                early_palette = stages.pop();
+                stages.pop().unwrap()
+            } else {
+                coarse(pool, &source, wp_params, scratch)
+            };
             if stage.as_ref().is_some_and(|stage| !photo(stage)) {
                 rgb_spare_wp = spare_wp(&source, wp_params, scratch);
             }
@@ -884,7 +1007,8 @@ impl SourcePlan {
         let rgb_coarse = coarse_of(&rgb_stage);
         let mut palette_stage = palette.filter(|_| !unranked).and_then(|p| {
             let source = p.source(xsize, ysize);
-            let stage = coarse(&source, wp_params, scratch)?;
+            let stage =
+                early_palette.unwrap_or_else(|| coarse(pool, &source, wp_params, scratch))?;
             // A tentative palette goes no further without a lead.
             let lead = rgb_coarse * TENTATIVE_PALETTE_COARSE_LEAD;
             if p.is_tentative() && stage.candidate.est_real + header_bits(wp_params) > lead {
@@ -902,7 +1026,20 @@ impl SourcePlan {
         let palette_coarse = coarse_of(&palette_stage);
         if dense {
             self.final_sampling = MA_DENSE_SAMPLING;
+            if effort.tree_photo_plan() && !palette_only && frame.plain_lossless() {
+                self.photo = true;
+                self.photo_streams = frame.left_repeat_share() < PHOTO_STREAMS_MAX_RUN_SHARE;
+                self.rgb_leaf_cap = photo_leaf_cap(xsize * ysize);
+                if self.rgb_leaf_cap > MA_MAX_LEAVES {
+                    self.final_sampling = MA_PHOTO_SAMPLING;
+                }
+            }
         }
+        // A source under the larger leaf budget ranks one preset: eight
+        // 2.8 MP photos lose 0.01 % to the deep ranking for 11 % of Slow's
+        // encode and three of 16-24 MP change by nothing for 14 % (24 Kodak
+        // images, below that budget, gain 0.08 % for 19 %).
+        let rank_presets_deep = rank_presets_deep && !self.large_photo();
         // A source that needs the predictor keeps it for the other one too.
         if rgb_spare_wp != Some(false) && palette_spare_wp != Some(false) {
             // A gray frame takes the dense budget and keeps the predictor:
@@ -961,6 +1098,23 @@ impl SourcePlan {
                     || index_leads
                     || palette_coarse <= rgb_coarse * palette_margin));
 
+        // Palette indices have rare, nearly deterministic transitions. A
+        // subsampled tree misses them even when the ranking is decisive.
+        // Keep the cheap ranking and use the denser final learn only on
+        // substantial index streams that fit the budget.
+        if self.palette
+            && frame.settings.speed == crate::Speed::Medium
+            && matches!(frame.kind, ModularFrameKind::Regular)
+            && frame.alpha.is_none()
+            && !frame.settings.near_lossless
+            && frame.settings.max_bits <= 8
+            && xsize * ysize <= MEDIUM_INDEX_MAX_PIXELS
+            && palette.is_some_and(|p| !p.is_bilevel())
+            && palette_coarse >= MEDIUM_INDEX_MIN_BITS
+        {
+            self.palette_dense_wp = true;
+        }
+
         // Small images stop here: the preset ranking costs more than it finds.
         let rank_more = source_values_of(xsize, ysize, frame.coded_chans) >= RANK_MIN_VALUES;
         if self.rgb && rank_more {
@@ -976,7 +1130,7 @@ impl SourcePlan {
                     frame.min_symbol,
                     frame.use_wp,
                     if palette_only {
-                        coarse(&source, self.wp_params, scratch)
+                        coarse(pool, &source, self.wp_params, scratch)
                     } else {
                         rgb_stage.take()
                     },
@@ -1090,6 +1244,15 @@ struct Tournament {
     palette_final: f64,
 }
 
+/// The chroma-ordered palette's first-stage estimate may trail the written
+/// palette's by this much and still be learned in full: of 23 graphics that
+/// reached it, the 13 it made smaller stood at 0.86-1.05 (one at 1.11, for
+/// 0.2 % of its file), six of the other ten past 1.06.
+const CHROMA_ORDER_COARSE_MARGIN: f64 = 1.06;
+/// Its final estimate against the written palette's, before the frame write
+/// that is most of its cost: winners 0.82-1.02, nine of ten others past 1.03.
+const CHROMA_ORDER_FINAL_MARGIN: f64 = 1.03;
+
 impl Tournament {
     fn new(layout: GroupLayout) -> Self {
         Self {
@@ -1118,9 +1281,11 @@ impl Tournament {
         let first_stage = sources.rgb_stage.take();
         let rct_type = color.rct_type;
         let planes = color.planes(pool, scratch);
-        let source = frame.rgb_source(planes, rct_type);
+        let mut source = frame.rgb_source(planes, rct_type);
+        source.leaf_cap = sources.rgb_leaf_cap;
+        let settings = sources.rgb_settings(frame);
         let Some((layout, cand, coarse)) = learn_best_layout(
-            frame.settings.speed,
+            sources.rgb_learn_speed(frame),
             &source,
             frame.xsize,
             frame.ysize,
@@ -1146,7 +1311,7 @@ impl Tournament {
         let mut write = |cand: &LearnedCandidate, scratch: &mut CoderScratch| {
             let mut candidate = BitWriter::new();
             let estimated_savings = write_learned_tree_frame(
-                frame.settings,
+                settings,
                 &source,
                 frame.alpha.is_some(),
                 frame.kind,
@@ -1626,6 +1791,25 @@ impl Tournament {
         if !sources.keep_both && cand.est_real > self.rgb_final * PALETTE_FINAL_MARGIN {
             return;
         }
+        let estimated_savings =
+            Self::offer_palette(frame, sources, source, layout, cand, best, pool, scratch);
+        if learned_tree_is_decisive(estimated_savings) {
+            self.decisive = true;
+            color.release_planes();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn offer_palette(
+        frame: &CoreFrame<'_>,
+        sources: &SourcePlan,
+        source: &MaSource<'_>,
+        layout: GroupLayout,
+        cand: &LearnedCandidate,
+        best: &mut SmallestFrame,
+        pool: &ThreadPool,
+        scratch: &mut CoderScratch,
+    ) -> f64 {
         let mut write = |cand: &LearnedCandidate, scratch: &mut CoderScratch| {
             let mut candidate = BitWriter::new();
             let estimated_savings = write_learned_tree_frame(
@@ -1652,10 +1836,7 @@ impl Tournament {
         if let Some(raced) = &cand.raced {
             write(raced, scratch);
         }
-        if learned_tree_is_decisive(estimated_savings) {
-            self.decisive = true;
-            color.release_planes();
-        }
+        estimated_savings
     }
 
     /// 5e: per-group palettes. Screen content is a mosaic of low-color
@@ -1729,13 +1910,16 @@ impl Tournament {
                     original.as_ref()
                 }
             });
-            let mixed = mixed_ma_source(
+            let mut mixed = mixed_ma_source(
                 frame.ycocg,
                 frame.alpha,
                 frame.xsize,
                 groups,
                 frame.alpha_constant,
             );
+            // A 24 MP skyline whose sky palettises is written from this
+            // source: it shares the photo's leaf budget and tools.
+            mixed.leaf_cap = sources.rgb_leaf_cap;
             let stage = learn_ma_candidate(
                 &mixed,
                 frame.xsize,
@@ -1771,8 +1955,9 @@ impl Tournament {
         if stage.candidate.est_real >= self.best_source_coarse * PER_GROUP_MARGIN {
             return;
         }
+        let settings = sources.rgb_settings(frame);
         let cand = finish_ma_learn(
-            frame.settings.speed,
+            sources.rgb_learn_speed(frame),
             stage,
             frame.min_symbol,
             sources.final_wp(frame, false),
@@ -1782,7 +1967,7 @@ impl Tournament {
         );
         let mut candidate = BitWriter::new();
         let estimated_savings = write_learned_tree_frame(
-            frame.settings,
+            settings,
             &mixed,
             frame.alpha.is_some(),
             frame.kind,

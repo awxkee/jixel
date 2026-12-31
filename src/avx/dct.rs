@@ -386,6 +386,7 @@ pub(crate) fn inv_dct2x2_8x8_avx2(input: DctInput<'_, 8, 8>, output: &mut [f32; 
     }
 }
 
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 pub(crate) fn dct8x8_avx2(input: DctInput<'_, 8, 8>, output: &mut [f32; 64]) {
     let mut rows = load(input);

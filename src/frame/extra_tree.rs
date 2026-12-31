@@ -173,19 +173,38 @@ impl GlobalExtraTree {
         self.saving
     }
 
-    /// Install the joint coding: the DC streams move onto the merged tree and
-    /// each extra section keeps whichever coding is smaller.
-    pub(super) fn apply(self, streams: &mut GlobalStreams<'_>, extra: &mut ExtraSections) {
+    fn install_sections(&mut self, extra: &mut ExtraSections) {
         let targets: Vec<&mut BitWriter> = if self.single {
             vec![&mut extra.global]
         } else {
             extra.ac.iter_mut().collect()
         };
-        for (target, section) in targets.into_iter().zip(self.sections) {
+        for (target, section) in targets.into_iter().zip(self.sections.drain(..)) {
             if section.bits_written() < target.bits_written() {
                 *target = section;
             }
         }
+    }
+
+    /// Move an alternative's merged DC streams directly into its trial.
+    pub(super) fn into_spatial(
+        mut self,
+        mut sections: ExtraSections,
+    ) -> super::extra_channels::SpatialCoding {
+        self.install_sections(&mut sections);
+        super::extra_channels::SpatialCoding {
+            sections,
+            tree: DcTreeChoice::Learned(self.tree),
+            code: self.code,
+            dc: self.dc,
+            meta: self.meta,
+        }
+    }
+
+    /// Install the joint coding: the DC streams move onto the merged tree and
+    /// each extra section keeps whichever coding is smaller.
+    pub(super) fn apply(mut self, streams: &mut GlobalStreams<'_>, extra: &mut ExtraSections) {
+        self.install_sections(extra);
         *streams.tree = DcTreeChoice::Learned(self.tree);
         *streams.code = self.code;
         *streams.dc = self.dc;
@@ -272,13 +291,14 @@ pub(super) fn plan_global_extra_tree(
 }
 
 /// Code a squeezed plane's AC-group streams through the frame's global
-/// tree: its fixed context forest (one subtree per within-group channel) hangs
+/// tree: its context forest (one subtree per within-group channel) hangs
 /// beside the DC tree and its contexts join the DC entropy code, so the AC
 /// groups carry no trees or histograms of their own. Its global and LF-group
 /// streams keep their local trees. `None` when the local codings are smaller.
 pub(super) fn plan_global_squeeze_tree(
     ctx: &EncodingContext,
     squeezed: &crate::lossy_modular::ExtraSqueeze,
+    adaptive: bool,
     dim: &ImageDim,
     streams: &GlobalStreams<'_>,
     extra: &ExtraSections,
@@ -287,7 +307,16 @@ pub(super) fn plan_global_squeeze_tree(
     if streams.code.use_prefix_code || dim.xsize <= K_GROUP_DIM && dim.ysize <= K_GROUP_DIM {
         return None;
     }
-    let forest = squeezed.global_ac_forest(dim.num_groups, dim.xsize_groups, &ctx.thread_pool)?;
+    let forest = if adaptive {
+        squeezed.ac_forest(
+            dim.num_groups,
+            dim.xsize_groups,
+            &ctx.thread_pool,
+            Some(scratch),
+        )?
+    } else {
+        squeezed.global_ac_forest(dim.num_groups, dim.xsize_groups, &ctx.thread_pool)?
+    };
     plan_joint(
         ctx,
         forest,

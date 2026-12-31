@@ -59,6 +59,8 @@ pub(super) enum Layout {
     Plain {
         ycbcr: bool,
         rct: bool,
+        // Illustration profile with luma-first entropy coding and YCbCr EPF weights.
+        luma_first: bool,
         extra: usize,
     },
 }
@@ -75,9 +77,12 @@ impl Layout {
     ) {
         match self {
             Self::Xyb => write_xyb_frame_header(epf, patched, group_shift, w),
-            Self::Plain { ycbcr, extra, .. } => {
-                write_plain_frame_header(ycbcr, extra, epf, group_shift, w)
-            }
+            Self::Plain {
+                ycbcr,
+                extra,
+                luma_first,
+                ..
+            } => write_plain_frame_header(ycbcr, extra, epf, luma_first, group_shift, w),
         }
     }
 
@@ -107,7 +112,19 @@ impl Layout {
                 colors as u32,
                 w,
             ),
-            None if rct => write_modular_transforms_rct_squeeze(steps, w),
+            // RCT 7 only permutes Cb, Y, Cr to Y, Cr, Cb. The decoder
+            // restores plane order before applying the loop filter.
+            None if matches!(
+                self,
+                Self::Plain {
+                    luma_first: true,
+                    ..
+                }
+            ) =>
+            {
+                write_modular_transforms_rct_squeeze(7, steps, w)
+            }
+            None if rct => write_modular_transforms_rct_squeeze(6, steps, w),
             None => write_modular_transforms_squeeze_only(steps, w),
         }
     }
@@ -139,7 +156,7 @@ fn write_xyb_frame_header(epf: (u32, f32), patched: bool, group_shift: u32, w: &
     w.write(2, 0b00); // blending = Replace
     w.write(1, 1); // is_last
     w.write(2, 0b00); // name length = 0
-    write_loop_filter(epf, w);
+    write_loop_filter(epf, false, w);
     w.write(2, 0b00); // no FH extensions
 }
 
@@ -184,7 +201,7 @@ pub(super) fn write_xyb_crop_frame_header(
         }
     }
     w.write(2, 0b00); // name length = 0
-    write_loop_filter(epf, w);
+    write_loop_filter(epf, false, w);
     w.write(2, 0b00); // no FH extensions
 }
 
@@ -200,16 +217,16 @@ pub(super) fn write_dc_frame_header(w: &mut BitWriter) {
     w.write(2, 0b00); // num_passes = 1
     w.write(2, 0b00); // dc_level = 1
     w.write(2, 0b00); // name length = 0
-    write_loop_filter((0, 0.0), w);
+    write_loop_filter((0, 0.0), false, w);
     w.write(2, 0b00); // no FH extensions
 }
 
-/// Regular single-pass modular frame of a non-XYB codestream, no loop
-/// filters (same shape as the lossless header plus the YCbCr signaling).
+/// Regular single-pass modular frame of a non-XYB codestream.
 fn write_plain_frame_header(
     ycbcr: bool,
     extra: usize,
     epf: (u32, f32),
+    luma_first: bool,
     group_shift: u32,
     w: &mut BitWriter,
 ) {
@@ -236,19 +253,26 @@ fn write_plain_frame_header(
     }
     w.write(1, 1); // is_last
     w.write(2, 0b00); // name length = 0
-    write_loop_filter(epf, w);
+    write_loop_filter(epf, luma_first, w);
     w.write(2, 0b00); // no FH extensions
 }
 
 /// Loop-filter field of the modular frame header: no gaborish, EPF at the
-/// arm's schedule (all defaults except the modular sigma).
-fn write_loop_filter(epf: (u32, f32), w: &mut BitWriter) {
+/// arm's schedule, optionally using YCbCr channel weights.
+fn write_loop_filter(epf: (u32, f32), ycbcr_weights: bool, w: &mut BitWriter) {
     let (iters, sigma) = epf;
     w.write(1, 0); // loop_filter not all_default
     w.write(1, 0); // no gaborish
     w.write(2, iters as u64); // EPF iters
     if iters > 0 {
-        w.write(1, 0); // epf_weight_custom = false
+        w.write(1, u64::from(ycbcr_weights));
+        if ycbcr_weights {
+            // Weight luma most in the Cb, Y, Cr difference test. Keep
+            // the default pass-1 and pass-2 zero-flush thresholds.
+            for v in [1.0, 5.0, 1.0, 0.45, 0.6] {
+                w.write(16, crate::util::f32_to_f16_bits(v) as u64);
+            }
+        }
         w.write(1, 0); // epf_sigma_custom = false
         w.write(16, crate::util::f32_to_f16_bits(sigma) as u64); // epf_sigma_for_modular
     }

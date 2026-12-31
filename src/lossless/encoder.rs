@@ -445,6 +445,14 @@ impl<'a> CoreFrame<'a> {
         )
     }
 
+    /// A whole image coded losslessly: not a lossy encode's layer, a
+    /// near-lossless frame or a region frame.
+    fn plain_lossless(&self) -> bool {
+        matches!(self.kind, ModularFrameKind::Regular)
+            && !self.settings.lossy_layer
+            && !self.settings.near_lossless
+    }
+
     /// Share of the first plane's samples equal to their left neighbor.
     fn left_repeat_share(&self) -> f64 {
         left_repeat_share(self.ycocg.plane_data(0), self.xsize)

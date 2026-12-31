@@ -259,6 +259,28 @@ fn literal_estimate_counts_every_token_in_its_own_context() {
 }
 
 #[test]
+fn run_estimate_charges_lengths_to_the_initial_context() {
+    use super::estimate_streams_bits;
+    let pool = crate::thread_pool::ThreadPool::new_lossless(1);
+    let mut scratch = CoderScratch::lossless();
+    let mut tokens = Vec::new();
+    let mut runs = Vec::new();
+    for (i, n) in [1, 2, 3, 4, 5, 3, 19, 128].into_iter().enumerate() {
+        let value = i as u32 * 137;
+        tokens.extend((0..n).map(|j| Token::new(j % 3, value)));
+        runs.push(LzToken::pixel(0, value));
+        if n > LZ77_MIN_LENGTH {
+            runs.push(LzToken::lz77(0, n - 1 - LZ77_MIN_LENGTH, LZ77_DIST_VALUE));
+        } else {
+            runs.extend((1..n).map(|j| LzToken::pixel(j % 3, value)));
+        }
+    }
+    let estimate = estimate_literal_and_run_bits_single(&tokens, 4, LZ77_MIN_SYMBOL);
+    let expected = estimate_streams_bits(&[&runs], 4, LZ77_MIN_SYMBOL, &pool, &mut scratch);
+    assert_eq!(estimate.run_bits.to_bits(), expected.to_bits());
+}
+
+#[test]
 fn pooled_estimates_match_recounted_prices_and_completed_streams() {
     use super::{
         estimate_literal_and_run_bits, estimate_parsed_streams_bits, estimate_streams_bits,
@@ -315,6 +337,26 @@ fn hash_chain_finds_non_run_matches_and_round_trips() {
             .any(|token| token.is_lz77() && token.distance >= LZ77_NUM_SPECIAL_DISTANCES)
     );
     assert!(same_tokens(&expand(&compressed), &input));
+}
+
+#[test]
+fn run_count_matches_emission_across_value_and_context_changes() {
+    use super::{emit_counted_runs, lz77_run_count};
+    use crate::entropy::CompactToken;
+    // All short run boundaries, including a copy at either end and
+    // adjacent copies. Changing contexts never interrupts a value run.
+    for n in 0..=12 {
+        for mask in 0..1u32 << n {
+            let tokens: Vec<_> = (0..n).map(|i| Token::new(i, (mask >> i) & 1)).collect();
+            let mut packed = Vec::<CompactToken>::new();
+            assert!(CompactToken::extend_from_tokens(&mut packed, &tokens));
+            let expected = lz77_compress_runs(&tokens);
+            assert_eq!(lz77_run_count(&tokens), expected.len());
+            assert_eq!(lz77_run_count(&packed), expected.len());
+            assert_eq!(emit_counted_runs(&tokens, expected.len()), expected);
+            assert_eq!(emit_counted_runs(&packed, expected.len()), expected);
+        }
+    }
 }
 
 #[test]

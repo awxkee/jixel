@@ -499,6 +499,7 @@ pub(crate) fn inv_dct2x2_8x8_neon(input: DctInput<'_, 8, 8>, output: &mut [f32; 
     }
 }
 
+#[inline]
 #[target_feature(enable = "neon")]
 pub(crate) fn dct8x8_neon(input: DctInput<'_, 8, 8>, output: &mut [f32; 64]) {
     let mut cols = load(input);

@@ -225,3 +225,35 @@ fn global_ac_forest_covers_every_ac_sample() {
     assert_eq!(coded, ac_px);
     assert!(!forest.tree_tokens.is_empty());
 }
+
+#[test]
+fn zero_ac_groups_use_only_their_own_residuals() {
+    let (w, h) = (515, 259);
+    let plane = AlphaPlane::U8(vec![0; w * h]);
+    let mut sq = ExtraSqueeze::new(&plane, w, h, 1.5, false, true, false).unwrap();
+    assert!(sq.ac_group_is_zero(0, 0));
+    assert!(sq.ac_group_is_zero(2, 1));
+    let ch = sq.channels.last_mut().unwrap();
+    let last = ch.data.len() - 1;
+    ch.data[last] = -1;
+    assert!(!sq.ac_group_is_zero(2, 1));
+    assert!(sq.ac_group_is_zero(0, 0));
+    assert!(sq.ac_group_is_zero(1, 1));
+    sq.channels.last_mut().unwrap().data[last] = 0;
+    assert!(sq.ac_group_is_zero(2, 1));
+}
+
+#[test]
+fn adaptive_ac_forest_covers_the_fixed_forests_samples() {
+    let (w, h) = (600, 520);
+    let sq = ExtraSqueeze::new(&soft_disc(w, h), w, h, 1.5, false, true, false).unwrap();
+    let pool = crate::thread_pool::ThreadPool::new(2);
+    let fixed = sq.global_ac_forest(9, 3, &pool).unwrap();
+    let mut scratch = crate::coder_scratch::CoderScratch::default();
+    let learned = sq.ac_forest(9, 3, &pool, Some(&mut scratch)).unwrap();
+    assert_eq!(learned.crop_tokens.len(), 9);
+    for (a, b) in learned.crop_tokens.iter().zip(&fixed.crop_tokens) {
+        assert_eq!(a.len(), b.len());
+    }
+    assert!(!learned.tree_tokens.is_empty());
+}

@@ -1422,6 +1422,8 @@ fn ma_dc_params(
         side_preds: budget.side_preds,
         max_candidates: budget.max_candidates,
         modal_offsets: false,
+        threshold_cost: false,
+        lookahead: 0,
         index_first_depth: 0,
         shared_tables: None,
         fine_candidates: 0,

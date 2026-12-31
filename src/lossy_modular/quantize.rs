@@ -132,6 +132,105 @@ fn plain_chroma_mul(coding: crate::coding::CodingTransform) -> f32 {
     }
 }
 
+/// Find a majority YCbCr triplet on the coarse grid. A one-code change
+/// across a solid background can cost more than the errors on all edges.
+pub(super) fn majority_fill(channels: &[crate::squeeze::Channel]) -> Option<[i32; 3]> {
+    let values = |i: usize| {
+        [
+            channels[0].data[i],
+            channels[1].data[i],
+            channels[2].data[i],
+        ]
+    };
+    let len = channels[0].data.len();
+    let mut candidate = [0; 3];
+    let mut votes = 0;
+    for i in 0..len {
+        let v = values(i);
+        if votes == 0 {
+            candidate = v;
+        }
+        votes += if v == candidate { 1 } else { -1 };
+    }
+    (votes > 0 && (0..len).filter(|&i| values(i) == candidate).count() > len / 2)
+        .then_some(candidate)
+}
+
+/// Move an average quantizer by at most 5% to fit the dominant fill.
+/// Break ties by proximity to the unadjusted step.
+pub(super) fn fill_step(step: i32, sample: i32) -> i32 {
+    let radius = step / 20;
+    (step - radius..=step + radius)
+        .min_by_key(|&q| {
+            let r = sample.rem_euclid(q);
+            (r.min(q - r), (q - step).abs())
+        })
+        .unwrap_or(step)
+}
+
+#[test]
+fn majority_requires_a_strict_joint_majority_and_stays_near_the_step() {
+    let mut channels: Vec<_> = (0..3).map(|_| crate::squeeze::Channel::new(4, 1)).collect();
+    channels[0].data = vec![8, 8, 8, 1];
+    channels[1].data = vec![2, 2, 5, 2];
+    assert_eq!(majority_fill(&channels), None);
+    channels[1].data[2] = 2;
+    assert_eq!(majority_fill(&channels), Some([8, 2, 0]));
+    assert_eq!(fill_step(100, -909), 101);
+    assert_eq!(fill_step(100, 0), 100);
+    assert_eq!(fill_step(1, -10), 1);
+}
+
+/// Shared-grid YCbCr schedule in input distance units. Give the first
+/// horizontal and vertical details nearly equal steps for thin contours.
+/// Preserve more chroma than the photo schedule on saturated edges.
+pub(super) fn illustration_step(
+    role: Role,
+    distance: f32,
+    hshift: i32,
+    vshift: i32,
+    max: f32,
+    average: bool,
+    plane: usize,
+) -> i32 {
+    let color = match role {
+        Role::Extra(_) => return 1,
+        Role::Chroma => 1.5,
+        Role::Luma => 1.0,
+    };
+    let depth = (hshift + vshift - 1).max(0);
+    let scale = match depth {
+        0 => 0.70,
+        1 => 1.25,
+        _ => 1.0,
+    };
+    // A coarse average error propagates to an entire block of flat color.
+    let gain = if average { 0.30 } else { 1.0 };
+    let step = 28.0 * distance * max / 255.0 * color * gain * 0.57_f32.powi(depth) * scale;
+    let step = step.round();
+    // Fade in the lower-rate schedule. Keep the third and fifth detail
+    // bands finer to protect contours, paying for them with the finest
+    // chroma details. The final average has its own precision above.
+    let blend = ((distance - 0.55) / 0.45).clamp(0.0, 1.0);
+    let band = if average {
+        1.0
+    } else {
+        match (role, depth) {
+            (Role::Luma, 0) => 1.30,
+            (Role::Luma, 2 | 4) => 0.80,
+            (Role::Chroma, 0) => 1.60,
+            (Role::Chroma, 1) => 1.30,
+            (Role::Chroma, 2) => 0.85,
+            (Role::Chroma, 4) => 0.90,
+            _ => 1.0,
+        }
+    };
+    // At the same nominal chroma rate, spend more on Cr than Cb.
+    let bias = [1.14, 1.0, 0.877][plane];
+    let scale = 1.0 + blend * (band * bias - 1.0);
+    ((step * scale).round() as i32).max(1)
+}
+
 /// Plain-layout step of a channel in its `role`, in units of `max`.
 pub(super) fn plain_step(
     role: Role,

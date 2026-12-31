@@ -487,10 +487,53 @@ pub(crate) fn spline_render_tile_neon(
     sample: &Sample,
     tx: usize,
     ty: usize,
-    (x0, x1, y0, y1): (usize, usize, usize, usize),
+    bounds: (usize, usize, usize, usize),
     pixels: &mut [[f32; 64]; 3],
     sign: f32,
 ) {
+    render_tile(sample, tx, ty, bounds, pixels, sign, None);
+}
+
+/// Compute each sample's spatial weights once, before applying any colors.
+/// This uses the renderer's unfused polynomial, including for the last lanes
+/// of rows padded to a whole vector.
+#[cfg(feature = "neon")]
+#[target_feature(enable = "neon")]
+pub(super) fn fill_weights(
+    sample: &Sample,
+    x: usize,
+    y: usize,
+    stride: usize,
+    weights: &mut [f32],
+) {
+    for (i, row) in weights.chunks_exact_mut(stride).enumerate() {
+        let dy = (y + i) as f32 - sample.position.y;
+        for (j, out) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let dx = dx_lanes((x + j * 4) as i32, sample.position.x);
+            let v = blob_weights::<false>(dx, dy, sample.inv_sigma, sample.amp);
+            // SAFETY: out contains exactly four floats.
+            unsafe { vst1q_f32(out.as_mut_ptr(), v) };
+        }
+    }
+}
+
+#[cfg(feature = "neon")]
+#[inline]
+#[target_feature(enable = "neon")]
+pub(super) fn render_tile(
+    sample: &Sample,
+    tx: usize,
+    ty: usize,
+    (x0, x1, y0, y1): (usize, usize, usize, usize),
+    pixels: &mut [[f32; 64]; 3],
+    sign: f32,
+    weights: Option<(&[f32], usize)>,
+) {
+    let color = if weights.is_some() {
+        sample.color.map(|c| c * sign)
+    } else {
+        sample.color
+    };
     debug_assert!(x0 >= tx && x1 <= tx + 8 && x0 < x1);
     debug_assert!(y0 >= ty && y1 <= ty + 8 && y0 < y1);
     let local_x0 = x0 - tx;
@@ -503,11 +546,52 @@ pub(crate) fn spline_render_tile_neon(
     let rb = rb.as_chunks_mut::<8>().0;
     // SAFETY: the offsets array has four lanes.
     let offsets = unsafe { vld1q_s32([0, 1, 2, 3].as_ptr()) };
-    let split = (local_x0 + 4).min(local_x1);
-    for (start, end) in [(local_x0, split), (split, local_x1)] {
-        if start == end {
-            break;
+    // Wide windows span both halves of the tile. Compute both vectors
+    // together and write each pixel once, even for a clipped second half.
+    if local_x1 - local_x0 > 4 {
+        let dx0 = dx_lanes(tx as i32, sample.position.x);
+        let dx1 = dx_lanes(tx as i32 + 4, sample.position.x);
+        let xx0 = vmulq_f32(dx0, dx0);
+        let xx1 = vmulq_f32(dx1, dx1);
+        let left = vcgeq_s32(offsets, vdupq_n_s32(local_x0 as i32));
+        let right = vcltq_s32(offsets, vdupq_n_s32(local_x1 as i32 - 4));
+        for (((rx, ry), rb), y) in rx[local_y.clone()]
+            .iter_mut()
+            .zip(&mut ry[local_y.clone()])
+            .zip(&mut rb[local_y])
+            .zip(y0..)
+        {
+            let (l0, l1) = if let Some((data, stride)) = weights {
+                let row = data[(y - y0) * stride..].first_chunk::<8>().unwrap();
+                // SAFETY: row contains two complete four-lane vectors.
+                let values = unsafe { vld1q_f32_x2(row.as_ptr()) };
+                (values.0, values.1)
+            } else {
+                let dy = y as f32 - sample.position.y;
+                (
+                    blob_weights_from_squares::<false>(xx0, dy * dy, sample.inv_sigma, amp),
+                    blob_weights_from_squares::<false>(xx1, dy * dy, sample.inv_sigma, amp),
+                )
+            };
+            for (row, color) in [rx, ry, rb].into_iter().zip(color) {
+                // SAFETY: each row is a complete eight-pixel array.
+                unsafe {
+                    let ptr = row.as_mut_ptr();
+                    let a = vld1q_f32(ptr);
+                    let b = vld1q_f32(ptr.add(4));
+                    vst1q_f32(
+                        ptr,
+                        vbslq_f32(left, vaddq_f32(a, vmulq_n_f32(l0, color)), a),
+                    );
+                    vst1q_f32(
+                        ptr.add(4),
+                        vbslq_f32(right, vaddq_f32(b, vmulq_n_f32(l1, color)), b),
+                    );
+                }
+            }
         }
+    } else {
+        let (start, end) = (local_x0, local_x1);
         let col = start.min(4);
         let dx = dx_lanes((tx + col) as i32, sample.position.x);
         let dx_squared = vmulq_f32(dx, dx);
@@ -520,12 +604,18 @@ pub(crate) fn spline_render_tile_neon(
         for (((rx, ry), rb), y) in rx[local_y.clone()]
             .iter_mut()
             .zip(&mut ry[local_y.clone()])
-            .zip(&mut rb[local_y.clone()])
+            .zip(&mut rb[local_y])
             .zip(y0..)
         {
-            let dy = y as f32 - sample.position.y;
-            let li = blob_weights_from_squares::<false>(dx_squared, dy * dy, sample.inv_sigma, amp);
-            for (row, color) in [rx, ry, rb].into_iter().zip(sample.color) {
+            let li = if let Some((data, stride)) = weights {
+                let row = data[(y - y0) * stride + col..].first_chunk::<4>().unwrap();
+                // SAFETY: row contains all four lanes.
+                unsafe { vld1q_f32(row.as_ptr()) }
+            } else {
+                let dy = y as f32 - sample.position.y;
+                blob_weights_from_squares::<false>(dx_squared, dy * dy, sample.inv_sigma, amp)
+            };
+            for (row, color) in [rx, ry, rb].into_iter().zip(color) {
                 let block = row[col..].first_chunk_mut::<4>().unwrap();
                 // SAFETY: each block holds four readable and writable pixels.
                 unsafe {

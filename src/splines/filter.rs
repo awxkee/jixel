@@ -256,3 +256,28 @@ pub(crate) fn vertical_row_scalar_tail(
         x += 1;
     }
 }
+
+#[test]
+fn vertical_rows_match_scalar_at_borders_and_tails() {
+    let kernels = SplinesContext::get();
+    let taps = [-0.017, 0.27, -0.38, 0.17, -0.043];
+    for h in [1, 3, 9] {
+        let plan = FilterPlan::new(h, &taps);
+        for w in 1..=35 {
+            let src: Vec<_> = (0..w * h).map(|i| (i % 31) as f32 * 0.071 - 0.19).collect();
+            for y in 0..h {
+                let mut expected = vec![0.0; w];
+                let mut actual = vec![0.0; w];
+                vertical_row_scalar(&src, w, plan.bounds[y], &taps, &mut expected);
+                plan.vertical_row(kernels, &src, w, y, &mut actual);
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{w}×{h}, row {y}"
+                );
+            }
+        }
+    }
+}

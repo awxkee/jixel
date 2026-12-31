@@ -155,7 +155,7 @@ fn select_sse_and_quantize_fn() -> SseAndQuantizeFn {
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128", feature = "wasm"))]
     {
-        crate::wasm::sse_and_rate_wasm_impl::<true, true>
+        crate::wasm::sse_and_rate_wasm_impl::<true, true, false>
     }
     #[cfg(not(any(
         all(target_arch = "aarch64", feature = "neon"),

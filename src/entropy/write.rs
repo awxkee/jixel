@@ -6148,6 +6148,16 @@ fn flipped_mode_code(
     }
 }
 
+/// The default prefix stream always participates in the exact size race.
+pub(crate) fn prefix_token_stream(
+    tokens: &[Token],
+    num_contexts: usize,
+    huffman_pool: &mut Vec<HuffmanNode>,
+) -> BitWriter {
+    let prefix = optimize_entropy_code(tokens, num_contexts, huffman_pool);
+    serialize_token_stream(tokens, &prefix, huffman_pool)
+}
+
 /// A standalone token stream with its own entropy code — a context tree, a
 /// coefficient order, a patch dictionary — serialized (the `no_lz77` bit,
 /// the code, the tokens) as the smallest by exact bits of the clustered
@@ -6162,8 +6172,7 @@ pub(crate) fn raced_token_stream(
     num_contexts: usize,
     huffman_pool: &mut Vec<HuffmanNode>,
 ) -> BitWriter {
-    let prefix = optimize_entropy_code(tokens, num_contexts, huffman_pool);
-    let mut best = serialize_token_stream(tokens, &prefix, huffman_pool);
+    let mut best = prefix_token_stream(tokens, num_contexts, huffman_pool);
     let selected = optimize_entropy_code_ac_streams(
         std::iter::once(tokens),
         num_contexts,

@@ -89,7 +89,12 @@ pub(crate) use xyb::{to_linear_rows_wasm, to_xyb_wasm_band};
 pub(crate) use ytob::{fill_ytob_residuals_wasm, fill_ytob_row_wasm};
 
 #[cfg(feature = "splines")]
-pub(crate) use splines::{continuous_idct_wasm, sample_span_wasm, spline_render_tile_wasm};
+pub(crate) use splines::{
+    add_scaled_f64_wasm, blob_weight_row_wasm, continuous_idct_wasm, dot_contrast_wasm,
+    fill_weights_wasm, fit_score_wasm, sample_span_wasm, spline_distance_wasm,
+    spline_render_tile_wasm, spline_ridge_row_wasm, sub_dot_wasm, update_fit_tile_wasm,
+    vertical_row_wasm,
+};
 
 #[cfg(feature = "extraslow")]
 pub(crate) use coef_polish::polish_count_nonzero_wasm;

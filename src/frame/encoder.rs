@@ -108,12 +108,27 @@ pub(crate) fn encode_frame(
                 return None;
             }
             let mut w = BitWriter::new();
+            let illustration = ctx.modular_illustration
+                && ctx.lossy_modular == crate::LossyModular::Force
+                && ctx.speed >= crate::Speed::Medium
+                && ctx.coding == crate::CodingTransform::YCbCr
+                && !is_achromatic
+                && !ctx.extra_black
+                && (alpha.is_none() || ctx.extra_squeeze_distance == 0.0)
+                && (0.1..=3.0).contains(&distance);
+            let schedule = if illustration {
+                crate::lossy_modular::PlainSchedule::Illustration(distance)
+            } else {
+                crate::lossy_modular::PlainSchedule::Standard(
+                    crate::lossy_modular::plain_distance(ctx.coding, distance)
+                        * lm_texture_factor(&pixels),
+                )
+            };
             let original_bits = crate::lossy_modular::encode_plain_frame(
                 &lm_plain_input(ctx, &coded, is_achromatic, alpha)?,
                 coded.xsize(),
                 coded.ysize(),
-                crate::lossy_modular::plain_distance(ctx.coding, distance)
-                    * lm_texture_factor(&pixels),
+                schedule,
                 ctx.extra_black,
                 ctx.speed,
                 &ctx.thread_pool,
