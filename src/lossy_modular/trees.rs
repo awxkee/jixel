@@ -35,7 +35,7 @@
 //! serialization and context overhead, or it collapses to one leaf.
 
 use super::cache::{CacheKey, TreeCache};
-use super::forest::{BUDGET_CAP, BUDGET_DIV};
+use super::forest::BUDGET_DIV;
 use super::pyramid::Pyramid;
 use super::tags::{References, Tags};
 use crate::coder_scratch::{CoderScratch, LZ77_MAX_CONTEXTS};
@@ -57,6 +57,27 @@ const _: () = assert!(MAX_CONTEXTS <= LZ77_MAX_CONTEXTS);
 /// contexts that the entropy code clusters, so they cost the context map
 /// and some clustering loss, not a histogram each.
 const LEAF_BITS: f64 = 50.0;
+
+/// First MA property that reads a previous channel.
+const FIRST_REFERENCE_PROPERTY: u8 = 16;
+
+/// Whether every split of `tree` tests the same previous-channel property
+/// and every leaf predicts alike. jxl-oxide 0.12.6 decodes such a channel
+/// through a lookup table built without its previous channels and loses
+/// the stream ("unexpected end of file"; 3 of 405 lossless pyramids, djxl
+/// exact on all). The tag is then learned again without those properties.
+fn splits_on_one_reference(tree: &LearnedTree) -> bool {
+    let mut property = None;
+    let mut leaf = None;
+    tree.nodes.iter().all(|node| match *node {
+        crate::ma_tree::MaNode::Split { prop, .. } => {
+            prop >= FIRST_REFERENCE_PROPERTY && *property.get_or_insert(prop) == prop
+        }
+        crate::ma_tree::MaNode::Leaf { pred, offset } => {
+            *leaf.get_or_insert((pred, offset)) == (pred, offset)
+        }
+    }) && property.is_some()
+}
 
 /// Odd sampling stride that keeps a channel of `px` samples near
 /// `SAMPLE_TARGET` samples.
@@ -95,7 +116,7 @@ fn learn_params(min_symbol: u32, stride: usize, max_leaves: usize) -> MaLearnPar
 /// sampled over the crops its streams code, as they code them (crop
 /// positions and edges, crop references): whole-channel samples gave splits
 /// and edge contexts the coder never saw.
-fn sample(p: &Pyramid, tags: &Tags, refs: &References, t: usize) -> MaSamples {
+fn sample(p: &Pyramid, tags: &Tags, refs: &References, t: usize, with_refs: bool) -> MaSamples {
     let ch = &p.channels[tags.channel[t]];
     let px = ch.w * ch.h;
     let stride = sample_stride(px, p.sample_target);
@@ -119,13 +140,14 @@ fn sample(p: &Pyramid, tags: &Tags, refs: &References, t: usize) -> MaSamples {
         for (group, channel, x0, y0, cw, chh) in crops {
             let crop = &p.channels[channel];
             let refs = refs.of_group(&p.channels, tags.split, channel, x0, y0);
+            let refs = if with_refs { &refs[..] } else { &[] };
             sample_channel_ma(
                 |y| &crop.data[(y0 + y) * crop.w + x0..][..cw],
                 cw,
                 chh,
                 tags.chan(t),
                 tags.stream_id(t, group),
-                &refs,
+                refs,
                 WpParams::DEFAULT,
                 false,
                 stride,
@@ -136,13 +158,14 @@ fn sample(p: &Pyramid, tags: &Tags, refs: &References, t: usize) -> MaSamples {
         return samples;
     }
     let refs = refs.of(&p.channels, t);
+    let refs = if with_refs { &refs[..] } else { &[] };
     sample_channel_ma(
         |y| &data[y * w..][..w],
         ch.w,
         ch.h,
         tags.chan(t),
         0,
-        &refs,
+        refs,
         WpParams::DEFAULT,
         false,
         stride,
@@ -175,7 +198,7 @@ pub(super) fn learn(
         if cached[t].is_some() {
             None
         } else {
-            Some(sample(p, tags, refs, t))
+            Some(sample(p, tags, refs, t, true))
         }
     });
     let pixels = |t: usize| {
@@ -201,7 +224,7 @@ pub(super) fn learn(
             ));
             continue;
         }
-        let budget = (pixels(t) / BUDGET_DIV).clamp(1, BUDGET_CAP);
+        let budget = (pixels(t) / BUDGET_DIV).clamp(1, p.leaf_cap);
         let tree = learn_ma_tree(
             samples,
             learn_params(min_symbol, stride, budget),
@@ -213,7 +236,17 @@ pub(super) fn learn(
         let est_real = tree.est_bits * stride as f64 + overhead_bits;
         let flat_real = tree.flat_bits * stride as f64;
         if est_real < flat_real {
-            learned.push(tree);
+            if splits_on_one_reference(&tree) {
+                let samples = sample(p, tags, refs, t, false);
+                learned.push(learn_ma_tree(
+                    &samples,
+                    learn_params(min_symbol, stride, budget),
+                    pool,
+                    scratch,
+                ));
+            } else {
+                learned.push(tree);
+            }
         } else {
             learned.push(learn_ma_tree(
                 samples,
@@ -239,8 +272,12 @@ pub(super) fn learn(
             .unwrap();
         let target = (leaves_of(&learned[worst]) / 2).max(1);
         let params = learn_params(min_symbol, sample_stride(pixels(worst), p.sample_target), target);
-        let samples = tag_samples[worst].get_or_insert_with(|| sample(p, tags, refs, worst));
+        let samples = tag_samples[worst].get_or_insert_with(|| sample(p, tags, refs, worst, true));
         learned[worst] = learn_ma_tree(samples, params, pool, scratch);
+        if splits_on_one_reference(&learned[worst]) {
+            let samples = sample(p, tags, refs, worst, false);
+            learned[worst] = learn_ma_tree(&samples, params, pool, scratch);
+        }
         total_leaves = learned.iter().map(leaves_of).sum();
     }
 

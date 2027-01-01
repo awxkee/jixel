@@ -188,6 +188,13 @@ pub(super) fn gate_ma_tree(
     Some(cand)
 }
 
+/// Every split has two children and every leaf emits one context. The
+/// grow-then-prune price is known before materializing the token stream.
+fn pruned_estimate(tree: &LearnedTree, scale: f64, price: f64) -> f64 {
+    let contexts = tree.nodes.len().div_ceil(2);
+    tree.est_bits * scale + (contexts as f64 * price + contexts.min(128) as f64 * 200.0)
+}
+
 /// The writable candidate of a learned tree, whatever its estimate: tree
 /// tokens, context ids and leaf offsets. `leaf_price` is the all-in bits
 /// per context of a grow-then-prune tree (`ma_leaf_price`), `None` for a
@@ -204,15 +211,20 @@ pub(super) fn finish_ma_candidate(
     // context had a 4095-leaf tree fail its gate on a grainy photo and hand
     // the frame to the 32-leaf coarse tree (+6%).
     let clusters_bits = (num_ctx.min(128) as f64) * 200.0;
-    let overhead_bits = match leaf_price {
+    let est_real = match leaf_price {
         // A pruned tree kept every leaf against this price (its tree tokens,
         // context-map entry and clustering loss together); the best-first
         // formula's ~78 bits per leaf had 1100-leaf trees whose frames coded
         // 2-3% smaller fail the palette gate.
-        Some(price) => num_ctx as f64 * price + clusters_bits,
-        None => tree_tokens.len() as f64 * 10.0 + clusters_bits + num_ctx as f64 * 8.0,
+        Some(price) => {
+            debug_assert_eq!(tree.nodes.len().div_ceil(2), num_ctx as usize);
+            pruned_estimate(&tree, sample_scale, price)
+        }
+        None => {
+            let overhead = tree_tokens.len() as f64 * 10.0 + clusters_bits + num_ctx as f64 * 8.0;
+            tree.est_bits * sample_scale + overhead
+        }
     };
-    let est_real = tree.est_bits * sample_scale + overhead_bits;
     let flat_real = tree.flat_bits * sample_scale;
     let mut leaf_offset = vec![0; num_ctx as usize];
     for (node, &ctx) in tree.nodes.iter().zip(&leaf_ctx) {
@@ -234,6 +246,7 @@ pub(super) fn finish_ma_candidate(
         estimated_savings,
         constant_ctx: None,
         raced: None,
+        continued: false,
     }
 }
 
@@ -480,12 +493,14 @@ const MA_RACE_MIN_SAVINGS: f64 = 0.05;
 /// Second stage: re-score the coarse tree on the full probe and keep growing
 /// it, falling back to the coarse tree when the deep one fails its gate (and
 /// carrying the deep one along when it is worth racing).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn finish_ma_learn(
     speed: crate::Speed,
     coarse: CoarseLearn,
     min_symbol: u32,
     use_wp: bool,
     max_leaves: usize,
+    continuation_cap: Option<f64>,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> LearnedCandidate {
@@ -534,10 +549,34 @@ pub(super) fn finish_ma_learn(
         min_node: MA_SHARED_MIN_NODE_SAMPLES,
         max_bits_per_sample: MA_SHARED_MAX_BITS_PER_VALUE,
     });
+    // A strong reduction from the first 32 leaves indicates predictable
+    // transitions. Keep the ordinary estimate for every tournament decision.
+    let mut trial = None;
+    let sample_scale = coarse.stride as f64;
+    // The continuation is never used if the ordinary tree fails its flat
+    // gate or this order cannot be written. Neither test affects ranking.
+    let can_write = |tree: &LearnedTree| {
+        let bits = pruned_estimate(tree, sample_scale, leaf_price.expect("pruned palette"));
+        bits < tree.flat_bits * sample_scale && continuation_cap.is_some_and(|cap| bits <= cap)
+    };
+    let continuation = (continuation_cap.is_some()
+        && speed == crate::Speed::Medium
+        && params.modal_offsets
+        && !coarse.leaf_offsets
+        && params.shared_tables.is_none()
+        && coarse.stride <= 5
+        && params.max_leaves <= MA_MAX_LEAVES)
+        .then_some(crate::ma_tree::PaletteContinuation {
+            limit: 0.72 * coarse.candidate.est_real / coarse.stride as f64,
+            max_leaves: 12_287.min(crate::coder_scratch::LZ77_MAX_CONTEXTS - 1),
+            can_write: &can_write,
+            trial: &mut trial,
+        });
     let (deep_tree, samples, ranges) = deepen_ma_tree(
         coarse.samples,
         params,
         coarse.candidate.tree.clone(),
+        continuation,
         pool,
         scratch,
     );
@@ -550,6 +589,18 @@ pub(super) fn finish_ma_learn(
         deep.set_leaf_offsets_with_ranges(&samples, 4, Some(&ranges));
     }
     if gated {
+        // Losing trials need neither BFS tokens nor leaf tables.
+        if let Some(tree) = trial
+            && pruned_estimate(&tree, sample_scale, leaf_price.expect("pruned palette"))
+                < 0.98 * deep.est_real
+        {
+            deep.raced = Some(Box::new(finish_ma_candidate(
+                tree,
+                sample_scale,
+                leaf_price,
+            )));
+            deep.continued = true;
+        }
         return deep;
     }
     LearnedCandidate {
@@ -1045,6 +1096,7 @@ pub(super) fn learn_best_layout(
     use_wp: bool,
     coarse_limit: f64,
     final_limit: f64,
+    continuation_cap: Option<f64>,
     deepen_all: bool,
     sampling: (usize, usize),
     mut first_stage: Option<CoarseLearn>,
@@ -1118,6 +1170,7 @@ pub(super) fn learn_best_layout(
             min_symbol,
             use_wp,
             source.max_leaves(),
+            continuation_cap,
             pool,
             scratch,
         );
@@ -1208,6 +1261,7 @@ fn partitioned_offsets_match_routing_across_leaf_boundaries() {
         samples,
         params,
         seed,
+        None,
         &ThreadPool::new(4),
         &mut CoderScratch::default(),
     );
@@ -1411,6 +1465,7 @@ fn score_only_ranking_matches_retained_multigroup_rows() {
                 true,
                 f64::INFINITY,
                 f64::INFINITY,
+                None,
                 false,
                 budget,
                 Some(stage),

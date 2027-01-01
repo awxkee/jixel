@@ -4333,12 +4333,13 @@ impl LeafRanges {
 
 fn grow_tree(
     mut learner: Learner<'_>,
-    heap: std::collections::BinaryHeap<Pending>,
+    mut heap: std::collections::BinaryHeap<Pending>,
     flat_bits: f64,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> (LearnedTree, LeafRanges) {
-    grow(&mut learner, heap, pool, scratch);
+    grow(&mut learner, &mut heap, false, pool, scratch);
+    drop(heap);
     if learner.p.prune_leaf_bits > 0.0 {
         learner.est_bits = prune_tree(
             &mut learner.nodes,
@@ -4486,14 +4487,15 @@ fn grow_shared(learner: &mut Learner<'_>, pool: &ThreadPool, scratch: &mut Coder
             heap.push(pending);
         }
     }
-    grow(learner, heap, pool, scratch);
+    grow(learner, &mut heap, false, pool, scratch);
 }
 
 /// Best-first growth: splits the pending leaf of the largest gain until the
 /// leaf budget is spent or no split pays.
 fn grow(
     learner: &mut Learner<'_>,
-    mut heap: std::collections::BinaryHeap<Pending>,
+    heap: &mut std::collections::BinaryHeap<Pending>,
+    may_continue: bool,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) {
@@ -4570,7 +4572,7 @@ fn grow(
                 // prefix in descending gain order, inserting after equal gains
                 // to match a stable sort of the heap iteration order.
                 let mut next: Vec<&Pending> = Vec::with_capacity(speculate);
-                for q in &heap {
+                for q in heap.iter() {
                     if next.len() == speculate && q <= next[speculate - 1] {
                         continue;
                     }
@@ -4615,8 +4617,8 @@ fn grow(
                         end,
                         p.depth + 1,
                         offset,
-                        // On the last split, the children only need their leaf scores.
-                        remaining > 1,
+                        // A checkpoint needs the same pending splits as speculative workers.
+                        remaining > 1 || may_continue,
                         Some(prop),
                         child_counts.as_ref().map(|c| &*c[k]),
                         pool,
@@ -4672,14 +4674,13 @@ fn grow(
             } else {
                 0
             };
-            let scored: Vec<Option<(usize, Pending)>> = if pool.num_threads() > 1
-                && (tasks > 2 || smallest >= PARALLEL_CHILD_MIN_SAMPLES)
-            {
-                pool.steal_map(scratch, tasks, score)
-            } else {
-                (0..tasks).map(|k| score(k, scratch)).collect()
-            };
-            let mut scored = scored.into_iter();
+            let parallel =
+                pool.num_threads() > 1 && (tasks > 2 || smallest >= PARALLEL_CHILD_MIN_SAMPLES);
+            let mut scores = parallel.then(|| pool.steal_map(scratch, tasks, score).into_iter());
+            let mut scored = (0..tasks).map(|k| match &mut scores {
+                Some(scores) => scores.next().expect("child score"),
+                None => score(k, scratch),
+            });
             let children = committed_live.then(|| {
                 let (_, gt) = scored.next().expect("gt child").expect("committed gt");
                 let (_, le) = scored.next().expect("le child").expect("committed le");
@@ -4741,7 +4742,20 @@ fn grow(
 /// The reachable nodes (and their `info`) are then renumbered in preorder.
 /// Returns the pruned tree's estimated bits.
 fn prune_tree(nodes: &mut Vec<MaNode>, info: &mut Vec<NodeInfo>, leaf_bits: f32) -> f64 {
+    let bits;
+    (*nodes, *info, bits) = pruned_tree(nodes, info, leaf_bits);
+    bits
+}
+
+// Build the compact snapshot directly from the live learner. The unpruned
+// nodes and ranges remain available to a continuation at the ordinary cap.
+fn pruned_tree(
+    nodes: &[MaNode],
+    info: &[NodeInfo],
+    leaf_bits: f32,
+) -> (Vec<MaNode>, Vec<NodeInfo>, f64) {
     let n = nodes.len();
+    let mut sizes = vec![1u32; n];
     // Leaf bits of each pruned subtree, and the same plus the penalty of
     // every split it keeps: the first is the estimate, the second decides.
     let mut subtree_bits = vec![0.0f64; n];
@@ -4755,45 +4769,44 @@ fn prune_tree(nodes: &mut Vec<MaNode>, info: &mut Vec<NodeInfo>, leaf_bits: f32)
             MaNode::Split { gt, le, .. } => {
                 let kept = priced_bits[gt as usize] + priced_bits[le as usize] + leaf_bits as f64;
                 if info[i].base_bits as f64 <= kept {
-                    nodes[i] = MaNode::Leaf {
-                        pred: info[i].pred,
-                        offset: info[i].offset,
-                    };
                     subtree_bits[i] = info[i].base_bits as f64;
                     priced_bits[i] = subtree_bits[i];
                 } else {
                     subtree_bits[i] = subtree_bits[gt as usize] + subtree_bits[le as usize];
+                    sizes[i] += sizes[gt as usize] + sizes[le as usize];
                     priced_bits[i] = kept;
                 }
             }
         }
     }
-    let mut new_index = vec![u32::MAX; n];
-    let mut order = Vec::with_capacity(n);
-    let mut stack = vec![0u32];
+    // Preorder places the left child immediately after the parent,
+    // then the right child just past the entire left subtree.
+    let mut compact = Vec::with_capacity(sizes[0] as usize);
+    let mut ranges = Vec::with_capacity(sizes[0] as usize);
+    let mut stack = vec![0usize];
     while let Some(i) = stack.pop() {
-        new_index[i as usize] = order.len() as u32;
-        order.push(i);
-        if let MaNode::Split { gt, le, .. } = nodes[i as usize] {
-            stack.push(le);
-            stack.push(gt);
-        }
-    }
-    let compact = order
-        .iter()
-        .map(|&i| match nodes[i as usize] {
-            MaNode::Split { prop, val, gt, le } => MaNode::Split {
-                prop,
-                val,
-                gt: new_index[gt as usize],
-                le: new_index[le as usize],
+        let node = match nodes[i] {
+            MaNode::Split { prop, val, gt, le } if sizes[i] > 1 => {
+                stack.push(le as usize);
+                stack.push(gt as usize);
+                let first = compact.len() as u32 + 1;
+                MaNode::Split {
+                    prop,
+                    val,
+                    gt: first,
+                    le: first + sizes[gt as usize],
+                }
+            }
+            MaNode::Split { .. } => MaNode::Leaf {
+                pred: info[i].pred,
+                offset: info[i].offset,
             },
             leaf => leaf,
-        })
-        .collect();
-    *nodes = compact;
-    *info = order.iter().map(|&i| info[i as usize]).collect();
-    subtree_bits[0]
+        };
+        compact.push(node);
+        ranges.push(info[i]);
+    }
+    (compact, ranges, subtree_bits[0])
 }
 
 /// Learn a context tree from `samples`. Never fails; a degenerate sample set
@@ -4953,6 +4966,15 @@ fn route_seed_rows<T: MaProperty>(
     }
 }
 
+/// Optional continuation of a fully grown palette tree. The caller retains
+/// the ordinary candidate for ranking and compares the trial on coded bytes.
+pub(crate) struct PaletteContinuation<'a> {
+    pub(crate) limit: f64,
+    pub(crate) max_leaves: usize,
+    pub(crate) can_write: &'a dyn Fn(&LearnedTree) -> bool,
+    pub(crate) trial: &'a mut Option<LearnedTree>,
+}
+
 /// Re-score a coarse tree on the full sample set and continue best-first
 /// growth from its leaves. The expensive upper topology is retained instead
 /// of being rediscovered by the deep stage.
@@ -4960,6 +4982,7 @@ pub(crate) fn deepen_ma_tree(
     samples: MaSamples,
     params: MaLearnParams,
     seed: LearnedTree,
+    continuation: Option<PaletteContinuation<'_>>,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
 ) -> (LearnedTree, MaSamples, LeafRanges) {
@@ -5052,6 +5075,32 @@ pub(crate) fn deepen_ma_tree(
         learner.est_bits += pending.base_bits as f64;
         if pending.split.is_some() {
             heap.push(pending);
+        }
+    }
+    if let Some(extra) = continuation {
+        // At the ordinary cap the learner still owns the pending splits.
+        // Save only topology and node costs, never a second copy of the rows.
+        debug_assert!(params.modal_offsets && params.shared_tables.is_none());
+        grow(&mut learner, &mut heap, true, pool, scratch);
+        if !heap.is_empty()
+            && learner.leaves as usize == params.max_leaves
+            && learner.est_bits + f64::from(params.prune_leaf_bits) * f64::from(learner.leaves)
+                < extra.limit
+        {
+            let (nodes, info, est_bits) =
+                pruned_tree(&learner.nodes, &learner.info, params.prune_leaf_bits);
+            let tree = LearnedTree {
+                nodes,
+                flat_bits,
+                est_bits,
+            };
+            if (extra.can_write)(&tree) {
+                // Descendant partitions only reorder rows within the old leaves.
+                learner.p.max_leaves = extra.max_leaves;
+                let (trial, _) = grow_tree(learner, heap, flat_bits, pool, scratch);
+                *extra.trial = Some(trial);
+            }
+            return (tree, compact, LeafRanges(info));
         }
     }
     let (tree, ranges) = grow_tree(learner, heap, flat_bits, pool, scratch);
@@ -7009,10 +7058,65 @@ mod tests {
             channel_first: false,
             no_wp_channels: 0,
         };
+        // A continued learn retains exactly the smaller ordinary tree. Exercise
+        // both the budget decision and the no-reordering-across-leaves invariant.
+        let short = MaLearnParams {
+            max_leaves: 4,
+            prune_leaf_bits: 20.0,
+            ..params
+        };
+        let (ordinary, _, _) = deepen_ma_tree(
+            samples(),
+            short,
+            seed.clone(),
+            None,
+            &ThreadPool::new(1),
+            &mut CoderScratch::default(),
+        );
+        let mut accepted = None;
+        for (threads, limit, writable) in [
+            (1, 0.0, true),
+            (1, f64::INFINITY, false),
+            (1, f64::INFINITY, true),
+            (4, f64::INFINITY, true),
+        ] {
+            let mut trial = None;
+            let (saved, rows, ranges) = deepen_ma_tree(
+                samples(),
+                short,
+                seed.clone(),
+                Some(PaletteContinuation {
+                    limit,
+                    max_leaves: 8,
+                    can_write: &|_| writable,
+                    trial: &mut trial,
+                }),
+                &ThreadPool::new(threads),
+                &mut CoderScratch::default(),
+            );
+            assert_eq!(saved.nodes, ordinary.nodes);
+            assert_eq!(saved.est_bits.to_bits(), ordinary.est_bits.to_bits());
+            for i in 0..rows.len() {
+                let (leaf, _) = saved.lookup(&rows.props.get(i));
+                assert!(ranges.rows(leaf as usize).contains(&i));
+            }
+            if limit == 0.0 || !writable {
+                assert!(trial.is_none());
+            } else {
+                let trial = trial.unwrap();
+                assert!(trial.nodes.len() > saved.nodes.len());
+                assert!(trial.est_bits < saved.est_bits);
+                if let Some(expected) = &accepted {
+                    assert_eq!(&trial.nodes, expected);
+                }
+                accepted = Some(trial.nodes);
+            }
+        }
         let (serial, serial_samples, _) = deepen_ma_tree(
             samples(),
             params,
             seed.clone(),
+            None,
             &ThreadPool::new(1),
             &mut CoderScratch::default(),
         );
@@ -7020,6 +7124,7 @@ mod tests {
             samples(),
             params,
             seed,
+            None,
             &ThreadPool::new(4),
             &mut CoderScratch::default(),
         );

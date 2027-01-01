@@ -89,6 +89,65 @@ use crate::shared_sort::SharedSort;
 use crate::thread_pool::ThreadPool;
 use pyramid::Pyramid;
 
+/// Code the existing progressive RGB pyramid with one learned subtree per
+/// stream and channel slot. Unit multipliers keep all coefficients exact.
+/// With `rct` the channels are G, B - G, R - G (see
+/// `encode_squeeze_multigroup`), else one gray channel; then `extra` extra
+/// channels (alpha) squeezed with them. The plain header disables both color conversion and filtering.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_lossless_pyramid(
+    channels: Vec<crate::squeeze::Channel>,
+    steps: Vec<crate::squeeze::SqueezeStep>,
+    xsize: usize,
+    ysize: usize,
+    extra: usize,
+    rct: bool,
+    speed: crate::Speed,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+    writer: &mut BitWriter,
+) {
+    let pyramid = Pyramid {
+        quants: vec![1; channels.len()],
+        channels,
+        steps,
+        layout: layout::Layout::Plain {
+            ycbcr: false,
+            rct,
+            subtract_green: rct,
+            luma_first: false,
+            extra,
+        },
+        epf: (0, 0.0),
+        dc_frame: false,
+        xsize,
+        ysize,
+        patches: Vec::new(),
+        group_shift: crate::lossless::kit::GroupLayout::DEFAULT.shift,
+        // Fast learns a small forest: 8 leaves a tag from 2^12 samples
+        // code 17 % smaller than its fixed predictor did in 1.4x the time
+        // (24 images); Medium's 256 leaves from 2^16 take 5.7x for 6 % more.
+        sample_target: match speed {
+            crate::Speed::Fastest => 1 << 10,
+            crate::Speed::Fast => 1 << 12,
+            crate::Speed::MediumSlow => 1 << 18,
+            crate::Speed::Slow => 1 << 20,
+            crate::Speed::ExtraSlow => 1 << 22,
+            _ => forest::SAMPLE_TARGET,
+        },
+        // Fastest: two leaves a tag from 2^10 samples, 11 % smaller than
+        // its fixed predictor in 1.5x the time.
+        leaf_cap: match speed {
+            crate::Speed::Fastest => 2,
+            crate::Speed::Fast => 8,
+            _ => forest::BUDGET_CAP,
+        },
+        palette: None,
+        crop: None,
+    };
+    code::write_frame(&pyramid, speed, pool, scratch, writer, None);
+}
+
 /// Lossy modular frame of an XYB codestream. `distance` is the arm's
 /// calibrated quantizer distance ([`calibrated_distance`] and the Auto gate)
 /// and `screen` whether the image is screen content (its step rows);
@@ -102,15 +161,53 @@ pub(crate) fn encode_xyb_frame(
     distance: f32,
     screen: bool,
     vertical_first: bool,
+    motion: bool,
     patches: &[crate::patches::PatchReference],
     speed: crate::Speed,
     pool: &ThreadPool,
     scratch: &mut CoderScratch,
     writer: &mut BitWriter,
 ) -> Option<usize> {
-    let mut pyramid = Pyramid::xyb(xyb, distance, screen, vertical_first, pool)?;
+    // Five shared steps halve both axes at least twice. Keep the
+    // remaining averages global even in the less reduced dimension.
+    let motion = motion
+        && speed == crate::Speed::Medium
+        && (64..=4096).contains(&xyb.xsize())
+        && (64..=4096).contains(&xyb.ysize());
+    // Squeeze first along the direction the image is smoother in, not the
+    // longer one. Starting across a motion blur cost 15-30 % on 14 panning
+    // shots; starting along it took a vertically blurred forest from +28 %
+    // to -3 % against VarDCT and a portrait crop of a panning shot from
+    // +16 % to -10 %. Between the two thresholds the aspect decides: there
+    // the order moved 13 photos by under 4 %.
+    let orient = if motion {
+        let (w, h) = (xyb.xsize(), xyb.ysize());
+        let (mut dx, mut dy) = (0f64, 0f64);
+        for y in (1..h).step_by(2) {
+            let (row, up) = (xyb.plane_row(1, y), xyb.plane_row(1, y - 1));
+            for x in 1..w {
+                dx += f64::from((row[x] - row[x - 1]).abs());
+                dy += f64::from((row[x] - up[x]).abs());
+            }
+        }
+        if dx > 1.3 * dy {
+            Some(true)
+        } else if dy > 1.05 * dx {
+            Some(false)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut pyramid =
+        Pyramid::xyb_profile(xyb, distance, screen, vertical_first, motion, orient, pool)?;
     pyramid.patches = patches.to_vec();
-    pyramid.group_shift = group_shift(speed);
+    pyramid.group_shift = if motion {
+        crate::lossless::kit::GroupLayout::LARGE.shift
+    } else {
+        group_shift(speed)
+    };
     #[cfg(feature = "extraslow")]
     if speed.effort().lm_residual_polish() {
         polish::polish_frame(

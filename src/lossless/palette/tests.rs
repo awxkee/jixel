@@ -42,6 +42,40 @@ use crate::image::Image3Si;
 use crate::thread_pool::ThreadPool;
 
 #[test]
+fn hue_order_preserves_rgb_for_neutrals_and_primaries() {
+    let n = 32;
+    let mut palette = vec![0; 3 * n];
+    for i in 0..n {
+        if i % 4 == 0 {
+            for c in 0..3 {
+                palette[c * n + i] = i as i32;
+            }
+        } else {
+            palette[(i % 3) * n + i] = (200 + i) as i32;
+        }
+    }
+    let base = super::global::GlobalPalette {
+        palette,
+        indices: (0..n as u16).rev().collect(),
+        nb_colors: n,
+        index_cost: None,
+        num_c: 3,
+        tentative: false,
+        value_order: false,
+    };
+    let alt = base.hue_order().unwrap();
+    assert_ne!(alt.indices, base.indices);
+    for (&a, &b) in base.indices.iter().zip(&alt.indices) {
+        for c in 0..3 {
+            assert_eq!(
+                base.palette[c * n + a as usize],
+                alt.palette[c * n + b as usize]
+            );
+        }
+    }
+}
+
+#[test]
 fn global_palette_reconstructs_rgb_and_alpha_from_input_tuple_ids() {
     use super::super::rct::forward_ycocg;
 

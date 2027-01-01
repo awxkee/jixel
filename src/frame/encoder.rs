@@ -361,6 +361,7 @@ fn encode_modular_xyb(
             modular_distance,
             screen,
             ctx.modular_vertical_first && ctx.lossy_modular == crate::LossyModular::Force,
+            ctx.modular_motion && ctx.lossy_modular == crate::LossyModular::Force,
             &references,
             ctx.speed,
             &ctx.thread_pool,

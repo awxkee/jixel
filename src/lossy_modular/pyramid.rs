@@ -88,6 +88,9 @@ pub(crate) struct Pyramid {
     /// Samples per tag the tree learner aims for (`forest::SAMPLE_TARGET`
     /// unless a slower tier raises it).
     pub(crate) sample_target: usize,
+    /// Most leaves a tag's subtree may grow (`forest::BUDGET_CAP`, fewer for
+    /// a Fast lossless pyramid).
+    pub(crate) leaf_cap: usize,
     /// An unsqueezed lossless extra channel coded through a Palette transform
     /// after the squeeze: its index in the squeezed channel list. Channel 0
     /// is then the palette's meta channel (the entries, ascending) and the
@@ -121,28 +124,50 @@ fn fine_detail_ratio(xyb: &Image3F) -> Option<f32> {
     if w < 64 || h < 64 {
         return None;
     }
-    let mut cur: Vec<f32> = (0..h)
-        .flat_map(|y| xyb.plane_row(1, y)[..w].iter().copied())
-        .collect();
-    let mut energy = [0f64; 4];
-    for e in &mut energy {
-        let (nw, nh) = (w / 2, h / 2);
-        let mut next = vec![0f32; nw * nh];
-        let mut sum = 0f64;
-        for (y, out) in next.chunks_exact_mut(nw).enumerate() {
-            let (r0, r1) = (&cur[2 * y * w..][..w], &cur[(2 * y + 1) * w..][..w]);
-            let mut row = 0f32;
-            for (x, o) in out.iter_mut().enumerate() {
-                let (a, b, c, d) = (r0[2 * x], r0[2 * x + 1], r1[2 * x], r1[2 * x + 1]);
-                row += (a - b).abs() + (c - d).abs() + 0.5 * (a + b - c - d).abs();
-                *o = 0.25 * (a + b + c + d);
-            }
-            sum += f64::from(row);
+    // Only the finest and fourth detail energies enter the ratio.
+    // Read the first level straight from the source and retain just three
+    // levels of averages. Preserve the row-wise f32 accumulation order.
+    let detail = |a: f32, b: f32, c: f32, d: f32| {
+        (a - b).abs() + (c - d).abs() + 0.5 * (a + b - c - d).abs()
+    };
+    let mut avg = Vec::with_capacity((w / 2) * (h / 2));
+    let mut fine = 0.0f64;
+    for y in 0..h / 2 {
+        let top = &xyb.plane_row(1, 2 * y)[..w];
+        let bottom = &xyb.plane_row(1, 2 * y + 1)[..w];
+        let mut row = 0.0f32;
+        for (&[a, b], &[c, d]) in top.as_chunks::<2>().0.iter().zip(bottom.as_chunks::<2>().0) {
+            row += detail(a, b, c, d);
+            avg.push(0.25 * (a + b + c + d));
         }
-        *e = sum / (3 * nw * nh) as f64;
-        (cur, w, h) = (next, nw, nh);
+        fine += f64::from(row);
     }
-    (energy[3] > 0.0).then(|| (energy[0] / energy[3]) as f32)
+    (w, h) = (w / 2, h / 2);
+    fine /= (3 * w * h) as f64;
+    for _ in 0..2 {
+        for y in 0..h / 2 {
+            for x in 0..w / 2 {
+                let i = 2 * (y * w + x);
+                avg[y * (w / 2) + x] = 0.25 * (avg[i] + avg[i + 1] + avg[i + w] + avg[i + w + 1]);
+            }
+        }
+        (w, h) = (w / 2, h / 2);
+    }
+    let mut coarse = 0.0f64;
+    for pair in avg[..w * h].chunks_exact(2 * w) {
+        let (a, b) = pair.split_at(w);
+        let mut row = 0.0f32;
+        for (&[a, b], &[c, d]) in a.as_chunks::<2>().0.iter().zip(b.as_chunks::<2>().0) {
+            row += detail(a, b, c, d);
+        }
+        coarse += f64::from(row);
+    }
+    coarse /= (3 * (w / 2) * (h / 2)) as f64;
+    if coarse > 0.0 {
+        Some((fine / coarse) as f32)
+    } else {
+        None
+    }
 }
 
 /// How far the luma steps move toward [`SOFT_FOCUS_LUMA_BANDS`], 0..=1.
@@ -165,7 +190,24 @@ impl Pyramid {
         vertical_first: bool,
         pool: &ThreadPool,
     ) -> Option<Self> {
-        let steps = lossy_squeeze_steps(xyb.xsize(), xyb.ysize(), 3, vertical_first);
+        Self::xyb_profile(xyb, distance, screen, vertical_first, false, None, pool)
+    }
+
+    pub(super) fn xyb_profile(
+        xyb: &Image3F,
+        distance: f32,
+        screen: bool,
+        vertical_first: bool,
+        motion: bool,
+        orient: Option<bool>,
+        pool: &ThreadPool,
+    ) -> Option<Self> {
+        let steps = if motion {
+            let vertical = orient.unwrap_or(vertical_first || xyb.ysize() > xyb.xsize());
+            crate::squeeze::motion_squeeze_steps(vertical)
+        } else {
+            lossy_squeeze_steps(xyb.xsize(), xyb.ysize(), 3, vertical_first)
+        };
         let row_mul = if screen { SCREEN_ROW_MUL } else { [1.0; 3] };
         // Soft-focus photos take finer steps on the finest luma levels and
         // coarser ones below, at a distance that keeps the frame's size.
@@ -181,12 +223,18 @@ impl Pyramid {
             steps,
             Deadzone::COLOR,
             pool,
-            |color, hshift, vshift| {
+            |color, hshift, vshift, average| {
                 let mut row_mul = row_mul;
                 if color == 0 {
                     row_mul[0] *= luma_bands[(hshift + vshift - 1).clamp(0, 5) as usize];
                 }
-                xyb_step(color, hshift, vshift, step_distance, row_mul)
+                let q = xyb_step(color, hshift, vshift, step_distance, row_mul);
+                if motion && average {
+                    // An average error propagates to the whole cell.
+                    ((q as f32 * 0.33).round() as i32).max(1)
+                } else {
+                    q
+                }
             },
         )?;
         Some(Self {
@@ -211,9 +259,13 @@ impl Pyramid {
         ];
         let levels = levels.map_or(usize::MAX, |n| n.max(1) as usize);
         let steps = squeeze_steps_levels(dc.xsize(), dc.ysize(), 3, levels);
-        let pyramid = Self::xyb_with(dc, steps, Deadzone::NONE, pool, |color, hshift, vshift| {
-            dc_frame_step(unit, color, hshift, vshift)
-        })?;
+        let pyramid = Self::xyb_with(
+            dc,
+            steps,
+            Deadzone::NONE,
+            pool,
+            |color, hshift, vshift, _| dc_frame_step(unit, color, hshift, vshift),
+        )?;
         Some(Self {
             dc_frame: true,
             ..pyramid
@@ -228,7 +280,7 @@ impl Pyramid {
         steps: Vec<SqueezeStep>,
         deadzone: Deadzone,
         pool: &ThreadPool,
-        q_of: impl Fn(usize, i32, i32) -> i32,
+        q_of: impl Fn(usize, i32, i32, bool) -> i32,
     ) -> Option<Self> {
         let xsize = xyb.xsize();
         let ysize = xyb.ysize();
@@ -267,7 +319,7 @@ impl Pyramid {
             .iter_mut()
             .enumerate()
             .map(|(i, ch)| {
-                let q = q_of(color_of(i), ch.hshift, ch.vshift);
+                let q = q_of(color_of(i), ch.hshift, ch.vshift, i < num_c);
                 quantize_channel_divide(ch, q);
                 q as u32
             })
@@ -285,6 +337,7 @@ impl Pyramid {
             patches: Vec::new(),
             group_shift: GroupLayout::DEFAULT.shift,
             sample_target: super::forest::SAMPLE_TARGET,
+            leaf_cap: super::forest::BUDGET_CAP,
             palette: None,
             crop: None,
         })
@@ -465,6 +518,7 @@ impl Pyramid {
         let layout = Layout::Plain {
             ycbcr,
             rct,
+            subtract_green: false,
             luma_first,
             extra: input.extra.len(),
         };
@@ -486,6 +540,7 @@ impl Pyramid {
             patches: Vec::new(),
             group_shift: groups.shift,
             sample_target: super::forest::SAMPLE_TARGET,
+            leaf_cap: super::forest::BUDGET_CAP,
             palette: None,
             crop: None,
         })

@@ -101,7 +101,7 @@ effort_gates! {
     /// The DC streams race the second libjxl weighted-predictor preset
     /// exactly against the default (Fast and up).
     dc_wp_race,
-    /// The MA-learned DC tree arm under its xlite budget (32 leaves, 64K
+    /// The MA-learned DC tree arm under its xlite budget (128 leaves, 64K
     /// samples, one side predictor, static metadata side).
     ma_dc_tree_xlite,
     /// ... under its lite budget (`ma_dc_tree` runs the full budget).

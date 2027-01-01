@@ -158,6 +158,16 @@ impl BitWriter {
 
     /// Append `other`'s bits onto self, bit-by-bit (general, not byte-aligned).
     pub(crate) fn append(&mut self, other: &BitWriter) {
+        // Complete frame candidates start on a byte boundary. Copy the
+        // committed bytes in bulk and carry over the pending bits verbatim.
+        if self.bits_written.is_multiple_of(8) {
+            self.flush_full_bytes();
+            self.storage.extend_from_slice(&other.storage);
+            self.accumulator = other.accumulator;
+            self.accumulator_bits = other.accumulator_bits;
+            self.bits_written += other.bits_written;
+            return;
+        }
         for &data in &other.storage {
             self.write(8, data as u64);
         }
@@ -345,6 +355,26 @@ mod tests {
         writer.write(24, 0x00ab_cdef);
         assert_eq!(writer.accumulator_bits, 24);
         assert_eq!(writer.into_bytes(), vec![0xef, 0xcd, 0xab]);
+    }
+
+    #[test]
+    fn aligned_append_preserves_both_pending_tails() {
+        for tail in 0..64 {
+            let mut w = BitWriter::new();
+            w.write(24, 0xabcdef);
+            let mut other = BitWriter::new();
+            other.write(48, 0x12345678);
+            other.write(16, 0xff00);
+            other.write(tail / 2, (1 << (tail / 2)) - 1);
+            other.write(tail - tail / 2, 1u64 << (tail - tail / 2) >> 1);
+            let mut expected = w.clone();
+            expected.append_bits(&other);
+            w.append(&other);
+            w.write(7, 93);
+            expected.write(7, 93);
+            assert_eq!(w.bits_written(), expected.bits_written());
+            assert_eq!(snapshot(&w), snapshot(&expected));
+        }
     }
 
     #[test]

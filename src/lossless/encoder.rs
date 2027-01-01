@@ -705,9 +705,61 @@ impl<'a> CoreFrame<'a> {
         scratch: &mut CoderScratch,
         writer: &mut BitWriter,
     ) -> bool {
-        if !self.settings.progressive || !self.kind.is_regular() || self.num_color != 3 {
+        if !self.settings.progressive || !self.kind.is_regular() {
             return false;
         }
+        if self.num_color != 3 {
+            // A gray frame's pyramid always takes the learned forest. It
+            // codes 28-40 % larger than the regular gray frame on line art
+            // and 4 % on a photo: the price of the previews asked for.
+            if self.num_color != 1
+                || self.alpha.is_some()
+                || !self.plain_lossless()
+                || self.settings.speed < crate::Speed::Fast
+                || !self.kind.allows_learned_tree()
+                || !self.settings.decoding_speed.use_ma_trees()
+                || self.settings.max_bits > 8
+                || self.settings.upsampling != 1
+                || crate::squeeze::default_squeeze_steps(self.xsize, self.ysize, 1).is_empty()
+            {
+                return false;
+            }
+            super::squeeze::encode_squeeze_gray(
+                self.ycocg,
+                self.xsize,
+                self.ysize,
+                self.settings.speed,
+                pool,
+                scratch,
+                writer,
+            );
+            return true;
+        }
+        // Nothing to refine at 8 px a side or less: there are no Squeeze
+        // steps, and a Squeeze transform that lists none asks the decoder
+        // for its default pyramid.
+        if crate::squeeze::default_squeeze_steps(self.xsize, self.ysize, 3).is_empty() {
+            return false;
+        }
+        // The learned pyramid (see `write_lossless_pyramid`), with alpha as
+        // its fourth channel. Measured on 8-bit input only: deeper input
+        // does not reach a progressive frame.
+        let learned = self.plain_lossless()
+            && if matches!(
+                self.settings.speed,
+                crate::Speed::Fastest | crate::Speed::Fast
+            ) {
+                // These tiers have no learned-tree tournament; their
+                // pyramids still learn a small forest.
+                // A single group at Fastest keeps the fixed predictor, which
+                // the forest writer falls back to there (1-2 % larger).
+                self.kind.allows_learned_tree()
+                    && self.settings.decoding_speed.use_ma_trees()
+                    && !(self.settings.speed == crate::Speed::Fastest && self.grid.single_group())
+            } else {
+                self.compare_tree_candidates && self.settings.speed >= crate::Speed::Medium
+            }
+            && self.settings.upsampling == 1;
         if self.grid.single_group() {
             encode_squeeze_single_group(
                 self.ycocg,
@@ -718,6 +770,7 @@ impl<'a> CoreFrame<'a> {
                 self.grad_pack_fn,
                 self.settings.speed,
                 self.use_wp,
+                learned,
                 self.kind,
                 self.default_layout(),
                 pool,
@@ -741,6 +794,7 @@ impl<'a> CoreFrame<'a> {
                 self.grad_pack_fn,
                 self.settings.speed,
                 self.use_wp,
+                learned,
                 self.kind,
                 self.default_layout(),
                 pool,

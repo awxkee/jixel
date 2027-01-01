@@ -143,6 +143,40 @@ pub(crate) fn write_squeeze_transform_entry(
 /// pyramid to the RCT'd channels, then tokenizes the resulting channels with
 /// fixed Weighted prediction in Fast mode or adaptive prediction in Slow mode.
 /// The decoder reconstructs the input exactly through inverse-Squeeze + inverse-RCT.
+/// YCoCg color channels to G, B - G, R - G (RCT 10); later channels stay.
+fn subtract_green(channels: &mut [crate::squeeze::Channel]) {
+    let (y, rest) = channels.split_at_mut(1);
+    let (co, rest) = rest.split_at_mut(1);
+    for ((y, co), cg) in y[0].data.iter_mut().zip(&mut co[0].data).zip(&mut rest[0].data) {
+        (*y, *co, *cg) = super::rct::rct_from_ycocg_pixel(*y, *co, *cg, 10);
+    }
+}
+
+/// A gray frame's learned pyramid.
+pub(crate) fn encode_squeeze_gray(
+    gray: &Image3Si,
+    xsize: usize,
+    ysize: usize,
+    speed: crate::Speed,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+    writer: &mut BitWriter,
+) {
+    use crate::squeeze::{Channel, apply_step_forward, default_squeeze_steps};
+    let mut plane = Channel::new(xsize, ysize);
+    for y in 0..ysize {
+        plane.data[y * xsize..][..xsize].copy_from_slice(&gray.plane_row(0, y)[..xsize]);
+    }
+    let mut channels = vec![plane];
+    let steps = default_squeeze_steps(xsize, ysize, 1);
+    for s in &steps {
+        apply_step_forward(&mut channels, s);
+    }
+    crate::lossy_modular::write_lossless_pyramid(
+        channels, steps, xsize, ysize, 0, false, speed, pool, scratch, writer,
+    );
+}
+
 pub(crate) fn encode_squeeze_single_group(
     linear: &Image3Si,
     alpha: Option<&AlphaPlane>,
@@ -152,6 +186,7 @@ pub(crate) fn encode_squeeze_single_group(
     grad_pack_fn: GradPackInteriorFn,
     speed: crate::Speed,
     use_wp: bool,
+    learned: bool,
     frame_kind: ModularFrameKind<'_>,
     layout: GroupLayout,
     pool: &ThreadPool,
@@ -207,10 +242,28 @@ pub(crate) fn encode_squeeze_single_group(
         }
         channels.push(ch);
     }
+    if learned {
+        subtract_green(&mut channels);
+    }
     // Apply the alternating H/V pyramid over all channels (explicit sequence).
     let steps = default_squeeze_steps(xsize, ysize, num_c);
     for s in &steps {
         apply_step_forward(&mut channels, s);
+    }
+    if learned {
+        crate::lossy_modular::write_lossless_pyramid(
+            channels,
+            steps,
+            xsize,
+            ysize,
+            num_c - 3,
+            true,
+            speed,
+            pool,
+            scratch,
+            writer,
+        );
+        return;
     }
     let nb = channels.len();
 
@@ -341,6 +394,7 @@ pub(super) fn encode_squeeze_multigroup(
     grad_pack_fn: GradPackInteriorFn,
     speed: crate::Speed,
     use_wp: bool,
+    learned: bool,
     frame_kind: ModularFrameKind<'_>,
     layout: GroupLayout,
     pool: &ThreadPool,
@@ -367,11 +421,34 @@ pub(super) fn encode_squeeze_multigroup(
             vshift: 0,
         });
     }
+    if learned {
+        // Under the learned trees G, B - G, R - G codes 1.1 % smaller than
+        // YCoCg over 67 photos, screens and illustrations (58 of 67, the
+        // worst +0.6 %, illustrations up to -10 %) at no time either way;
+        // ranking the transforms by the regular path's estimate did worse.
+        subtract_green(&mut channels);
+    }
     let steps = default_squeeze_steps(xsize, ysize, num_c);
     for s in &steps {
         apply_step_forward(&mut channels, s);
     }
     let nb = channels.len();
+
+    if learned {
+        crate::lossy_modular::write_lossless_pyramid(
+            channels,
+            steps,
+            xsize,
+            ysize,
+            num_c - 3,
+            true,
+            speed,
+            pool,
+            scratch,
+            writer,
+        );
+        return true;
+    }
 
     // Channel -> stream split (JXL rule): the leading run of channels that fit a
     // group is the global modular image; the first channel still larger than a

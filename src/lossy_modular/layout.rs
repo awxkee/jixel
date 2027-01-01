@@ -59,6 +59,9 @@ pub(super) enum Layout {
     Plain {
         ycbcr: bool,
         rct: bool,
+        /// With `rct`: the samples are G, B - G, R - G (RCT 10) instead of
+        /// YCoCg (RCT 6).
+        subtract_green: bool,
         // Illustration profile with luma-first entropy coding and YCbCr EPF weights.
         luma_first: bool,
         extra: usize,
@@ -124,7 +127,16 @@ impl Layout {
             {
                 write_modular_transforms_rct_squeeze(7, steps, w)
             }
-            None if rct => write_modular_transforms_rct_squeeze(6, steps, w),
+            None if rct => {
+                let green = matches!(
+                    self,
+                    Self::Plain {
+                        subtract_green: true,
+                        ..
+                    }
+                );
+                write_modular_transforms_rct_squeeze(if green { 10 } else { 6 }, steps, w)
+            }
             None => write_modular_transforms_squeeze_only(steps, w),
         }
     }

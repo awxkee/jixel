@@ -26,6 +26,8 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+pub(crate) mod motion;
+
 use crate::bit_writer::BitWriter;
 use crate::coder_scratch::CoderScratch;
 use crate::coding::CodingTransform;
@@ -513,6 +515,10 @@ pub struct EncodeConfig {
     /// with [LossyModular::Force]. This opt-in can change the decoded
     /// reconstruction. Defaults to false (start along the longer dimension).
     pub modular_vertical_first: bool,
+    /// Shallow XYB Squeeze for motion-blurred photos, set by
+    /// `directional_blur_frame`. Takes effect with forced lossy Modular at
+    /// Medium, on frames with both dimensions in 64..=4096.
+    pub(crate) modular_motion: bool,
     /// Shared Squeeze schedule for high-quality illustrations, set by
     /// `illustration_race` on its trial encode. Takes effect with forced
     /// lossy Modular, YCbCr, Medium, color input, distance 0.1 to 3.0 and,
@@ -595,6 +601,10 @@ pub struct EncodeConfig {
     /// A lossy request coded losslessly (bi-level or few-level content):
     /// its frames count as a lossy encode's (`LosslessSettings::lossy_layer`).
     pub(crate) lossy_fallback: bool,
+    /// Collects, for a lossy encode, each palette-coded file that has a
+    /// smaller twin with reordered indices and the same pixels: the file
+    /// as the mode races priced it, then the twin (see `swap_reordered`).
+    pub(crate) reorder_twins: Option<ReorderTwins>,
     /// The plain arm of the glyph-template race: glyph searches report how
     /// many shapes templates could share.
     pub(crate) template_probe: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
@@ -662,6 +672,10 @@ pub(crate) struct EncodeConfigImpl {
     /// A lossy request coded losslessly (bi-level or few-level content): its
     /// frames count as a lossy encode's (`LosslessSettings::lossy_layer`).
     pub(crate) lossy_fallback: bool,
+    /// Collects, for a lossy encode, each palette-coded file that has a
+    /// smaller twin with reordered indices and the same pixels: the file
+    /// as the mode races priced it, then the twin (see `swap_reordered`).
+    pub(crate) reorder_twins: Option<ReorderTwins>,
     /// Invisible-color preprocessing (see `EncodeConfig::fill_invisible`).
     pub(crate) fill_invisible: bool,
     pub(crate) progressive: bool,
@@ -743,6 +757,7 @@ impl Default for EncodeConfig {
             near_lossless: 0,
             lossy_modular: LossyModular::Off,
             modular_vertical_first: false,
+            modular_motion: false,
             modular_illustration: false,
             ink_layer: false,
             vector_layers: false,
@@ -759,6 +774,7 @@ impl Default for EncodeConfig {
             templates_ground_only: false,
             patches_lite: false,
             lossy_fallback: false,
+            reorder_twins: None,
             template_probe: None,
             gray: false,
         }
@@ -781,6 +797,7 @@ impl Default for EncodeConfigImpl {
             lossless: false,
             region_policy: false,
             lossy_fallback: false,
+            reorder_twins: None,
             fill_invisible: true,
             progressive: false,
             patches: false,
@@ -811,8 +828,9 @@ impl Default for EncodeConfigImpl {
 }
 
 impl EncodeConfigImpl {
-    pub(crate) fn with_lossy_fallback(mut self, lossy_fallback: bool) -> Self {
-        self.lossy_fallback = lossy_fallback;
+    pub(crate) fn with_lossy_fallback(mut self, config: &EncodeConfig) -> Self {
+        self.lossy_fallback = config.lossy_fallback;
+        self.reorder_twins = config.reorder_twins.clone();
         self
     }
 
@@ -1463,6 +1481,7 @@ pub(crate) fn lossy_context(
     let mut ctx = EncodingContext::new(config.speed, config.arbiter, xyb, distance, num_threads);
     ctx.lossy_modular = config.lossy_modular;
     ctx.modular_vertical_first = config.modular_vertical_first;
+    ctx.modular_motion = config.modular_motion;
     ctx.modular_illustration = config.modular_illustration;
     ctx.progressive_dc = config.progressive_dc;
     ctx.progressive_dc_levels = config.progressive_dc_levels;
@@ -1678,10 +1697,56 @@ pub fn encode_image(
             encode_image(input, width, height, config)
         });
     }
-    let coded = encode_image_selected(input, width, height, config)?;
-    Ok(illustration_race::<3>(input, width, height, config, coded, |art| {
-        encode_image_selected(input, width, height, art)
-    }))
+    // Lossy RGB samples that repeat one gray plane code as the gray image
+    // (as lossless ones do, see `encode_gray_input`): its file declares one
+    // color channel, and shaded art takes the gray path's quantized page
+    // (`few_level::quantize_shaded`).
+    let gray = !config.lossless
+        && config.icc_profile.is_none()
+        && checked_buffer_size::<u8>(width, height, 3).is_ok_and(|size| size == input.len())
+        && crate::gray_scan::is_gray(input, width, 3);
+    if !gray && let Some(blurred) = motion::directional_blur_frame(input, width, height, config) {
+        return blurred;
+    }
+    let encode = |config: &EncodeConfig| {
+        if gray {
+            encode_image_gray(&gray_plane(input), width, height, config)
+        } else {
+            encode_image_selected(input, width, height, config)
+        }
+    };
+    swap_reordered(config, |config| {
+        let coded = encode(config)?;
+        Ok(illustration_race::<3>(
+            input, width, height, config, coded, encode,
+        ))
+    })
+}
+
+type ReorderTwins = Arc<std::sync::Mutex<Vec<(Vec<u8>, Vec<u8>)>>>;
+
+/// Hold smaller equivalent files outside the lossy mode comparisons.
+/// Once all races finish, return the chosen file's reordered twin when
+/// it has one. A reordered frame decodes to the same pixels and is smaller,
+/// but letting it compete would move the races between lossy modes: on a
+/// Tatoeba screenshot at d3 the cheaper palette file then beat a file
+/// 13 SSIMULACRA2 points better.
+fn swap_reordered(
+    config: &EncodeConfig,
+    encode: impl FnOnce(&EncodeConfig) -> Result<Vec<u8>, EncodeError>,
+) -> Result<Vec<u8>, EncodeError> {
+    if config.lossless || config.speed < Speed::Medium || config.reorder_twins.is_some() {
+        return encode(config);
+    }
+    let mut holding = config.clone();
+    let twins = ReorderTwins::default();
+    holding.reorder_twins = Some(Arc::clone(&twins));
+    let coded = encode(&holding)?;
+    let twin = twins.lock().ok().and_then(|mut twins| {
+        let at = twins.iter().position(|(held, _)| *held == coded)?;
+        Some(twins.swap_remove(at).1)
+    });
+    Ok(twin.unwrap_or(coded))
 }
 
 /// Fewest source colours the wide palette fallback takes at Medium.
@@ -1691,6 +1756,7 @@ const WIDE_MIN_COLORS: usize = 512;
 /// fallback and a 3,195-colour screenshot 0.3-0.8, while its 11 clean wins
 /// had 6,177 colours or more.
 const WIDE_MIN_COLORS_SLOW: usize = 4096;
+
 /// An RGBA image races when at most one pixel in this many is not opaque.
 const ILLUSTRATION_MAX_CLEAR_SHARE: usize = 64;
 
@@ -1751,17 +1817,6 @@ fn encode_image_selected(
     height: usize,
     config: &EncodeConfig,
 ) -> Result<Vec<u8>, EncodeError> {
-    // Lossy RGB samples that repeat one gray plane code as the gray image
-    // (as lossless ones do, see `encode_gray_input`): its file declares one
-    // color channel, and shaded art takes the gray path's quantized page
-    // (`few_level::quantize_shaded`).
-    if !config.lossless
-        && config.icc_profile.is_none()
-        && checked_buffer_size::<u8>(width, height, 3).is_ok_and(|size| size == input.len())
-        && crate::gray_scan::is_gray(input, width, 3)
-    {
-        return encode_image_gray(&gray_plane(input), width, height, config);
-    }
     if let Some(shifted) = jpeg_grid_frame(input, width, height, config) {
         return shifted;
     }
@@ -1836,7 +1891,9 @@ fn jpeg_grid_frame(
 
 /// Coarsest distance at which a detected JPEG grid moves the frame. Up to
 /// here crops of quality 30-70 JPEGs gain on every metric (Medium, distance
-/// 1: 7-35% smaller and 3-5 dB closer).
+/// 1: 7-35% smaller and 3-5 dB closer). Past it the frame quantizes more
+/// coarsely than the source did: PSNR still gains, Butteraugli is level and
+/// SSIMULACRA2 loses 1-7%.
 const JPEG_GRID_MAX_DISTANCE: f32 = 1.5;
 
 /// [`encode_image`] of a prepared config without the palette arm: what the
@@ -2054,7 +2111,7 @@ fn encode_image_rgb(
             &EncodeConfigImpl::with_distance(config.distance)
                 .with_lossless(config.lossless)
                 .with_region_policy(region_policy)
-                .with_lossy_fallback(config.lossy_fallback)
+                .with_lossy_fallback(config)
                 .with_progressive(config.progressive)
                 .with_patches(config.patches_in(config.lossless))
                 .with_icc_profile(config.icc_profile.clone())
@@ -4269,7 +4326,7 @@ fn encode_rgba_selected(
             8,
             &EncodeConfigImpl::with_distance(config.distance)
                 .with_lossless(config.lossless)
-                .with_lossy_fallback(config.lossy_fallback)
+                .with_lossy_fallback(config)
                 .with_progressive(config.progressive)
                 .with_patches(config.patches_in(config.lossless))
                 .with_icc_profile(config.icc_profile.clone())
@@ -4745,7 +4802,8 @@ fn encode_gray_impl<const CHANNELS: usize>(
             8,
             &EncodeConfigImpl::with_distance(config.distance)
                 .with_lossless(true)
-                .with_lossy_fallback(config.lossy_fallback)
+                .with_lossy_fallback(config)
+                .with_progressive(config.progressive)
                 .with_grayscale(true)
                 .with_patches(config.patches_in(true))
                 .with_icc_profile(config.icc_profile.clone())
@@ -5014,7 +5072,7 @@ fn encode_gray_high_depth_impl<const CHANNELS: usize>(
             bps.bits() as u8,
             &EncodeConfigImpl::with_distance(config.distance)
                 .with_lossless(true)
-                .with_lossy_fallback(config.lossy_fallback)
+                .with_lossy_fallback(config)
                 .with_grayscale(true)
                 .with_patches(config.patches_in(true))
                 .with_bits_per_sample(bps)
@@ -5113,7 +5171,8 @@ fn encode_high_depth_rgba(
             bps.bits() as u8,
             &EncodeConfigImpl::with_distance(config.distance)
                 .with_lossless(config.lossless)
-                .with_lossy_fallback(config.lossy_fallback)
+                .with_lossy_fallback(config)
+                .with_progressive(config.progressive)
                 .with_bits_per_sample(bps)
                 .with_patches(config.patches_in(config.lossless))
                 .with_icc_profile(config.icc_profile.clone())
@@ -6017,7 +6076,9 @@ fn encode_lossless_planes(
     let alpha_bits = alpha_plane.as_ref().map(|a| a.bits() as u32).unwrap_or(0);
     let eff_bits = (max_bp as u32).max(alpha_bits);
     let num_color = if config.grayscale { 1 } else { 3 };
-    encode_frame_lossless(
+    let frame_start = w.bits_written() / 8;
+    let hold_reorder = config.lossy_fallback && config.reorder_twins.is_some();
+    let reordered = encode_frame_lossless(
         image3s,
         alpha_plane.as_ref(),
         crate::lossless::LosslessSettings {
@@ -6029,6 +6090,7 @@ fn encode_lossless_planes(
             upsampling,
             near_lossless: config.near_lossless > 0,
             lossy_layer: config.lossy_fallback,
+            hold_reorder,
             region_policy: config.region_policy,
         },
         config.patches,
@@ -6098,14 +6160,33 @@ fn encode_lossless_planes(
     }
     let codestream = w.into_bytes();
     let alpha_bits = alpha_plane.as_ref().map(|a| a.bits() as u32).unwrap_or(0);
-    finalize_container(
-        codestream,
-        config.exif.as_deref(),
-        config.xmp.as_deref(),
-        config.brotli_compression.as_deref(),
-        needs_level_10(max_bp as u32, true, alpha_bits) || config.black,
-        config.gain_map.as_ref(),
-    )
+    let finalize = |codestream: Vec<u8>| {
+        finalize_container(
+            codestream,
+            config.exif.as_deref(),
+            config.xmp.as_deref(),
+            config.brotli_compression.as_deref(),
+            needs_level_10(max_bp as u32, true, alpha_bits) || config.black,
+            config.gain_map.as_ref(),
+        )
+    };
+    // A frame starts and ends on a byte, so the written frame is the tail
+    // of the codestream when it survived the encoder's own races.
+    if reordered.is_empty() {
+        return finalize(codestream);
+    }
+    let twin = codestream.get(frame_start..).and_then(|frame| {
+        let twin = crate::coder_scratch::smallest_twin(&reordered, frame);
+        (twin.len() < frame.len()).then(|| [&codestream[..frame_start], twin].concat())
+    });
+    let coded = finalize(codestream);
+    if let (Some(twin), Some(twins), Ok(coded)) = (twin, &config.reorder_twins, &coded)
+        && let Ok(twin) = finalize(twin)
+        && let Ok(mut twins) = twins.lock()
+    {
+        twins.push((coded.clone(), twin));
+    }
+    coded
 }
 
 /// Write a single dimension using JXL's 4-bucket variable-length encoding.
@@ -7942,6 +8023,69 @@ mod lossy_alpha_tests {
         assert!(!differs(
             forced.with_coding_transform(crate::CodingTransform::Rgb)
         ));
+    }
+
+    #[test]
+    fn progressive_lossless_of_a_tiny_image_has_no_squeeze() {
+        // 8 px a side leaves no Squeeze step, and a Squeeze transform that
+        // lists none makes a decoder apply its default pyramid: such files
+        // used to decode to other pixels. They code as the plain frame.
+        let pixels: Vec<u8> = (0..8 * 8 * 3).map(|i| (i * 89 % 251) as u8).collect();
+        let lossless = EncodeConfig::default()
+            .with_speed(Speed::Medium)
+            .with_lossless(true);
+        let plain = encode_image(&pixels, 8, 8, &lossless).unwrap();
+        let progressive = encode_image(&pixels, 8, 8, &lossless.with_progressive(true)).unwrap();
+        assert_eq!(plain, progressive);
+    }
+
+    #[test]
+    fn reordered_twin_replaces_only_the_file_the_races_chose() {
+        let medium = EncodeConfig::default()
+            .with_speed(Speed::Medium)
+            .with_distance(1.0);
+        let run = |config: &EncodeConfig, chosen: &[u8]| {
+            swap_reordered(config, |held| {
+                if let Some(twins) = &held.reorder_twins {
+                    twins.lock().unwrap().push((vec![1, 2, 3], vec![4, 5]));
+                }
+                Ok(chosen.to_vec())
+            })
+            .unwrap()
+        };
+        assert_eq!(run(&medium, &[1, 2, 3]), vec![4, 5]);
+        assert_eq!(run(&medium, &[1, 2]), vec![1, 2]);
+        // Faster tiers and lossless requests hold nothing back.
+        assert_eq!(
+            run(&medium.clone().with_speed(Speed::Fast), &[1, 2, 3]),
+            vec![1, 2, 3]
+        );
+        assert_eq!(run(&medium.with_lossless(true), &[1, 2, 3]), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn shallow_motion_requires_forced_medium_xyb() {
+        let differs = |cfg: &EncodeConfig, w, h| {
+            let pixels: Vec<u8> = (0..w * h)
+                .flat_map(|i| [i as u8, (i / w) as u8, (i * 13) as u8])
+                .collect();
+            let mut trial = cfg.clone();
+            trial.modular_motion = true;
+            encode_image(&pixels, w, h, cfg).unwrap()
+                != encode_image(&pixels, w, h, &trial).unwrap()
+        };
+        let cfg = EncodeConfig::default()
+            .with_distance(1.2)
+            .with_num_threads(1)
+            .with_speed(Speed::Medium);
+        assert!(!differs(&cfg, 129, 97));
+        let cfg = cfg.with_lossy_modular(LossyModular::Force);
+        assert!(differs(&cfg, 129, 97));
+        assert!(differs(&cfg, 97, 129));
+        assert!(!differs(&cfg, 129, 63));
+        assert!(!differs(&cfg.clone().with_speed(Speed::Fast), 129, 97));
+        let cfg = cfg.with_coding_transform(crate::CodingTransform::YCbCr);
+        assert!(!differs(&cfg, 129, 97));
     }
 
     #[test]

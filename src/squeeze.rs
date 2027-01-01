@@ -496,6 +496,25 @@ pub(crate) fn lossy_squeeze_steps(
     steps
 }
 
+/// Both axes of a motion frame start at 64 pixels or more. Its
+/// first five shared steps therefore always alternate, even on a square.
+pub(crate) fn motion_squeeze_steps(vertical_first: bool) -> Vec<SqueezeStep> {
+    let mut steps = Vec::with_capacity(7);
+    steps.extend([true, false].map(|horizontal| SqueezeStep {
+        horizontal,
+        in_place: false,
+        begin_c: 1,
+        num_c: 2,
+    }));
+    steps.extend((0..5).map(|i| SqueezeStep {
+        horizontal: (i % 2 == 0) != vertical_first,
+        in_place: true,
+        begin_c: 0,
+        num_c: 3,
+    }));
+    steps
+}
+
 /// The lossy pyramid over `num_c` channels with the listed chroma channels
 /// pre-squeezed once (4:2:0) ahead of the shared steps; each pre-squeeze
 /// appends its residual after every other channel.
@@ -587,6 +606,26 @@ pub(crate) fn squeeze_steps_levels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_keeps_the_first_five_shared_steps() {
+        for (w, h) in [(64, 64), (65, 4096), (4096, 64), (901, 803)] {
+            for vertical in [true, false] {
+                let mut full = lossy_squeeze_steps(w, h, 3, vertical);
+                if !vertical {
+                    full.truncate(2);
+                    full.extend(default_squeeze_steps(w, h, 3));
+                }
+                let fields = |s: &SqueezeStep| (s.horizontal, s.in_place, s.begin_c, s.num_c);
+                assert!(
+                    motion_squeeze_steps(vertical)
+                        .iter()
+                        .map(fields)
+                        .eq(full[..7].iter().map(fields))
+                );
+            }
+        }
+    }
 
     #[test]
     fn vertical_first_only_changes_the_shared_xyb_steps() {
