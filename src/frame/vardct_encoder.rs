@@ -860,6 +860,15 @@ fn encode_frame_core_inner(
         && ctx.coding.is_xyb()
         && crate::lossy_modular::dc_frame_supported(dim.xsize_blocks, dim.ysize_blocks);
 
+    // Test before releasing the source. Most photographs stop after 33 samples.
+    let try_dc_palette = ctx.speed == crate::Speed::Fast
+        && matches!(frame_kind, VarDctFrameKind::Regular)
+        && ctx.frame_role == FrameRole::Last
+        && !use_dc_frame
+        && alpha.is_none()
+        && extra_coding.alpha.is_none()
+        && few_source_colors(&opsin);
+
     let num_sections = 2 + dim.num_dc_groups + num_passes * dim.num_groups;
     let mut sections: Vec<BitWriter> = (0..num_sections).map(|_| BitWriter::new()).collect();
 
@@ -1842,7 +1851,7 @@ fn encode_frame_core_inner(
         code: mut dc_code_owned,
         refinement: ans_refinement,
         wp_params: dc_wp_params,
-        ma_tree: _,
+        ma_tree: dc_trees,
         ma_leaf_ctx: _,
         ma_offsets: _,
     } = dc_entropy;
@@ -2338,6 +2347,7 @@ fn encode_frame_core_inner(
                     dc_code_owned: &mut crate::entropy::OwnedEntropyCode,
                     dc_tokens_per_group: &mut [Vec<crate::entropy::Token>],
                     meta_tokens_per_group: &mut [Vec<crate::entropy::Token>],
+                    palette: &[u32],
                     global: &mut BitWriter,
                     scratch: &mut CoderScratch| {
         super::dc_entropy::write_dc_tree_and_code(
@@ -2363,7 +2373,11 @@ fn encode_frame_core_inner(
                     w.write(2, 0); // extra_dc_precision
                     w.write(1, 1); // use_global_tree
                     crate::weighted_predictor::write_wp_header(dc_wp_params, &mut w);
-                    w.write(2, 0); // no transforms
+                    if palette.is_empty() {
+                        w.write(2, 0);
+                    } else {
+                        crate::lossless::write_palette_transform(3, palette[i], &mut w);
+                    }
                     if dc_code.use_prefix_code {
                         for t in &dc_tokens_per_group[i] {
                             write_token(*t, &dc_code, &mut w);
@@ -2423,16 +2437,32 @@ fn encode_frame_core_inner(
                 &mut trial.code,
                 &mut trial.dc,
                 &mut trial.meta,
+                &[],
                 &mut global,
                 scratch,
             );
             (global, dc, trial.sections)
         });
+    // Keep this separate from RDOQ. The palette must only see final DC samples.
+    let palette = if try_dc_palette && extra.is_none() {
+        super::dc_entropy::dc_palette_trials(
+            ctx,
+            scratch,
+            &dc_datas,
+            epf_sharpness,
+            dc_wp_params,
+            dc_trees.and_then(|tree| tree.meta),
+        )
+        .map(|(counts, trials)| (sections[0].clone(), counts, trials))
+    } else {
+        None
+    };
     let dc_sections = write_dc(
         &dc_tree,
         &mut dc_code_owned,
         &mut dc_tokens_per_group,
         &mut meta_tokens_per_group,
+        &[],
         &mut sections[0],
         scratch,
     );
@@ -2471,6 +2501,39 @@ fn encode_frame_core_inner(
         sections[section_idx] = section;
     }
     drop(all_pending);
+    if let Some((start, counts, trials)) = palette {
+        // Exact size, including the shared tree, AC metadata, padding and TOC.
+        let mut bits: Vec<_> = sections.iter().map(BitWriter::bits_written).collect();
+        for (i, suffix) in dc_suffixes.iter().enumerate() {
+            bits[1 + i] += suffix.bits_written();
+        }
+        let mut best = super::sections::combined_sections_size(&bits);
+        for (mut arm, mut code) in trials {
+            let mut global = start.clone();
+            let dc = write_dc(
+                &super::dc_tokens::DcTreeChoice::Learned(arm.tree),
+                &mut code,
+                &mut arm.dc,
+                &mut arm.meta,
+                &counts,
+                &mut global,
+                scratch,
+            );
+            bits[0] = global.bits_written();
+            for (i, (prefix, suffix)) in dc.iter().enumerate() {
+                bits[1 + i] = prefix.bits_written() + suffix.bits_written();
+            }
+            let size = super::sections::combined_sections_size(&bits);
+            if size < best {
+                best = size;
+                sections[0] = global;
+                for (i, (prefix, suffix)) in dc.into_iter().enumerate() {
+                    sections[1 + i] = prefix;
+                    dc_suffixes[i] = suffix;
+                }
+            }
+        }
+    }
     // Color coding is complete. Compare exact section padding and TOC costs
     // before inserting the chosen extra channel at its three wire positions.
     let mut saved = 0;
@@ -2622,4 +2685,20 @@ fn encode_frame_core_inner(
         price.record(saved);
     }
     Ok((payload_bits, survival))
+}
+
+/// Screen the source for flat artwork with a 1024-point Hammersley sample.
+/// A miss only skips a compression trial. The DC palette itself is exact.
+fn few_source_colors(image: &Image3F) -> bool {
+    let mut colors = std::collections::HashSet::with_capacity(33);
+    let position = |bin: u32, size: usize| (u64::from(2 * bin + 1) * size as u64 / 2048) as usize;
+    for i in 0..1024u32 {
+        let x = position(i, image.xsize());
+        let y = position(i.reverse_bits() >> 22, image.ysize());
+        let value = [0, 1, 2].map(|c| image.plane_row(c, y)[x].to_bits());
+        if colors.insert(value) && colors.len() > 32 {
+            return false;
+        }
+    }
+    true
 }

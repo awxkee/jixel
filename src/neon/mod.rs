@@ -47,6 +47,7 @@ mod lossless_grad;
 mod lossless_search;
 mod lz_match;
 mod modular;
+mod motion;
 mod noise;
 mod quant;
 mod quantize_xyb;
@@ -102,6 +103,7 @@ pub(crate) use modular::{
     tokenize_alpha_u8_first_row_neon, tokenize_alpha_u8_interior_neon,
     tokenize_alpha_u16_first_row_neon, tokenize_alpha_u16_interior_neon,
 };
+pub(crate) use motion::motion_row_stats_neon;
 pub(crate) use noise::{noise_laplacian_stats_neon, noise_shrink_neon, noise_texture_score_neon};
 pub(crate) use quant::{
     dequantize_y_neon, quantize_block_ac_neon, quantize_dc_cfl_i32_neon, quantize_dc_cfl_neon,

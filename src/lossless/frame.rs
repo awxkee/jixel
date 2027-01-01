@@ -144,6 +144,32 @@ fn append_smaller(first: &BitWriter, second: &BitWriter, writer: &mut BitWriter)
     }
 }
 
+/// Whether the green samples of YCoCg planes use at most an eighth of the
+/// levels they could: of their range, or of their count on a small frame.
+fn few_green_levels(ycocg: &Image3Si) -> bool {
+    let [y, co, cg]: [&[i32]; 3] = std::array::from_fn(|c| ycocg.plane_data(c));
+    let green = |i: usize| super::rct::rct_from_ycocg_pixel(y[i], co[i], cg[i], 10).0;
+    let n = y.len().min(co.len()).min(cg.len());
+    if n == 0 {
+        return false;
+    }
+    let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+    for i in 0..n {
+        let g = green(i);
+        lo = lo.min(g);
+        hi = hi.max(g);
+    }
+    let range = (hi - lo + 1) as usize;
+    let mut seen = vec![false; range];
+    let mut levels = 0usize;
+    for i in 0..n {
+        let slot = &mut seen[(green(i) - lo) as usize];
+        levels += usize::from(!*slot);
+        *slot = true;
+    }
+    levels * 8 <= range.min(n)
+}
+
 /// The lossless image's frames: the displayed frame, or a region split.
 pub(crate) fn encode_frame_lossless(
     linear: &Image3Si,
@@ -152,7 +178,19 @@ pub(crate) fn encode_frame_lossless(
     patches: bool,
     num_threads: usize,
     writer: &mut BitWriter,
-) {
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    // Deeper input takes a pyramid at 16 bits only (the depth measured),
+    // and not when its samples sit on few levels. The regular frame codes
+    // the ranks of those levels, which a pyramid cannot: a 12-bit-like
+    // 16-bit frame came out 82 % larger and 8-bit data padded to 16 bits
+    // 3-4x, against 2 % for full 16-bit photos.
+    let mut settings = settings;
+    if settings.progressive
+        && settings.max_bits > 8
+        && (settings.max_bits != 16 || settings.num_color != 3 || few_green_levels(linear))
+    {
+        settings.progressive = false;
+    }
     let pool = ThreadPool::new_lossless(num_threads);
     let mut scratch = Box::new(CoderScratch::lossless());
     FrameCoder {
@@ -162,6 +200,7 @@ pub(crate) fn encode_frame_lossless(
         scratch: &mut scratch,
     }
     .encode_image(linear, alpha, writer);
+    std::mem::take(&mut scratch.reordered)
 }
 
 /// The base of a cell layer (see `cell_layer`): the 8-bit RGB image with

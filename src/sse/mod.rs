@@ -47,6 +47,7 @@ mod lossless_search;
 #[cfg(target_arch = "x86_64")]
 mod lz_match;
 mod modular;
+mod motion;
 mod noise;
 mod quant;
 mod quantize_xyb;
@@ -86,6 +87,7 @@ pub(crate) use modular::{
     tokenize_alpha_u8_first_row_sse41, tokenize_alpha_u8_interior_sse41,
     tokenize_alpha_u16_first_row_sse41, tokenize_alpha_u16_interior_sse41,
 };
+pub(crate) use motion::motion_row_stats_sse41;
 pub(crate) use noise::{
     noise_laplacian_stats_sse41, noise_shrink_sse41, noise_texture_score_sse41,
 };

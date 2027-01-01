@@ -109,6 +109,7 @@ pub(crate) struct EncodingContext {
     /// Lossy arm selection from the public config
     pub(crate) lossy_modular: crate::LossyModular,
     pub(crate) modular_vertical_first: bool,
+    pub(crate) modular_motion: bool,
     pub(crate) modular_illustration: bool,
     /// Code VarDCT frames' DC as a separate DC frame (see
     /// `EncodeConfig::progressive_dc`).
@@ -678,6 +679,7 @@ impl EncodingContext {
             crop_base: false,
             lossy_modular: crate::LossyModular::Off,
             modular_vertical_first: false,
+            modular_motion: false,
             modular_illustration: false,
             progressive_dc: false,
             progressive_dc_levels: None,

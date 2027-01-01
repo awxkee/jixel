@@ -210,12 +210,131 @@ pub(super) fn learn_tree_candidates(
         }
     }
 
+    // A layout changes both ranking and prediction at group boundaries.
+    // Keep the first tournament intact, including its decisions about later
+    // flat candidates. Only the actual frame bytes compete across layouts.
+    let alternate = GroupLayout {
+        shift: 2,
+        ..GroupLayout::DEFAULT
+    };
+    let retry = frame.settings.speed >= crate::Speed::Medium
+        && (!frame.settings.lossy_layer || frame.settings.hold_reorder)
+        // Four groups keep a decoder's threads busy; smaller pictures
+        // would trade most of their parallel decode for the bytes.
+        && frame.xsize.div_ceil(512) * frame.ysize.div_ceil(512) >= 4
+        && matches!(frame.settings.decoding_speed, crate::DecodingSpeed::Slow)
+        && matches!(frame.kind, ModularFrameKind::Regular)
+        && frame.alpha.is_none()
+        && !frame.settings.progressive
+        && !frame.settings.near_lossless
+        && frame.settings.max_bits <= 8
+        && frame.settings.upsampling == 1
+        && palette.as_ref().is_some_and(|p| !p.is_bilevel())
+        && !frame.grid.single_group()
+        && layouts
+            .all
+            .iter()
+            .all(|l| l.shift < alternate.shift);
+    let run = |layouts: LayoutPlan,
+               color: &mut ColorTransform<'_>,
+               best: &mut SmallestFrame,
+               scratch: &mut CoderScratch| {
+        learn_layout_candidates(
+            frame,
+            color,
+            wp_params,
+            palette.as_ref(),
+            raced_palette.as_ref(),
+            layouts,
+            best,
+            pool,
+            scratch,
+        )
+    };
+    let layouts = layouts.for_photo(frame, palette.is_none() && photo_direct(frame));
+    let normal = run(layouts, color, best, scratch);
+    if retry && let Some(held) = best.bits() {
+        let mut trial = SmallestFrame::default();
+        let large = LayoutPlan {
+            all: vec![alternate],
+            rgb_count: 1,
+            far: false,
+        };
+        run(large, color, &mut trial, scratch);
+        if let Some(writer) = trial.writer
+            && writer.bits_written() < held
+        {
+            if frame.settings.lossy_layer {
+                // Held back like the extra palette order: the smallest of
+                // this frame and its own reordered twin stands in for the
+                // frame the mode races priced, once they are over.
+                let first = frame_bytes(best.get().expect("held frame").clone());
+                let bytes = frame_bytes(writer);
+                let large = crate::coder_scratch::smallest_twin(&scratch.reordered, &bytes);
+                let current = crate::coder_scratch::smallest_twin(&scratch.reordered, &first);
+                if large.len() < current.len() {
+                    let large = if large.len() == bytes.len() {
+                        bytes
+                    } else {
+                        large.to_vec()
+                    };
+                    scratch.reordered.push((first, large));
+                }
+            } else {
+                best.offer(writer);
+            }
+        }
+    }
+    normal
+}
+
+/// The frame of a candidate's raced tree. A continued tree's frame in a
+/// lossy layer stands aside as a twin of the frame held (see
+/// `LosslessSettings::hold_reorder`); any other competes on bytes.
+fn offer_raced(
+    settings: crate::lossless::LosslessSettings,
+    continued: bool,
+    frame: BitWriter,
+    best: &mut SmallestFrame,
+    scratch: &mut CoderScratch,
+) {
+    if !(continued && settings.lossy_layer) {
+        best.offer(frame);
+    } else if settings.hold_reorder
+        && let Some(held) = best.get()
+        && frame.bits_written() < held.bits_written()
+    {
+        scratch
+            .reordered
+            .push((frame_bytes(held.clone()), frame_bytes(frame)));
+    }
+}
+
+/// A complete frame's bytes.
+fn frame_bytes(mut writer: BitWriter) -> Vec<u8> {
+    writer.zero_pad_to_byte();
+    writer.into_bytes()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn learn_layout_candidates(
+    frame: &CoreFrame<'_>,
+    color: &mut ColorTransform<'_>,
+    wp_params: WpParams,
+    palette: Option<&GlobalPalette>,
+    raced_palette: Option<&GlobalPalette>,
+    layouts: LayoutPlan,
+    best: &mut SmallestFrame,
+    pool: &ThreadPool,
+    scratch: &mut CoderScratch,
+) -> TreeOutcome {
+    let effort = frame.effort;
     // 5b: which sources to learn, under which presets.
     let mut sources = SourcePlan::new(frame, wp_params, palette.is_some());
     // A bi-level palette carries the same repeats as the RGB planes: its
     // estimates rank right (two pages: the RGB frame written in vain, x2
     // the time).
-    sources.keep_both = layouts.far && !palette.as_ref().is_some_and(GlobalPalette::is_bilevel);
+    sources.keep_both = layouts.far && !palette.is_some_and(GlobalPalette::is_bilevel);
     // With no palette and a fixed preset and budget, the ranking cannot
     // change the final learn. A small single group is below the preset
     // search floor and already fits both budgets, even at the slow tiers.
@@ -231,9 +350,9 @@ pub(super) fn learn_tree_candidates(
         && !rank_unneeded
         && matches!(frame.settings.decoding_speed, crate::DecodingSpeed::Slow)
     {
-        sources.rank(frame, color, palette.as_ref(), &layouts, pool, scratch);
+        sources.rank(frame, color, palette, &layouts, pool, scratch);
     } else if matches!(frame.tree_search, TreeSearch::Vector)
-        && let Some(palette) = &palette
+        && let Some(palette) = palette
     {
         sources.rank_vector(frame, color, palette, layouts.rank_layout(), pool, scratch);
     }
@@ -253,17 +372,17 @@ pub(super) fn learn_tree_candidates(
     if tournament.decisive {
         color.release_planes();
     }
-    let large_palette = palette.as_ref().is_some_and(GlobalPalette::is_large);
+    let large_palette = palette.is_some_and(GlobalPalette::is_large);
     let bits_before_palette = best.bits();
     if sources.palette
-        && let Some(palette) = &palette
+        && let Some(palette) = palette
     {
         tournament.learn_global_palette(
             frame,
             color,
             &mut sources,
             palette,
-            raced_palette.as_ref(),
+            raced_palette,
             &layouts,
             best,
             pool,
@@ -273,7 +392,7 @@ pub(super) fn learn_tree_candidates(
     if effort.palette_bands
         && sources.palette
         && frame.num_color == 3
-        && let Some(palette) = &palette
+        && let Some(palette) = palette
     {
         tournament.learn_banded_palette(
             frame, color, &sources, palette, &layouts, best, pool, scratch,
@@ -301,9 +420,10 @@ pub(super) fn learn_tree_candidates(
         && matches!(frame.kind, ModularFrameKind::Regular)
         && sources.palette
         && global_palette_won
-        && let Some(other) = palette.as_ref().and_then(GlobalPalette::chroma_order)
+        && let Some(other) = palette.and_then(GlobalPalette::chroma_order)
     {
         let arm = other.source(frame.xsize, frame.ysize);
+        let write_cap = tournament.palette_final * CHROMA_ORDER_FINAL_MARGIN;
         if let Some((layout, cand, _)) = tournament.learn_palette_layouts(
             frame,
             &sources,
@@ -311,11 +431,65 @@ pub(super) fn learn_tree_candidates(
             &layouts.all,
             None,
             tournament.best_source_coarse * CHROMA_ORDER_COARSE_MARGIN,
+            write_cap,
             pool,
             scratch,
-        ) && cand.est_real <= tournament.palette_final * CHROMA_ORDER_FINAL_MARGIN
+        ) && cand.est_real <= write_cap
         {
             Tournament::offer_palette(frame, &sources, &arm, layout, &cand, best, pool, scratch);
+        }
+    }
+
+    // Compare one more complete RGB frame after the original order race.
+    if frame.settings.speed == crate::Speed::Medium
+        && frame.num_color == 3
+        && (!frame.settings.lossy_layer || frame.settings.hold_reorder)
+        && frame.alpha.is_none()
+        && matches!(frame.kind, ModularFrameKind::Regular)
+        && sources.palette
+        && global_palette_won
+        && let Some(p) = palette
+        && let Some(other) = (if frame.settings.lossy_layer {
+            p.chroma_order()
+        } else {
+            p.hue_order()
+        })
+    {
+        let arm = other.source(frame.xsize, frame.ysize);
+        // The 32-leaf learn overprices ramps on particularly cheap frames.
+        let cheap = tournament.palette_final < 0.25 * (frame.xsize * frame.ysize) as f64;
+        let cap = if cheap { 2.0 } else { 1.10 };
+        let write_cap = tournament.palette_final * 1.01;
+        if let Some((layout, cand, _)) = tournament.learn_palette_layouts(
+            frame,
+            &sources,
+            &arm,
+            &layouts.all,
+            None,
+            tournament.best_source_coarse * cap,
+            write_cap,
+            pool,
+            scratch,
+        ) && cand.est_real <= write_cap
+        {
+            if frame.settings.lossy_layer {
+                // The frame held now is the one the lossy mode races see.
+                let mut twin = SmallestFrame::default();
+                Tournament::offer_palette(
+                    frame, &sources, &arm, layout, &cand, &mut twin, pool, scratch,
+                );
+                if let (Some(held), Some(twin)) = (best.get(), twin.writer)
+                    && twin.bits_written() < held.bits_written()
+                {
+                    scratch
+                        .reordered
+                        .push((frame_bytes(held.clone()), frame_bytes(twin)));
+                }
+            } else {
+                Tournament::offer_palette(
+                    frame, &sources, &arm, layout, &cand, best, pool, scratch,
+                );
+            }
         }
     }
 
@@ -497,6 +671,68 @@ const PHOTO_STREAMS_MAX_RUN_SHARE: f64 = 0.2;
 /// stage (sampling plus a 32-leaf tree) under both the large and 256-pixel
 /// groups, one layout at a time so a single sample set is alive. Everything
 /// else keeps the codestream default.
+/// Sample budget of a Medium frame of `photo_mid_groups` without a palette:
+/// twice the lite one. A photo pays for it with its larger groups; the
+/// other 206 such frames code 0.74 % smaller for 3 % more time (195
+/// smaller, three larger, the worst +1.5 %).
+const PHOTO_MID_SAMPLING: (usize, usize) = (1 << 20, 1 << 20);
+
+/// Largest share of pixels equal to their left neighbor, in all three
+/// channels, for a frame to count as a photo. Of 295 frames without a
+/// palette, the 89 below it changed by -1.1 % to +0.14 % under 512-px
+/// groups and the 206 above by -18 % to +7 %; racing those on bytes costs
+/// x1.7 for 0.64 %.
+const PHOTO_MAX_LEFT_REPEAT_SHARE: f64 = 0.2;
+
+/// A photo among `photo_mid_groups` frames. It learns under 512-px groups
+/// from twice the samples, with no race: the larger groups save the encoder
+/// what the samples cost. 73 photos code 0.43 % smaller at the same encode
+/// time (38 smaller, one larger by 0.04 %).
+fn photo_direct(frame: &CoreFrame<'_>) -> bool {
+    photo_mid_groups(frame) && pixel_left_repeat_share(frame) < PHOTO_MAX_LEFT_REPEAT_SHARE
+}
+
+/// Share of pixels whose three channels all equal the left neighbor's,
+/// over every third row.
+fn pixel_left_repeat_share(frame: &CoreFrame<'_>) -> f64 {
+    let xsize = frame.xsize;
+    if xsize < 2 {
+        return 0.0;
+    }
+    let planes: [&[i32]; 3] = std::array::from_fn(|c| frame.ycocg.plane_data(c));
+    let (mut equal, mut total) = (0usize, 0usize);
+    for y in (0..frame.ysize).step_by(3) {
+        let rows = planes.map(|plane| &plane[y * xsize..][..xsize]);
+        equal += (1..xsize)
+            .filter(|&x| rows.iter().all(|row| row[x] == row[x - 1]))
+            .count();
+        total += xsize - 1;
+    }
+    equal as f64 / total.max(1) as f64
+}
+
+/// A Medium or MediumSlow 8-bit RGB or RGBA lossless frame of four 512-px
+/// groups or more, which keep a decoder's threads busy. MediumSlow already
+/// samples more than `PHOTO_MID_SAMPLING`: its photos take the groups alone,
+/// 0.14 % smaller over 142 images and 6 % faster (75 smaller, seven larger
+/// by 0.22 % at most). With alpha, 626 images code 0.55 %
+/// smaller at the same time (261 smaller, four larger, the worst +1.6 %);
+/// gray photos gain 0.29 % for 21 % more time and stay out.
+fn photo_mid_groups(frame: &CoreFrame<'_>) -> bool {
+    matches!(
+        frame.settings.speed,
+        crate::Speed::Medium | crate::Speed::MediumSlow
+    )
+        && frame.plain_lossless()
+        && frame.compare_tree_candidates
+        && matches!(frame.settings.decoding_speed, crate::DecodingSpeed::Slow)
+        && frame.settings.num_color == 3
+        && frame.settings.max_bits <= 8
+        && frame.settings.upsampling == 1
+        && !frame.settings.progressive
+        && frame.xsize.div_ceil(512) * frame.ysize.div_ceil(512) >= 4
+}
+
 struct LayoutPlan {
     /// Every candidate layout; the ranking learns run under the first.
     all: Vec<GroupLayout>,
@@ -578,6 +814,27 @@ impl LayoutPlan {
             rgb_count,
             far: far.is_some(),
         }
+    }
+
+    /// A Medium photo trades the 256-px groups for 512-px ones (see
+    /// `photo_direct`).
+    fn for_photo(&self, _frame: &CoreFrame<'_>, photo: bool) -> Self {
+        let mut plan = Self {
+            all: self.all.clone(),
+            rgb_count: self.rgb_count,
+            far: self.far,
+        };
+        if photo
+            && !self.far
+            && self.all == [GroupLayout::DEFAULT]
+        {
+            plan.all = vec![GroupLayout {
+                shift: 2,
+                ..GroupLayout::DEFAULT
+            }];
+            plan.rgb_count = 1;
+        }
+        plan
     }
 
     fn rank_layout(&self) -> GroupLayout {
@@ -734,6 +991,8 @@ impl SourcePlan {
     fn new(frame: &CoreFrame<'_>, wp_params: WpParams, has_palette: bool) -> Self {
         let sampling = if frame.effort.tree_full_sampling {
             MA_FULL_SAMPLING
+        } else if !has_palette && photo_mid_groups(frame) {
+            PHOTO_MID_SAMPLING
         } else {
             MA_LITE_SAMPLING
         };
@@ -1295,6 +1554,7 @@ impl Tournament {
             sources.final_wp(frame, false),
             f64::INFINITY,
             f64::INFINITY,
+            None,
             false,
             sources.final_budget(false),
             first_stage,
@@ -1308,7 +1568,7 @@ impl Tournament {
         self.rgb_final = cand.est_real;
         self.best_source_coarse = coarse;
 
-        let mut write = |cand: &LearnedCandidate, scratch: &mut CoderScratch| {
+        let write = |cand: &LearnedCandidate, scratch: &mut CoderScratch| {
             let mut candidate = BitWriter::new();
             let estimated_savings = write_learned_tree_frame(
                 settings,
@@ -1327,12 +1587,13 @@ impl Tournament {
                 frame.tree_search,
                 &mut candidate,
             );
-            best.offer(candidate);
-            estimated_savings
+            (candidate, estimated_savings)
         };
-        let estimated_savings = write(&cand, scratch);
+        let (first, estimated_savings) = write(&cand, scratch);
+        best.offer(first);
         if let Some(raced) = &cand.raced {
-            write(raced, scratch);
+            let second = write(raced, scratch).0;
+            offer_raced(frame.settings, cand.continued, second, best, scratch);
         }
         self.decisive = learned_tree_is_decisive(estimated_savings);
         self.skip_alternatives = estimated_savings >= MA_ALTERNATIVES_MIN_SAVINGS;
@@ -1430,6 +1691,7 @@ impl Tournament {
                     palette_layouts,
                     None,
                     f64::INFINITY,
+                    f64::INFINITY,
                     pool,
                     scratch,
                 ) {
@@ -1470,6 +1732,7 @@ impl Tournament {
                     palette_layouts,
                     None,
                     f64::INFINITY,
+                    f64::INFINITY,
                     pool,
                     scratch,
                 ) {
@@ -1499,6 +1762,7 @@ impl Tournament {
                 &source,
                 palette_layouts,
                 first_stage,
+                f64::INFINITY,
                 f64::INFINITY,
                 pool,
                 scratch,
@@ -1586,6 +1850,7 @@ impl Tournament {
                     head,
                     stage.take(),
                     f64::INFINITY,
+                    f64::INFINITY,
                     pool,
                     scratch,
                 );
@@ -1638,6 +1903,7 @@ impl Tournament {
                     tail,
                     None,
                     f64::INFINITY,
+                    f64::INFINITY,
                     pool,
                     scratch,
                 )
@@ -1685,6 +1951,7 @@ impl Tournament {
             layouts,
             None,
             plain_coarse * PACKED_COARSE_MARGIN,
+            f64::INFINITY,
             pool,
             scratch,
         ) {
@@ -1705,6 +1972,7 @@ impl Tournament {
         layouts: &[GroupLayout],
         first_stage: Option<CoarseLearn>,
         coarse_cap: f64,
+        write_cap: f64,
         pool: &ThreadPool,
         scratch: &mut CoderScratch,
     ) -> Option<(GroupLayout, LearnedCandidate, f64)> {
@@ -1720,6 +1988,7 @@ impl Tournament {
             (self.rgb_coarse * PALETTE_COARSE_MARGIN).min(coarse_cap),
             // Room for the 256 layout's ~4% on palette graphics.
             self.rgb_final * PALETTE_FINAL_MARGIN * PALETTE_LAYOUT_MARGIN,
+            (!frame.settings.lossy_layer || frame.settings.hold_reorder).then_some(write_cap),
             true,
             sources.final_budget(true),
             first_stage,
@@ -1756,6 +2025,7 @@ impl Tournament {
             &source,
             &layouts.all[..1],
             None,
+            f64::INFINITY,
             f64::INFINITY,
             pool,
             scratch,
@@ -1810,7 +2080,7 @@ impl Tournament {
         pool: &ThreadPool,
         scratch: &mut CoderScratch,
     ) -> f64 {
-        let mut write = |cand: &LearnedCandidate, scratch: &mut CoderScratch| {
+        let write = |cand: &LearnedCandidate, scratch: &mut CoderScratch| {
             let mut candidate = BitWriter::new();
             let estimated_savings = write_learned_tree_frame(
                 frame.settings,
@@ -1829,12 +2099,15 @@ impl Tournament {
                 frame.tree_search,
                 &mut candidate,
             );
-            best.offer(candidate);
-            estimated_savings
+            (candidate, estimated_savings)
         };
-        let estimated_savings = write(cand, scratch);
-        if let Some(raced) = &cand.raced {
-            write(raced, scratch);
+        let (first, estimated_savings) = write(cand, scratch);
+        best.offer(first);
+        if let Some(raced) = &cand.raced
+            && !(cand.continued && frame.settings.lossy_layer && !frame.settings.hold_reorder)
+        {
+            let second = write(raced, scratch).0;
+            offer_raced(frame.settings, cand.continued, second, best, scratch);
         }
         estimated_savings
     }
@@ -1962,6 +2235,7 @@ impl Tournament {
             frame.min_symbol,
             sources.final_wp(frame, false),
             mixed.max_leaves(),
+            None, // Group palettes only write the ordinary tree.
             pool,
             scratch,
         );

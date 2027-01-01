@@ -377,8 +377,25 @@ impl AcStrategyPipelineScratch {
     }
 }
 
+/// The smallest frame `of` can be swapped for: twins of twins count (a
+/// reordered frame's continued tree, a larger layout's reordered frame).
+pub(crate) fn smallest_twin<'a>(twins: &'a [(Vec<u8>, Vec<u8>)], of: &'a [u8]) -> &'a [u8] {
+    let mut frame = of;
+    while let Some((_, twin)) = twins
+        .iter()
+        .filter(|(held, twin)| held == frame && twin.len() < frame.len())
+        .min_by_key(|(_, twin)| twin.len())
+    {
+        frame = twin;
+    }
+    frame
+}
+
 /// Fixed-layout reusable storage owned by one encoder worker.
 pub(crate) struct CoderScratch {
+    /// Lossy palette frames with a smaller reordered twin (see
+    /// `LosslessSettings::hold_reorder`): the frame as raced, then the twin.
+    pub(crate) reordered: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) entropy_of_hist: EntropyOfHistFn,
     pub(crate) aq_map: AqMapScratch,
     pub(crate) lz_repetitions: Vec<u32>,
@@ -452,6 +469,7 @@ impl CoderScratch {
         };
 
         Self {
+            reordered: Vec::new(),
             entropy_of_hist: selected_entropy_of_hist_fn(),
             aq_map,
             // Fast never enters the deep LZ path. Slow grows these buffers on
@@ -496,6 +514,19 @@ impl Default for CoderScratch {
 #[cfg(test)]
 mod tests {
     use super::CoderScratch;
+
+    #[test]
+    fn reordered_frames_chain_by_size_and_keep_the_first_tie() {
+        let held = vec![0; 7];
+        let ties = [
+            (held.clone(), vec![1; 5]),
+            (held.clone(), vec![2; 5]),
+            (vec![1; 5], vec![3; 3]),
+            (vec![3; 3], vec![4; 3]),
+        ];
+        assert_eq!(super::smallest_twin(&ties, &held), &[3; 3]);
+        assert_eq!(super::smallest_twin(&ties, &[7; 7]), &[7; 7]);
+    }
 
     #[test]
     fn lossless_scratch_does_not_reserve_lossy_buffers() {

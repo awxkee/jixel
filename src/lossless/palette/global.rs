@@ -228,6 +228,46 @@ impl GlobalPalette {
             let cg = self.palette[n + i] - t;
             (co, cg, t + (cg >> 1))
         });
+        self.reordered(path)
+    }
+
+    /// Keep neighboring shades of the same hue on a common index ramp.
+    /// Integer hue sectors and luma make ties deterministic across machines.
+    pub(in crate::lossless) fn hue_order(&self) -> Option<Self> {
+        let n = self.nb_colors;
+        if self.num_c != 3 || !(17..=GLOBAL_PALETTE_MAX_COLORS).contains(&n) {
+            return None;
+        }
+        // Hue divides by the color span. Compute it once per color,
+        // retaining the original index as the last sort key.
+        let mut keys: Vec<_> = (0..n)
+            .map(|i| {
+                let r = self.palette[i];
+                let g = self.palette[i + n];
+                let b = self.palette[i + 2 * n];
+                let hi = r.max(g).max(b);
+                let span = hi - r.min(g).min(b);
+                let hue = if span == 0 {
+                    -1
+                } else {
+                    let numerator = if hi == r {
+                        g - b
+                    } else if hi == g {
+                        2 * span + b - r
+                    } else {
+                        4 * span + r - g
+                    };
+                    (6 * numerator + span / 2).div_euclid(span).rem_euclid(36)
+                };
+                (hue, r + 2 * g + b, i)
+            })
+            .collect();
+        keys.shared_sort_unstable_by(|a, b| a.cmp(b));
+        self.reordered(keys.into_iter().map(|(_, _, i)| i).collect())
+    }
+
+    fn reordered(&self, path: Vec<usize>) -> Option<Self> {
+        let n = self.nb_colors;
         if path.iter().enumerate().all(|(i, &j)| i == j) {
             return None;
         }

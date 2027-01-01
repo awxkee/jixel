@@ -332,6 +332,7 @@ pub(crate) fn encode_gain_map(base: &EncodeConfig) -> Result<Option<EncodedGainM
         patches: base.patches,
         patches_lite: base.patches_lite,
         lossy_fallback: base.lossy_fallback,
+        reorder_twins: None,
         patch_epf: false,
         #[cfg(feature = "splines")]
         splines: false,
@@ -353,6 +354,7 @@ pub(crate) fn encode_gain_map(base: &EncodeConfig) -> Result<Option<EncodedGainM
         upsampling: false,
         lossy_modular: base.lossy_modular,
         modular_vertical_first: base.modular_vertical_first,
+        modular_motion: false,
         modular_illustration: false,
         ink_layer: false,
         vector_layers: false,

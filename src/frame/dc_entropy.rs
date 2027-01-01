@@ -1323,16 +1323,16 @@ impl MaDcBudget {
         ..Self::LITE
     };
 
-    /// Fastest: 64K samples, 32 leaves, 4 split candidates, one side
+    /// Fastest: 64K samples, 128 leaves, 4 split candidates, one side
     /// predictor.
     pub(crate) const XLITE: Self = Self {
         target_samples: 1 << 16,
-        max_leaves: 32,
+        max_leaves: 128,
         max_candidates: 4,
         side_preds: 1,
         offsets_variant: false,
         learn_meta: false,
-        min_samples: 1 << 16,
+        min_samples: MA_ARM_ALONE_SAMPLES,
     };
 }
 
@@ -2011,4 +2011,163 @@ pub(crate) fn ma_dc_budget(effort: &crate::effort::Effort) -> Option<MaDcBudget>
     } else {
         None
     }
+}
+
+/// One exact palette for the already rounded Y, X, B values in each DC group.
+/// Stop on the first high-cardinality group, before allocating any token streams.
+fn dc_palettes(data: &[DcGroupData]) -> Option<Vec<crate::lossless::DcPlanes>> {
+    use std::collections::HashMap;
+    let mut groups = Vec::with_capacity(data.len());
+    for (index, group) in data.iter().enumerate() {
+        let channels = [1, 0, 2].map(|c| group.quant_dc.plane(c));
+        let dims = channels.map(|p| (p.xsize(), p.ysize()));
+        let (w, h) = dims[0];
+        if dims.iter().any(|&d| d != (w, h)) || w * h < 256 {
+            return None;
+        }
+        let samples = channels.map(|p| p.as_slice());
+        let key = |i: usize| samples.map(|p| i32::from(p[i]));
+        let cap = (w * h / 8).min(4096);
+        let mut histogram = HashMap::new();
+        for i in 0..w * h {
+            *histogram.entry(key(i)).or_insert(0usize) += 1;
+            if histogram.len() > cap {
+                return None;
+            }
+        }
+        let k = histogram.len();
+        // The palette is a meta-channel, never a reference for the index map.
+        if (k, 3) == (w, h) {
+            return None;
+        }
+        let mut colors: Vec<_> = histogram
+            .iter()
+            .map(|(&c, &n)| (std::cmp::Reverse(n), c))
+            .collect();
+        colors.sort_unstable();
+        for (i, &(_, c)) in colors.iter().enumerate() {
+            histogram.insert(c, i);
+        }
+        let mut entries = Vec::with_capacity(3 * k);
+        for c in 0..3 {
+            entries.extend(colors.iter().map(|(_, v)| v[c]));
+        }
+        let indices = (0..w * h).map(|i| histogram[&key(i)] as i32).collect();
+        groups.push(crate::lossless::DcPlanes {
+            planes: vec![entries, indices],
+            dims: vec![(k, 3), (w, h)],
+            stream: 1 + index as i32,
+        });
+    }
+    Some(groups)
+}
+
+/// Palette size of each DC group, and the coded arms to race.
+type DcPaletteTrials = (Vec<u32>, Vec<(MaDcArm, OwnedEntropyCode)>);
+
+/// Encode the transformed groups and their shared metadata code. The writer
+/// compares actual section lengths after the AC sections are available.
+pub(super) fn dc_palette_trials(
+    ctx: &EncodingContext,
+    scratch: &mut CoderScratch,
+    data: &[DcGroupData],
+    sharpness: i32,
+    wp: WpParams,
+    meta_tree: Option<crate::ma_tree::LearnedTree>,
+) -> Option<DcPaletteTrials> {
+    let groups = dc_palettes(data)?;
+    let colors = groups.iter().map(|g| g.dims[0].0 as u32).collect();
+    let pool = &ctx.thread_pool;
+    let budget = MaDcBudget::DEEP_LITE;
+    let dc = learn_planes(pool, scratch, &groups, budget, budget.max_leaves, wp)?;
+    let metadata = meta_planes(data, sharpness);
+    let meta = meta_tree
+        .or_else(|| learn_meta_parts(pool, scratch, &metadata, budget, MA_META_MAX_LEAVES));
+    let (tokens, props): (Vec<_>, Vec<_>) = data
+        .iter()
+        .map(|d| {
+            let mut p = Vec::new();
+            let t = collect_ac_metadata_tokens(d, &mut p, sharpness, true);
+            (t, p)
+        })
+        .unzip();
+    let arms = assemble_ma_arms(
+        pool,
+        scratch,
+        &groups,
+        Some(&metadata),
+        &tokens,
+        &props,
+        wp,
+        &MaDcTrees { dc, meta },
+        false,
+    );
+    let mut trials = Vec::new();
+    for arm in arms {
+        let streams = || arm.dc.iter().chain(&arm.meta).map(Vec::as_slice);
+        let mut code = crate::entropy::optimize_entropy_code_ac_streams(
+            streams(),
+            arm.num_contexts,
+            &mut scratch.huffman_pool,
+            true,
+            ctx.speed,
+            Some(pool),
+        );
+        crate::entropy::refine_entropy_bundle(
+            &mut code,
+            streams(),
+            crate::entropy::AnsRefinement::Slow,
+            pool,
+            scratch,
+        );
+        trials.push((arm, code));
+    }
+    Some((colors, trials))
+}
+
+#[cfg(test)]
+#[test]
+fn dc_palette_round_trip_signed_yxb_and_ties() {
+    let mut group = DcGroupData::new(16, 16).unwrap();
+    // Two rare colors tie. Break the tie on signed Y, then X and B.
+    let colors = [[3, 4, -9], [i16::MIN, 7, 1], [i16::MAX, -2, 3]];
+    for y in 0..16 {
+        for x in 0..16 {
+            let color = colors[(x % 4usize).saturating_sub(1)];
+            for (c, v) in color.into_iter().enumerate() {
+                group.quant_dc.plane_row_mut(c, y)[x] = v;
+            }
+        }
+    }
+    let data = [group];
+    let groups = dc_palettes(&data).unwrap();
+    let p = &groups[0];
+    assert_eq!(p.dims, [(3, 3), (16, 16)]);
+    assert_eq!(&p.planes[0][..3], &[4, -2, 7]);
+    for (row, c) in [1, 0, 2].into_iter().enumerate() {
+        for (i, &rank) in p.planes[1].iter().enumerate() {
+            assert_eq!(
+                p.planes[0][3 * row + rank as usize],
+                i32::from(data[0].quant_dc.plane(c).as_slice()[i])
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dc_palette_bails_when_any_group_exceeds_the_budget() {
+    let mut data = [
+        DcGroupData::new(16, 16).unwrap(),
+        DcGroupData::new(16, 16).unwrap(),
+    ];
+    for i in 0..256 {
+        data[1].quant_dc.plane_row_mut(0, i / 16)[i % 16] = (i % 32) as i16;
+    }
+    let groups = dc_palettes(&data).unwrap();
+    assert_eq!(groups[0].dims[0], (1, 3));
+    assert_eq!(groups[1].dims[0], (32, 3));
+    assert_eq!(groups[1].stream, 2);
+    data[1].quant_dc.plane_row_mut(0, 0)[0] = 32;
+    assert!(dc_palettes(&data).is_none());
 }

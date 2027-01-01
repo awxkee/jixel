@@ -248,6 +248,10 @@ pub(crate) struct LearnedCandidate {
     /// written under both and the smaller is kept; every estimate and
     /// decision stays this tree's.
     pub(crate) raced: Option<Box<LearnedCandidate>>,
+    /// `raced` is this tree grown past its leaf limit (see
+    /// `PaletteContinuation`), not a tree that failed its gate. A lossy
+    /// layer holds its frame back from the size races.
+    pub(crate) continued: bool,
 }
 
 impl LearnedCandidate {
@@ -310,6 +314,7 @@ impl LearnedCandidate {
             estimated_savings: self.estimated_savings,
             constant_ctx: Some(0),
             raced: None,
+            continued: false,
         }
     }
 

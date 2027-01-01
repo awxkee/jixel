@@ -275,6 +275,11 @@ pub(crate) struct LosslessSettings {
     /// A layer frame of a lossy (XYB) encode, not a lossless image's frame
     /// (see `Effort::layer_full_final_sampling`).
     pub(crate) lossy_layer: bool,
+    /// A lossy layer's extra palette order never competes on bytes with the
+    /// frame the encode's mode races priced: a smaller reordered frame is
+    /// set aside in `CoderScratch::reordered` for the caller to swap in
+    /// once every race is over. Without this a lossy layer skips the order.
+    pub(crate) hold_reorder: bool,
     /// Use the fitted first-pass region decision in the regular RGB path.
     pub(crate) region_policy: bool,
 }
@@ -291,6 +296,7 @@ impl LosslessSettings {
             upsampling: 1,
             near_lossless: false,
             lossy_layer: false,
+            hold_reorder: false,
             region_policy: false,
         }
     }
