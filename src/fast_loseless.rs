@@ -818,7 +818,10 @@ fn write_color(o: &mut BitWriter, cs: ColorSpace, m: &FlMeta) {
     write_enum(o, m.transfer as u32); // transfer function enum
     write_enum(o, m.rendering_intent as u32); // rendering_intent
 }
-fn prepare_header(
+/// Image header + frame header + TOC permutation flag, byte-aligned.
+/// The TOC sizes follow as a separate chunk in streamed output, so they
+/// are written by [`write_toc_sizes`], not here.
+fn prepare_header_prefix(
     o: &mut BitWriter,
     w: usize,
     h: usize,
@@ -826,7 +829,6 @@ fn prepare_header(
     cs: ColorSpace,
     bits: u32,
     m: &FlMeta,
-    gsizes: &[usize],
     scratch: &mut crate::coder_scratch::CoderScratch,
 ) {
     let have_alpha = nb == 2 || nb == 4;
@@ -927,12 +929,32 @@ fn prepare_header(
     o.write(2, 0);
     o.write(1, 0);
     o.zero_pad_to_byte();
+}
+
+/// TOC section sizes, byte-aligned at both ends by construction (the
+/// prefix ends byte-aligned; this pads after the last entry).
+fn write_toc_sizes(o: &mut BitWriter, gsizes: &[usize]) {
     for &gs in gsizes {
         let b = toc_bucket(gs);
         o.write(2, b as u64);
         o.write(TOC_BITS[b] - 2, (gs - GROUP_SIZE_OFFSET[b]) as u64);
     }
     o.zero_pad_to_byte();
+}
+
+fn prepare_header(
+    o: &mut BitWriter,
+    w: usize,
+    h: usize,
+    nb: usize,
+    cs: ColorSpace,
+    bits: u32,
+    m: &FlMeta,
+    gsizes: &[usize],
+    scratch: &mut crate::coder_scratch::CoderScratch,
+) {
+    prepare_header_prefix(o, w, h, nb, cs, bits, m, scratch);
+    write_toc_sizes(o, gsizes);
 }
 fn bd_limits(bits: u32, ycocg: bool) -> (usize, [u8; 20], [u8; 20]) {
     let ns = (bits as usize + if ycocg { 3 } else { 2 }).min(19);
@@ -966,67 +988,60 @@ fn bd_limits(bits: u32, ycocg: bool) -> (usize, [u8; 20], [u8; 20]) {
     }
     (ns, mn, mx)
 }
-fn build_codes(
-    pool: &ThreadPool,
+type CodeCounts = ([[u64; 19]; 4], [[u64; 33]; 4]);
+
+/// Sampled symbol counts for one 256x256 group. `planes` rows start at
+/// image row `plane_y0` (0 for whole-image planes, the band top for band
+/// planes); the sampled rows are the same either way, so banded and
+/// whole-image code building produce identical codes.
+fn count_group(
     planes: &[Vec<i32>],
     w: usize,
     h: usize,
     nb: usize,
-    ngx: usize,
-    ngy: usize,
-    bits: u32,
-) -> Vec<PrefixCode> {
+    x0: usize,
+    y0: usize,
+    plane_y0: usize,
+) -> CodeCounts {
     let effort = 2;
-    let (num_symbols, mn, mx) = bd_limits(bits, nb > 2);
-    // Integer counts sum in any order, so per-group partials keep the codes
-    // independent of the thread count.
-    let partial = pool.map(ngx * ngy, |g| {
-        let mut rc = [[0u64; 19]; 4];
-        let mut lc = [[0u64; 33]; 4];
-        let xg = g % ngx;
-        let yg = g / ngx;
-        let x0 = xg * 256;
-        let y0 = yg * 256;
-        let xs = (w - x0).min(256);
-        let ys = (h - y0).min(256);
-        let num_rows = 2 * effort * ys / 256;
-        let y_begin = ((ys as isize - num_rows as isize).max(0) as usize) / 2;
-        let y_count = num_rows.min(ys.saturating_sub(y_begin + 1));
-        let x_max = xs / 8 * 8;
-        if y_count > 0 && x_max > 0 {
-            let mut row_scratch = PlaneScratch::new();
-            for c in 0..nb {
-                let mut coll = Collector {
-                    raw: &mut rc[c],
-                    lz: &mut lc[c],
-                };
-                process_plane(
-                    &mut coll,
-                    &planes[c],
-                    w,
-                    x0,
-                    y0 + y_begin,
-                    x_max,
-                    1,
-                    1 + y_count,
-                    &mut row_scratch,
-                );
-            }
-        }
-        (rc, lc)
-    });
     let mut rc = [[0u64; 19]; 4];
     let mut lc = [[0u64; 33]; 4];
-    for (grc, glc) in &partial {
-        for c in 0..4 {
-            for (sum, v) in rc[c].iter_mut().zip(&grc[c]) {
-                *sum += v;
-            }
-            for (sum, v) in lc[c].iter_mut().zip(&glc[c]) {
-                *sum += v;
-            }
+    let xs = (w - x0).min(256);
+    let ys = (h - y0).min(256);
+    let num_rows = 2 * effort * ys / 256;
+    let y_begin = ((ys as isize - num_rows as isize).max(0) as usize) / 2;
+    let y_count = num_rows.min(ys.saturating_sub(y_begin + 1));
+    let x_max = xs / 8 * 8;
+    if y_count > 0 && x_max > 0 {
+        let mut row_scratch = PlaneScratch::new();
+        for c in 0..nb {
+            let mut coll = Collector {
+                raw: &mut rc[c],
+                lz: &mut lc[c],
+            };
+            process_plane(
+                &mut coll,
+                &planes[c],
+                w,
+                x0,
+                y0 - plane_y0 + y_begin,
+                x_max,
+                1,
+                1 + y_count,
+                &mut row_scratch,
+            );
         }
     }
+    (rc, lc)
+}
+
+fn codes_from_counts(
+    mut rc: [[u64; 19]; 4],
+    mut lc: [[u64; 33]; 4],
+    nb: usize,
+    bits: u32,
+) -> Vec<PrefixCode> {
+    let (num_symbols, mn, mx) = bd_limits(bits, nb > 2);
     let mut base_raw = [
         3843u64, 852, 1270, 1214, 1014, 727, 481, 300, 159, 51, 5, 1, 1, 1, 1, 1, 1, 1, 1,
     ];
@@ -1050,6 +1065,45 @@ fn build_codes(
     (0..4)
         .map(|i| PrefixCode::new(&rc[i], &lc[i], &mn, &mx))
         .collect()
+}
+
+fn build_codes(
+    pool: &ThreadPool,
+    planes: &[Vec<i32>],
+    w: usize,
+    h: usize,
+    nb: usize,
+    ngx: usize,
+    ngy: usize,
+    bits: u32,
+) -> Vec<PrefixCode> {
+    // Integer counts sum in any order, so per-group partials keep the codes
+    // independent of the thread count.
+    let partial = pool.map(ngx * ngy, |g| {
+        count_group(planes, w, h, nb, (g % ngx) * 256, (g / ngx) * 256, 0)
+    });
+    let mut rc = [[0u64; 19]; 4];
+    let mut lc = [[0u64; 33]; 4];
+    for (grc, glc) in &partial {
+        add_counts(&mut rc, &mut lc, grc, glc);
+    }
+    codes_from_counts(rc, lc, nb, bits)
+}
+
+fn add_counts(
+    rc: &mut [[u64; 19]; 4],
+    lc: &mut [[u64; 33]; 4],
+    grc: &[[u64; 19]; 4],
+    glc: &[[u64; 33]; 4],
+) {
+    for c in 0..4 {
+        for (sum, v) in rc[c].iter_mut().zip(&grc[c]) {
+            *sum += v;
+        }
+        for (sum, v) in lc[c].iter_mut().zip(&glc[c]) {
+            *sum += v;
+        }
+    }
 }
 
 /// Number of color channels for the supported color spaces.
@@ -1189,6 +1243,435 @@ fn fl_pool(w: usize, h: usize, meta: &FlMeta) -> ThreadPool {
         meta.num_threads.clamp(1, groups)
     };
     ThreadPool::new_lossless(threads)
+}
+
+// ---- Chunked (band-streamed) fast-lossless encoding ----
+//
+// Output is a JXL container whose codestream is carried in `jxlp` boxes,
+// one per chunk, in counter order: chunk 0 = image/frame header,
+// chunk 1 = TOC sizes, chunks 2.. = sections in codestream order.
+// Decoders require physical counter order, and the TOC needs every
+// section size before the first section, so encoding runs three band
+// passes over the caller-owned input: code sampling, section sizing
+// (encode and discard), then emission. The reassembled codestream is
+// byte-identical to the one-shot encoder's: code sampling visits the
+// same rows per group, it just builds band planes instead of
+// whole-image planes, so peak memory is bounded by one band of planes
+// plus one band of finished sections instead of the whole image. The
+// price is roughly 2x group-coding work versus one-shot.
+
+fn io_err(e: std::io::Error) -> EncodeError {
+    EncodeError::Io(e.to_string())
+}
+
+fn write_box<W: std::io::Write>(
+    out: &mut W,
+    kind: &[u8; 4],
+    contents: &[u8],
+) -> Result<(), EncodeError> {
+    let size = 8u64 + contents.len() as u64;
+    if size <= u32::MAX as u64 {
+        out.write_all(&(size as u32).to_be_bytes())
+            .map_err(io_err)?;
+        out.write_all(kind).map_err(io_err)?;
+    } else {
+        out.write_all(&1u32.to_be_bytes()).map_err(io_err)?;
+        out.write_all(kind).map_err(io_err)?;
+        out.write_all(&(size + 8).to_be_bytes()).map_err(io_err)?;
+    }
+    out.write_all(contents).map_err(io_err)
+}
+
+fn write_jxlp<W: std::io::Write>(
+    out: &mut W,
+    counter: u32,
+    last: bool,
+    payload: &[u8],
+) -> Result<(), EncodeError> {
+    let size = 8u64 + 4 + payload.len() as u64;
+    if size <= u32::MAX as u64 {
+        out.write_all(&(size as u32).to_be_bytes())
+            .map_err(io_err)?;
+        out.write_all(b"jxlp").map_err(io_err)?;
+    } else {
+        out.write_all(&1u32.to_be_bytes()).map_err(io_err)?;
+        out.write_all(b"jxlp").map_err(io_err)?;
+        out.write_all(&(size + 8).to_be_bytes()).map_err(io_err)?;
+    }
+    let counter = counter | if last { 0x8000_0000 } else { 0 };
+    out.write_all(&counter.to_be_bytes()).map_err(io_err)?;
+    out.write_all(payload).map_err(io_err)
+}
+
+fn write_container_preamble<W: std::io::Write>(out: &mut W, level: u8) -> Result<(), EncodeError> {
+    // JXL signature box, ftyp box, jxll level box (as in wrap_jxl_container).
+    out.write_all(&[
+        0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+    ])
+    .map_err(io_err)?;
+    out.write_all(&[
+        0, 0, 0, 0x14, b'f', b't', b'y', b'p', b'j', b'x', b'l', b' ', 0, 0, 0, 0, b'j', b'x',
+        b'l', b' ',
+    ])
+    .map_err(io_err)?;
+    out.write_all(&[0, 0, 0, 0x09, b'j', b'x', b'l', b'l', level])
+        .map_err(io_err)
+}
+
+fn write_metadata_boxes<W: std::io::Write>(out: &mut W, meta: &FlMeta) -> Result<(), EncodeError> {
+    if let Some(exif) = &meta.exif {
+        let mut contents = Vec::with_capacity(4 + exif.len());
+        contents.extend_from_slice(&0u32.to_be_bytes()); // TIFF-header offset = 0
+        contents.extend_from_slice(exif);
+        write_box(out, b"Exif", &contents)?;
+    }
+    if let Some(xmp) = &meta.xmp {
+        write_box(out, b"xml ", xmp)?;
+    }
+    Ok(())
+}
+
+/// Planes for image rows `band_y..band_y + band_h` only.
+fn build_band_planes<T: Copy + Sync>(
+    pool: &ThreadPool,
+    img: &[T],
+    w: usize,
+    nb: usize,
+    band_y: usize,
+    band_h: usize,
+    fill: impl Fn(&[T], &mut [&mut [i32]]) + Sync,
+) -> Vec<Vec<i32>> {
+    let start = band_y * w * nb;
+    build_planes(
+        pool,
+        &img[start..start + band_h * w * nb],
+        w * band_h,
+        nb,
+        fill,
+    )
+}
+
+/// Encode one AC group section. `planes` rows start at image row
+/// `plane_y0`; `y0` is the group's image row.
+#[allow(clippy::too_many_arguments)]
+fn encode_ac_group(
+    hcode: &[PrefixCode],
+    planes: &[Vec<i32>],
+    w: usize,
+    h: usize,
+    nb: usize,
+    x0: usize,
+    y0: usize,
+    plane_y0: usize,
+    gw: &mut BitWriter,
+) -> Vec<u8> {
+    let xs = (w - x0).min(256);
+    let ys = (h - y0).min(256);
+    let mut row_scratch = PlaneScratch::new();
+    gw.reset(xs * ys * nb * 40 + 100000);
+    gw.write(1, 1);
+    gw.write(1, 1);
+    gw.write(2, 0b00);
+    for c in 0..nb {
+        let mut enc = Encoder {
+            code: &hcode[c],
+            out: gw,
+        };
+        process_plane(
+            &mut enc,
+            &planes[c],
+            w,
+            x0,
+            y0 - plane_y0,
+            xs,
+            0,
+            ys,
+            &mut row_scratch,
+        );
+    }
+    gw.zero_pad_to_byte();
+    gw.data[..gw.bytes_written].to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_chunked<T: Copy + Sync, W: std::io::Write>(
+    pool: &ThreadPool,
+    img: &[T],
+    w: usize,
+    h: usize,
+    nb: usize,
+    cs: ColorSpace,
+    bits: u32,
+    alpha: bool,
+    meta: &FlMeta,
+    band_rows: usize,
+    fill: impl Fn(&[T], &mut [&mut [i32]]) + Sync + Copy,
+    out: &mut W,
+) -> Result<(), EncodeError> {
+    if band_rows == 0 {
+        return Err(EncodeError::Unsupported("band_rows must be non-zero"));
+    }
+    // Bands align to AC-group rows so no group straddles a band.
+    let band_rows = band_rows.div_ceil(256) * 256;
+    let ngx = w.div_ceil(256);
+    let ngy = h.div_ceil(256);
+    let onegroup = ngx == 1 && ngy == 1;
+    let ndg = w.div_ceil(2048) * h.div_ceil(2048);
+    let num_ac = ngx * ngy;
+    let bands: Vec<(usize, usize)> = (0..h)
+        .step_by(band_rows)
+        .map(|y| (y, band_rows.min(h - y)))
+        .collect();
+
+    // Sampling pass: same sampled rows per group as the one-shot encoder,
+    // counted band by band, so the prefix codes (and therefore the whole
+    // codestream) are identical.
+    let mut rc = [[0u64; 19]; 4];
+    let mut lc = [[0u64; 33]; 4];
+    for &(band_y, band_h) in &bands {
+        let planes = build_band_planes(pool, img, w, nb, band_y, band_h, fill);
+        let gy0 = band_y / 256;
+        let gy1 = (band_y + band_h).div_ceil(256);
+        let partial = pool.map(ngx * (gy1 - gy0), |g| {
+            count_group(
+                &planes,
+                w,
+                h,
+                nb,
+                (g % ngx) * 256,
+                (gy0 + g / ngx) * 256,
+                band_y,
+            )
+        });
+        for (grc, glc) in &partial {
+            add_counts(&mut rc, &mut lc, grc, glc);
+        }
+    }
+    let hcode = codes_from_counts(rc, lc, nb, bits);
+
+    let alpha_bits = if alpha { bits } else { 0 };
+    let level = if crate::encode_image::needs_level_10(bits, true, alpha_bits) {
+        10
+    } else {
+        5
+    };
+    write_container_preamble(out, level)?;
+
+    let mut scratch = Box::new(crate::coder_scratch::CoderScratch::lossless());
+    let mut hdr = BitWriter::allocate(4000);
+    prepare_header_prefix(&mut hdr, w, h, nb, cs, bits, meta, &mut scratch);
+    write_jxlp(out, 0, false, &hdr.data[..hdr.bytes_written])?;
+
+    // LfGlobal section; for a single-group image it also carries the
+    // channel data and is the frame's only section.
+    let mut lfg = BitWriter::allocate(100000 + if onegroup { w * h * 32 * nb } else { 0 });
+    dc_global_common(onegroup, w, h, &hcode, &mut lfg);
+    if nb > 2 {
+        lfg.write(2, 0b01);
+        lfg.write(2, 0b00);
+        lfg.write(5, 0b00000);
+        lfg.write(2, 0b00);
+    } else {
+        lfg.write(2, 0b00);
+    }
+    if onegroup {
+        let planes = build_band_planes(pool, img, w, nb, 0, h, fill);
+        for c in 0..nb {
+            let mut enc = Encoder {
+                code: &hcode[c],
+                out: &mut lfg,
+            };
+            process_plane(
+                &mut enc,
+                &planes[c],
+                w,
+                0,
+                0,
+                w,
+                0,
+                h,
+                &mut PlaneScratch::new(),
+            );
+        }
+        let gsize = (lfg.bytes_written * 8 + lfg.bits_in_buffer).div_ceil(8);
+        let mut section = lfg.data[..lfg.bytes_written].to_vec();
+        if lfg.bits_in_buffer > 0 {
+            section.push((lfg.buffer & 0xFF) as u8);
+        }
+        debug_assert_eq!(section.len(), gsize);
+        let mut toc = BitWriter::allocate(64);
+        write_toc_sizes(&mut toc, &[gsize]);
+        write_jxlp(out, 1, false, &toc.data[..toc.bytes_written])?;
+        write_jxlp(out, 2, true, &section)?;
+        write_metadata_boxes(out, meta)?;
+        return out.flush().map_err(io_err);
+    }
+    lfg.zero_pad_to_byte();
+    let num_groups = 2 + ndg + num_ac;
+    let mut gsizes = vec![0usize; num_groups];
+    gsizes[0] = lfg.bytes_written;
+
+    // Sizing pass: encode every group and discard the bytes, so the TOC
+    // (chunk 1) can precede the sections it describes.
+    let writers = std::sync::Mutex::new(Vec::<BitWriter>::new());
+    for &(band_y, band_h) in &bands {
+        let planes = build_band_planes(pool, img, w, nb, band_y, band_h, fill);
+        let gy0 = band_y / 256;
+        let gy1 = (band_y + band_h).div_ceil(256);
+        let sizes = pool.map(ngx * (gy1 - gy0), |g| {
+            let mut gw = writers
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or_else(|| BitWriter::allocate(0));
+            let section = encode_ac_group(
+                &hcode,
+                &planes,
+                w,
+                h,
+                nb,
+                (g % ngx) * 256,
+                (gy0 + g / ngx) * 256,
+                band_y,
+                &mut gw,
+            );
+            writers.lock().unwrap().push(gw);
+            section.len()
+        });
+        gsizes[2 + ndg + gy0 * ngx..2 + ndg + gy1 * ngx].copy_from_slice(&sizes);
+    }
+
+    let mut toc = BitWriter::allocate(64 + num_groups * 40);
+    write_toc_sizes(&mut toc, &gsizes);
+    write_jxlp(out, 1, false, &toc.data[..toc.bytes_written])?;
+    write_jxlp(out, 2, false, &lfg.data[..lfg.bytes_written])?;
+    drop(lfg);
+
+    // AC group sections, one band at a time. Counters follow codestream
+    // order (2 = LfGlobal, then AC groups; the zero-size DC-group and
+    // HfGlobal TOC entries carry no bytes and get no chunk). The last
+    // AC section is the codestream's last chunk.
+    let mut counter = 3u32;
+    for &(band_y, band_h) in &bands {
+        let planes = build_band_planes(pool, img, w, nb, band_y, band_h, fill);
+        let gy0 = band_y / 256;
+        let gy1 = (band_y + band_h).div_ceil(256);
+        let sections = pool.map(ngx * (gy1 - gy0), |g| {
+            let mut gw = writers
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or_else(|| BitWriter::allocate(0));
+            let section = encode_ac_group(
+                &hcode,
+                &planes,
+                w,
+                h,
+                nb,
+                (g % ngx) * 256,
+                (gy0 + g / ngx) * 256,
+                band_y,
+                &mut gw,
+            );
+            writers.lock().unwrap().push(gw);
+            section
+        });
+        for section in &sections {
+            let last = counter as usize == 2 + num_ac;
+            write_jxlp(out, counter, last, section)?;
+            counter += 1;
+        }
+    }
+    drop(writers);
+    write_metadata_boxes(out, meta)?;
+    out.flush().map_err(io_err)
+}
+
+/// Chunked variant of [`encode_fast_lossless`]: encodes in horizontal
+/// bands of `band_rows` rows (rounded up to a multiple of 256) and
+/// streams the output to `out` as a JXL container of `jxlp` boxes, one
+/// per codestream chunk (header, LfGlobal, one per AC group, TOC last).
+///
+/// Peak memory is bounded by one band of i32 planes plus one band of
+/// finished sections, independent of image height; the input slice
+/// itself is caller-owned. The reassembled codestream is byte-identical
+/// to [`encode_fast_lossless`]'s (before its optional container wrap),
+/// for every band height and thread count. EXIF/XMP metadata, when set,
+/// is written as container boxes after the `jxlp` series.
+pub fn encode_fast_lossless_chunked<W: std::io::Write>(
+    img: &[u8],
+    w: usize,
+    h: usize,
+    color_space: ColorSpace,
+    alpha: bool,
+    meta: &FlMeta,
+    band_rows: usize,
+    out: &mut W,
+) -> Result<(), EncodeError> {
+    let nb = color_channels(color_space)? + alpha as usize;
+    let nsamp = validate(w, h, nb, meta)?;
+    if img.len() != nsamp {
+        return Err(EncodeError::InputLength {
+            expected: nsamp,
+            got: img.len(),
+        });
+    }
+    let pool = fl_pool(w, h, meta);
+    encode_chunked(
+        &pool,
+        img,
+        w,
+        h,
+        nb,
+        color_space,
+        8,
+        alpha,
+        meta,
+        band_rows,
+        fill_planes_u8,
+        out,
+    )
+}
+
+/// Chunked variant of [`encode_fast_lossless_u16`]; see
+/// [`encode_fast_lossless_chunked`].
+pub fn encode_fast_lossless_u16_chunked<W: std::io::Write>(
+    img: &[u16],
+    w: usize,
+    h: usize,
+    color_space: ColorSpace,
+    alpha: bool,
+    bits: u32,
+    meta: &FlMeta,
+    band_rows: usize,
+    out: &mut W,
+) -> Result<(), EncodeError> {
+    if !(9..=16).contains(&bits) {
+        return Err(EncodeError::BadBitDepth(bits));
+    }
+    let nb = color_channels(color_space)? + alpha as usize;
+    let nsamp = validate(w, h, nb, meta)?;
+    if img.len() != nsamp {
+        return Err(EncodeError::InputLength {
+            expected: nsamp,
+            got: img.len(),
+        });
+    }
+    let pool = fl_pool(w, h, meta);
+    encode_chunked(
+        &pool,
+        img,
+        w,
+        h,
+        nb,
+        color_space,
+        bits,
+        alpha,
+        meta,
+        band_rows,
+        fill_planes::<u16>,
+        out,
+    )
 }
 
 /// Assemble the JXL codestream from pre-built i32 planes. Shared by both entries.
@@ -1417,5 +1900,146 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Parse a chunked container: returns (reassembled codestream,
+    /// non-jxlp box types in order). Asserts jxlp counters cover
+    /// 0..=last exactly once with the last flag on the highest counter.
+    fn reassemble(container: &[u8]) -> (Vec<u8>, Vec<[u8; 4]>) {
+        let mut chunks: Vec<(u32, bool, &[u8])> = Vec::new();
+        let mut others = Vec::new();
+        let mut pos = 0;
+        while pos < container.len() {
+            let size32 = u32::from_be_bytes(container[pos..pos + 4].try_into().unwrap());
+            let kind: [u8; 4] = container[pos + 4..pos + 8].try_into().unwrap();
+            let (header, size) = if size32 == 1 {
+                (
+                    16,
+                    u64::from_be_bytes(container[pos + 8..pos + 16].try_into().unwrap()) as usize,
+                )
+            } else {
+                (8, size32 as usize)
+            };
+            let payload = &container[pos + header..pos + size];
+            if &kind == b"jxlp" {
+                let counter = u32::from_be_bytes(payload[..4].try_into().unwrap());
+                chunks.push((counter & 0x7fff_ffff, counter >> 31 == 1, &payload[4..]));
+            } else {
+                others.push(kind);
+            }
+            pos += size;
+        }
+        assert_eq!(pos, container.len());
+        chunks.sort_by_key(|c| c.0);
+        for (i, c) in chunks.iter().enumerate() {
+            assert_eq!(c.0 as usize, i, "counters must be 0..=last");
+            assert_eq!(c.1, i + 1 == chunks.len(), "last flag on highest counter");
+        }
+        (
+            chunks.iter().flat_map(|c| c.2.iter().copied()).collect(),
+            others,
+        )
+    }
+
+    #[test]
+    fn chunked_reassembles_to_one_shot() {
+        for &(w, h) in &[
+            (1usize, 1usize),
+            (10, 10),
+            (256, 256),
+            (257, 257),
+            (600, 300),
+            (513, 1025),
+            (2048, 300),
+            (300, 2100),
+        ] {
+            for &(cs, alpha) in &[(Gray, false), (Gray, true), (Rgb, false), (Rgb, true)] {
+                let nb = (if cs == Gray { 1 } else { 3 }) + alpha as usize;
+                let img = ramp8(w, h, nb);
+                let img16 = ramp16(w, h, nb, 12);
+                let meta = FlMeta::srgb().with_num_threads(3);
+                let expect8 = encode_fast_lossless(&img, w, h, cs, alpha, &meta).unwrap();
+                let expect16 =
+                    encode_fast_lossless_u16(&img16, w, h, cs, alpha, 12, &meta).unwrap();
+                for band_rows in [1usize, 256, 512, 2048, 100_000] {
+                    let mut out = Vec::new();
+                    encode_fast_lossless_chunked(&img, w, h, cs, alpha, &meta, band_rows, &mut out)
+                        .unwrap();
+                    let (codestream, others) = reassemble(&out);
+                    assert_eq!(
+                        others,
+                        [*b"JXL ", *b"ftyp", *b"jxll"],
+                        "{w}x{h} cs={cs:?} a={alpha} band={band_rows}"
+                    );
+                    assert_eq!(
+                        codestream, expect8,
+                        "{w}x{h} cs={cs:?} a={alpha} band={band_rows}"
+                    );
+                    let mut out16 = Vec::new();
+                    encode_fast_lossless_u16_chunked(
+                        &img16, w, h, cs, alpha, 12, &meta, band_rows, &mut out16,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        reassemble(&out16).0,
+                        expect16,
+                        "u16 {w}x{h} cs={cs:?} a={alpha} band={band_rows}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_metadata_boxes_and_errors() {
+        let (w, h) = (600, 300);
+        let img = ramp8(w, h, 3);
+        let mut meta = FlMeta::srgb();
+        meta.exif = Some(b"II*\0".to_vec());
+        meta.xmp = Some(b"<x:xmpmeta/>".to_vec());
+        let mut out = Vec::new();
+        encode_fast_lossless_chunked(&img, w, h, Rgb, false, &meta, 256, &mut out).unwrap();
+        let (_, others) = reassemble(&out);
+        assert_eq!(others, [*b"JXL ", *b"ftyp", *b"jxll", *b"Exif", *b"xml "]);
+
+        // band_rows = 0 is rejected before anything is written.
+        let mut out = Vec::new();
+        assert!(matches!(
+            encode_fast_lossless_chunked(&img, w, h, Rgb, false, &FlMeta::srgb(), 0, &mut out),
+            Err(EncodeError::Unsupported(_))
+        ));
+        assert!(out.is_empty());
+
+        // Sink failures surface as EncodeError::Io.
+        struct FailAfter(usize);
+        impl std::io::Write for FailAfter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "closed",
+                    ));
+                }
+                let n = buf.len().min(self.0);
+                self.0 -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(matches!(
+            encode_fast_lossless_chunked(
+                &img,
+                w,
+                h,
+                Rgb,
+                false,
+                &FlMeta::srgb(),
+                256,
+                &mut FailAfter(100)
+            ),
+            Err(EncodeError::Io(_))
+        ));
     }
 }
